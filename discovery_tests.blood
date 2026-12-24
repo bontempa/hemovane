@@ -36,3 +36,30 @@ test "a DNS announcement uses only the sender and never a password" {
         assert peers.len() == 64
     }
 }
+
+test "random and damaged discovery packets are harmless" {
+    provide { std.sys.Net.Live } {
+        let ip = std.sys.Ipv4Addr.parse("192.0.2.9")?
+        let d = Discovery { discover: true, announce: true, phase: 4, instance: "sample.$HV_SERVICE", host: "sample.local", port: 61376 }
+        defer discovery_close(move d)
+        let peers: Vec<PeerTarget> = []
+        let seed: u64 = 12345
+        let sender = Discovery { instance: "other.$HV_SERVICE", host: "other.local", port: 61377 }
+        defer discovery_close(move sender)
+        let good = mdns_packet(sender, false, 120)
+        for round in 0..60000 {
+            let b = std.bytes.Bytes.new()
+            let wild = round % 3 == 0
+            let size = if wild { round % 600 } else { good.len() - (if round % 5 == 0 { round % good.len() } else { 0 }) }
+            for i in 0..size {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                let any = ((seed / 65536) % 256).to_u8()
+                if wild { b.push_byte(if i == 2 { 132 } else if i == 3 { 0 } else if i < 12 && i % 2 == 0 { 0 } else { any }) }
+                else { b.push_byte(if (seed / 256) % 24 == 0 { any } else { good.view_of()[i] }) }
+            }
+            mdns_receive(mut d, mut peers, b.view_of(), ip, round)
+        }
+        assert peers.len() <= 64
+        for p in peers { assert p.host == "192.0.2.9" && p.token.is_empty() }
+    }
+}

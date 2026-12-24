@@ -133,7 +133,7 @@ test "checks: removing one comment marker from the complete example keeps all de
     let base = Rules {}
     assert parsed.hold == base.hold && parsed.skip == base.skip && parsed.timeout == base.timeout && parsed.close == base.close
     assert parsed.hooks.is_empty() && parsed.specs.is_empty() && parsed.executable == 0
-    assert parsed.thresholds.len() == 21
+    assert parsed.thresholds.len() == 27
     for t in parsed.thresholds { assert t.limits == defaults_for(t.key) }
 }
 
