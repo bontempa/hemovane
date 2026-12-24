@@ -1,0 +1,45 @@
+namespace hemovane
+
+test "guest is separated from user and nice without changing total ticks" {
+    let b = KernelRaw {}
+    let a = KernelRaw {}
+    parse_stat_totals(mut b, "cpu 10 0 0 0 0 0 0 0 0 0\nintr 10 3\nctxt 11\nsoftirq 12 7\n")
+    parse_stat_totals(mut a, "cpu 40 10 15 30 5 1 4 5 6 2\nintr 50 4\nctxt 31\nsoftirq 42 9\n")
+    parse_swap(mut b, "pswpin 2\npswpout 10\n", 4096)
+    parse_swap(mut a, "pswpin 6\npswpout 12\n", 4096)
+    let k = kernel_report(b, a, 2000000000)
+    assert k.parts.user == 240 && k.parts.nice == 80 && k.parts.guest == 80
+    assert k.parts.system == 150 && k.parts.steal == 50 && k.parts.iowait == 50 && k.parts.irq == 50
+    assert k.parts.switches == 10 && k.parts.interrupts == 20 && k.parts.soft_interrupts == 15
+    assert k.swap_in == 8192 && k.swap_out == 4096
+}
+
+test "socket states across read boundaries" {
+    let scan = SocketScan {}
+    scan_sockets(mut scan, std.bytes.of_str("sl local rem st\n 0: a b 0A\n 1: a b 01\n 2: a b 0"), false)
+    scan_sockets(mut scan, std.bytes.of_str("3\n 3: a b 06\n 4: a b 0C\n"), false)
+    scan_sockets(mut scan, std.bytes.of_str(" 1: a b 07\n"), true)
+    assert scan.counts.listening == 1 && scan.counts.established == 1 && scan.counts.opening == 2
+    assert scan.counts.closing == 1 && scan.counts.udp == 1
+}
+
+test "interrupt ranking sums CPU columns and bounds output" {
+    let old = " CPU0 CPU1\n"
+    let now = " CPU0 CPU1\n"
+    for i in 1..14 {
+        old.push(" $i: 2 4 MSI net\n")
+        now.push(" $i: 4 $i MSI net\n")
+    }
+    let rows = interrupt_rates(parse_interrupts(old), parse_interrupts(now), 1000000000)
+    assert rows.len() == 10 && rows[0].name == "13 net" && rows[0].rate == 11
+}
+
+test "pressure, wireless signal and host address filtering" {
+    assert parse_pressure("some avg10=1.26 avg60=4.00\nfull avg10=0.12\n") == 13
+    let wifi = parse_wireless("wlan0: 0000 70. -41. -256. 0\n")
+    assert wifi.len() == 1 && wifi[0].weakness == 41 && wifi[0].name == "wlan0"
+    assert pretty_os("NAME=Example\nPRETTY_NAME=\"Example Linux\"\n") == "Example Linux"
+    let ips: Vec<std.sys.Ipv4Addr> = [std.sys.Ipv4Addr.LOCALHOST, std.sys.Ipv4Addr.from_octets([172, 17, 0, 1]), std.sys.Ipv4Addr.from_octets([10, 2, 0, 7])]
+    let addr = machine_addresses(ips, "docker0 000011AC 0 1 0 0 0 0000FFFF\n", "fd000000000000000000000000000001 01 40 00 80 eth0\n")
+    assert addr.len() == 2 && addr[0] == "10.2.0.7" && addr[1] == "fd00::1"
+}

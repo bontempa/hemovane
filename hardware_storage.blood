@@ -1,0 +1,77 @@
+namespace hemovane
+
+/// A status line can be followed by capacity, member counts, and recovery progress.
+priv fn parse_mdstat(text: str) -> Vec<Raid> {
+    let out: Vec<Raid> = []
+    for line in text.lines() {
+        let f = words(line)
+        if f.len() >= 3 && f[1] == ":" && (f[2] == "active" || f[2] == "inactive") {
+            let row = Raid { name: f[0].clone(), level: "", running: f[2] == "active", present: 0, expected: 0 }
+            for i in 3..f.len() {
+                if f[i].contains("[") {
+                    if !f[i].contains("(F)") && !f[i].contains("(S)") { row.present += 1 }
+                } else if !f[i].starts_with("(") && row.level.is_empty() { row.level = f[i].clone() }
+            }
+            if row.running { row.expected = row.present }
+            out.push(move row)
+            continue
+        }
+        if out.is_empty() { continue }
+        let last = out.len() - 1
+        for token in f {
+            if token.starts_with("[") && token.ends_with("]") && token.contains("/") {
+                let pair = token.replace("[", "").replace("]", "").split("/")
+                if pair.len() != 2 || !is_number(pair[0]) || !is_number(pair[1]) { continue }
+                out[last].expected = number_at(pair, 0)
+                out[last].present = number_at(pair, 1)
+            }
+            if token.ends_with("%") { out[last].rebuilt = percent_tenths(token.replace("%", "")) }
+        }
+    }
+    out
+}
+
+/// Preserve absent counters. NVMe media errors and spare percentages are not
+/// counts of reallocated or pending sectors; only use explicit sector counts.
+priv fn parse_drive(name: str, data: [u8]) -> Option<Drive> from {} fails { std.json.Bad } {
+    let stream = std.json.Cursor.new(data)
+    let .Some(doc) = stream.next_doc()? else { return .None }
+    let drive = Drive { name: name.clone(), model: doc.str_or("model_name", "")? }
+    if drive.model.is_empty() { drive.model = doc.str_or("model_family", "")? }
+    if doc.opt_field("smart_status")? is .Some(status) { drive.healthy = status.opt_bool("passed")? }
+    if doc.opt_field("temperature")? is .Some(temp) { drive.celsius = temp.opt_u64("current")? }
+    if doc.opt_field("power_on_time")? is .Some(time) { drive.hours = time.opt_u64("hours")? }
+    if doc.opt_field("nvme_smart_health_information_log")? is .Some(log) {
+        if drive.hours is .None { drive.hours = log.opt_u64("power_on_hours")? }
+        if drive.celsius is .None { drive.celsius = log.opt_u64("temperature")? }
+        if drive.healthy is .None && log.opt_u64("critical_warning")? is .Some(flags) {
+            drive.healthy = .Some(flags == 0)
+        }
+        drive.reallocated = log.opt_u64("reallocated_sector_count")?
+        drive.pending = log.opt_u64("current_pending_sector")?
+    }
+    if doc.opt_field("ata_smart_attributes")? is .Some(ata) {
+        let table = ata.field("table")?
+        while table.next_elem()? is .Some(attr) {
+            let id = attr.u64_or("id", 0)?
+            if id == 5 { drive.reallocated = attr.field("raw")?.opt_u64("value")? }
+            if id == 197 { drive.pending = attr.field("raw")?.opt_u64("value")? }
+        }
+    }
+    if drive.model.is_empty() && drive.healthy is .None && drive.hours is .None && drive.celsius is .None && drive.reallocated is .None && drive.pending is .None { return .None }
+    if stream.next_doc()? is .Some(_) { return .None }
+    .Some(drive)
+}
+
+priv fn read_drives() -> Option<Vec<Drive>> needs { std.sys.Fs } {
+    let dir = "/run/hemovane/smart"
+    let out: Vec<Drive> = []
+    for file in names_in(dir) {
+        if !file.ends_with(".json") || file.len() <= 5 { continue }
+        let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/$file", 1048576) ?? continue
+        let row = parse_drive(file[..file.len() - 5].clone(), data.view_of()) ?? continue
+        if row is .Some(drive) { out.push(drive.clone()) }
+    }
+    if out.is_empty() { return .None }
+    .Some(out)
+}

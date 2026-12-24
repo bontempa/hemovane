@@ -53,18 +53,33 @@ priv fn disk_names() -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// Labelled hardware monitors, or the kernel's thermal zones on machines without any.
-priv fn read_sensors() -> Vec<Sensor> needs { std.sys.Fs } {
+priv fn read_sensors(mut fans: Vec<Fan>) -> Vec<Sensor> needs { std.sys.Fs } {
     let out: Vec<Sensor> = []
     for chip in names_in("/sys/class/hwmon") {
         let base = "/sys/class/hwmon/$chip"
         let owner = slurp("$base/name").trim().clone()
         for file in names_in(base) {
+            if file.starts_with("fan") && file.ends_with("_input") {
+                let slot = file.replace("_input", "")
+                let label = slurp("$base/${slot}_label").trim().clone()
+                if label.is_empty() { label = "$owner $slot" }
+                if read_number("$base/$file") is .Some(rpm) {
+                    fans.push(Fan { name: label, rpm: rpm })
+                }
+            }
             if file.starts_with("temp") && file.ends_with("_input") {
                 let slot = file.replace("_input", "")
                 let label = slurp("$base/${slot}_label").trim().clone()
                 let milli = std.num.parse_u64(slurp("$base/$file").trim()) ?? 0
                 if label.is_empty() { label = "$owner ${slot.replace("temp", "")}" }
-                if milli > 0 { out.push(Sensor { name: label, milli: milli }) }
+                if milli > 0 {
+                    out.push(Sensor {
+                        name: label
+                        milli: milli
+                        high: temp_limit(slurp("$base/${slot}_max"))
+                        critical: temp_limit(slurp("$base/${slot}_crit"))
+                    })
+                }
             }
         }
     }
@@ -88,6 +103,7 @@ priv fn read_filesystems() -> Vec<Filesystem> needs { std.sys.Fs, Native } {
                 path: m.path.clone()
                 kind: m.kind.clone()
                 first: m.first
+                read_only: m.read_only
                 total: room[0]
                 used: room[1]
                 available: room[2]
@@ -108,19 +124,24 @@ priv fn take_snapshot() -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.U
             load_text.push(load[i])
         }
     }
+    let at = std.sys.Clock.now()
+    let stat = slurp("/proc/stat")
+    let fans: Vec<Fan> = []
+    let sensors = read_sensors(mut fans)
+    let hardware = read_hardware(move fans)
     Snapshot {
-        at_ns: std.sys.Clock.now()
-        cpus: parse_cpus(slurp("/proc/stat"))
+        at_ns: at
+        cpus: parse_cpus(stat)
         memory: parse_memory(slurp("/proc/meminfo"))
         load: load_text
         uptime: parse_uptime(slurp("/proc/uptime"))
-        network: parse_network(slurp("/proc/net/dev"))
+        network: read_network()
         disks: parse_disk_io(slurp("/proc/diskstats"), disk_names())
         filesystems: read_filesystems()
-        sensors: read_sensors()
+        sensors: sensors
         processes: read_processes()
         containers: containers
-        kernel: read_kernel()
-        hardware: read_hardware()
+        kernel: read_kernel(stat, Native.page_size())
+        hardware: hardware
     }
 }

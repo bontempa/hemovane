@@ -1,0 +1,124 @@
+namespace hemovane
+
+/// Stream the fourth column, not a string per field per socket. A read may split a row.
+priv struct SocketScan {
+    column: u64 = 0
+    inside: bool = false
+    zero: bool = false
+    counts: Connections = Connections {}
+}
+
+priv fn scan_sockets(mut scan: SocketScan, data: [u8], udp: bool) {
+    for c in data {
+        if c == '\n' { scan.column = 0; scan.inside = false; continue }
+        if scan.column > 4 { continue }
+        if c == ' ' || c == '\t' { scan.inside = false; continue }
+        if !scan.inside {
+            scan.column += 1
+            scan.inside = true
+            scan.zero = c == '0'
+        } else if scan.column == 4 {
+            scan.column = 5
+            if !scan.zero { continue }
+            if udp { scan.counts.udp += 1 }
+            else if c == 'A' { scan.counts.listening += 1 }
+            else if c == '1' { scan.counts.established += 1 }
+            else if c == '2' || c == '3' || c == 'C' { scan.counts.opening += 1 }
+            else if (c >= '4' && c <= '9') || c == 'B' { scan.counts.closing += 1 }
+        }
+    }
+}
+
+priv fn read_connections() -> Connections needs { std.sys.Fs } {
+    let out = Connections {}
+    let buffer = std.bytes.Bytes.new()
+    for table in ["tcp", "tcp6", "udp", "udp6"] {
+        let fd = std.sys.Fs.open("/proc/net/$table", .Read) ?? continue
+        defer std.sys.Fs.close_quiet(move fd)
+        let scan = SocketScan { counts: out }
+        loop {
+            buffer.clear()
+            let n = std.sys.Fs.read_some(fd, mut buffer) ?? break
+            if n == 0 { out = scan.counts; break }
+            scan_sockets(mut scan, buffer.view_of(), table.starts_with("udp"))
+        }
+    }
+    out.tracked = read_number("/proc/sys/net/netfilter/nf_conntrack_count") ?? 0
+    out.tracked_max = read_number("/proc/sys/net/netfilter/nf_conntrack_max") ?? 0
+    out
+}
+
+priv fn container_link(name: str) -> bool {
+    name.starts_with("docker") || name.starts_with("br-") || name.starts_with("veth") || name.starts_with("cni") || name.starts_with("podman")
+}
+
+priv struct RouteMask {
+    dest: u64
+    mask: u64
+}
+
+/// local_addrs doesn't supply interface names. Match connected bridge routes in
+/// /proc/net/route (little endian on the supported x86_64 and arm64 hosts).
+priv fn machine_addresses(ips: Vec<std.sys.Ipv4Addr>, routes: str, ipv6: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bridges: Vec<RouteMask> = []
+    for line in routes.lines() {
+        if !container_link(line) { continue }
+        let f = words(line)
+        if f.len() < 8 { continue }
+        let dest = std.num.parse_u64_radix(f[1], 16) ?? continue
+        let mask = std.num.parse_u64_radix(f[7], 16) ?? continue
+        if mask != 0 { bridges.push(RouteMask { dest: dest, mask: mask }) }
+    }
+    for ip in ips {
+        let octets = ip.octets()
+        if octets[0] == 127 { continue }
+        let addr = std.sys.Ipv4Addr.from_octets([octets[3], octets[2], octets[1], octets[0]]).bits().to_u64()
+        let hidden = for route in bridges {
+            if (addr & route.mask) == route.dest { break true }
+        } else { false }
+        if !hidden { out.push(ip.text()) }
+    }
+    for line in ipv6.lines() {
+        let f = words(line)
+        if f.len() != 6 || f[5] == "lo" || container_link(f[5]) || f[0].len() != 32 { continue }
+        let hex = f[0]
+        let text = ""
+        for i in 0..8 {
+            if i != 0 { text.push(":") }
+            text.push(hex[i * 4..i * 4 + 4])
+        }
+        let ip = std.sys.Ipv6Addr.parse(text) ?? continue
+        out.push(ip.text())
+    }
+    out
+}
+
+priv fn pretty_os(text: str) -> str {
+    for line in text.lines() {
+        if line.starts_with("PRETTY_NAME=") {
+            let s = line[12..].trim()
+            if s.len() >= 2 && ((s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'"))) {
+                return s[1..s.len() - 1].clone()
+            }
+            return s.clone()
+        }
+    }
+    ""
+}
+
+priv fn read_machine() -> Machine needs { std.sys.Fs, std.sys.Net, std.sys.Env } {
+    let arch = match std.os.host_arch() {
+        .Some(.X86_64) => "x86_64"
+        .Some(.Aarch64) => "aarch64"
+        .None => ""
+    }
+    Machine {
+        host: std.sys.Env.hostname() ?? ""
+        kernel: slurp("/proc/sys/kernel/osrelease").trim().clone()
+        os: pretty_os(slurp("/etc/os-release"))
+        arch: arch
+        cpu_name: parse_cpu_name(slurp("/proc/cpuinfo"))
+        addresses: machine_addresses(std.sys.Net.local_addrs() ?? [], slurp("/proc/net/route"), slurp("/proc/net/if_inet6"))
+    }
+}

@@ -1,11 +1,101 @@
 /// Fans, batteries, graphics, RAID and drive health.
 namespace hemovane
 
-/// Totals and gauges read at one instant.
-pub struct HardwareRaw {
-    pub now: Hardware = Hardware {}
+pub struct GtIdle {
+    pub card: str
+    pub ms: u64
 }
 
-priv fn read_hardware() -> HardwareRaw needs { std.sys.Fs } { HardwareRaw {} }
+pub struct HardwareRaw {
+    pub now: Hardware = Hardware {}
+    pub idle: Vec<GtIdle> = []
+}
 
-priv fn hardware_report(before: HardwareRaw, after: HardwareRaw, elapsed_ns: u64) -> Hardware { after.now.clone() }
+priv fn temp_limit(text: str) -> u64 {
+    let n = std.num.parse_u64(text.trim()) ?? 0
+    if n >= 1000 && n <= 150000 { n } else { 0 }
+}
+
+priv fn read_batteries() -> Vec<Battery> needs { std.sys.Fs } {
+    let out: Vec<Battery> = []
+    for name in names_in("/sys/class/power_supply") {
+        let base = "/sys/class/power_supply/$name"
+        if slurp("$base/type").trim() != "Battery" { continue }
+        let .Some(charge) = percent_tenths(slurp("$base/capacity").trim()) else { continue }
+        let status = slurp("$base/status").trim()
+        if status.is_empty() || status == "Unknown" { continue }
+        out.push(Battery { name: name.clone(), charge: charge, charging: status == "Charging" })
+    }
+    out
+}
+
+priv fn read_graphics(mut raw: HardwareRaw) needs { std.sys.Fs } {
+    for card in names_in("/sys/class/drm") {
+        if !card.starts_with("card") || !is_number(card[4..]) { continue }
+        let base = "/sys/class/drm/$card"
+        let dev = "$base/device"
+        let driver = ""
+        for line in slurp("$dev/uevent").lines() {
+            if line.starts_with("DRIVER=") { driver = line[7..].clone() }
+        }
+        let gpu = Gpu { name: card.clone(), driver: driver.clone() }
+        if driver == "i915" || driver == "xe" {
+            let idle = read_number("$base/power/rc6_residency_ms")
+            gpu.mhz = read_number("$base/gt_act_freq_mhz")
+            gpu.mhz_max = read_number("$base/gt_max_freq_mhz")
+            if driver == "xe" {
+                let gt = "$dev/tile0/gt0"
+                if idle is .None { idle = read_number("$gt/gtidle/idle_residency_ms") }
+                if gpu.mhz is .None { gpu.mhz = read_number("$gt/freq0/act_freq") }
+                if gpu.mhz_max is .None { gpu.mhz_max = read_number("$gt/freq0/max_freq") }
+            }
+            if idle is .Some(ms) { raw.idle.push(GtIdle { card: card.clone(), ms: ms }) }
+        } else if driver == "amdgpu" {
+            gpu.busy = percent_tenths(slurp("$dev/gpu_busy_percent").trim())
+            gpu.memory_used = read_number("$dev/mem_info_vram_used")
+            gpu.memory_total = read_number("$dev/mem_info_vram_total")
+            for chip in names_in("$dev/hwmon") {
+                if read_number("$dev/hwmon/$chip/temp1_input") is .Some(temp) {
+                    gpu.milli = .Some(temp)
+                    break
+                }
+            }
+        } else { continue }
+        raw.now.gpus.push(move gpu)
+    }
+    let root = "/proc/driver/nvidia/gpus"
+    for slot in names_in(root) {
+        let name = slot.clone()
+        for line in slurp("$root/$slot/information").lines() {
+            if line.starts_with("Model:") { name = line[6..].trim().clone() }
+        }
+        raw.now.gpus.push(Gpu { name: name, driver: "nvidia" })
+    }
+}
+
+priv fn read_hardware(move fans: Vec<Fan>) -> HardwareRaw needs { std.sys.Fs } {
+    let raw = HardwareRaw { now: Hardware { fans: fans } }
+    read_graphics(mut raw)
+    raw.now.batteries = read_batteries()
+    raw.now.raids = parse_mdstat(slurp("/proc/mdstat"))
+    raw.now.drives = read_drives()
+    raw
+}
+
+/// The time outside RC6 (deep idle), not a measurement of execution-unit occupancy.
+priv fn hardware_report(before: HardwareRaw, after: HardwareRaw, elapsed_ns: u64) -> Hardware {
+    let result = after.now.clone()
+    let ms = elapsed_ns / 1000000
+    if ms == 0 { return result }
+    for a in after.idle {
+        for b in before.idle {
+            if a.card != b.card || a.ms < b.ms { continue }
+            for i in 0..result.gpus.len() {
+                if result.gpus[i].name == a.card {
+                    result.gpus[i].busy = .Some(share(growth(a.ms - b.ms, ms), ms))
+                }
+            }
+        }
+    }
+    result
+}

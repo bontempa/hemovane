@@ -1,13 +1,182 @@
-/// The kernel's general counters: CPU split, swap traffic, sockets, interrupts, pressure, identity.
+/// Gauges and cumulative counters used for one interval.
 namespace hemovane
 
-/// Running totals and gauges read at one instant.
 pub struct KernelRaw {
     pub machine: Machine = Machine {}
+    pub parts: CpuParts = CpuParts {}
+    pub ticks: u64 = 0
+    pub swap_in: Option<u64> = .None
+    pub swap_out: Option<u64> = .None
+    pub connections: Connections = Connections {}
+    pub interrupts: Vec<Interrupt> = []
+    pub wireless: Vec<Wireless> = []
+    pub pressure: Pressure = Pressure {}
 }
 
-priv fn read_kernel() -> KernelRaw needs { std.sys.Fs, std.sys.Net, std.sys.Env } { KernelRaw {} }
+priv fn read_number(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let n = std.num.parse_u64(slurp(path).trim()) ?? return .None
+    .Some(n)
+}
+
+priv fn read_network() -> Vec<Counter> needs { std.sys.Fs } {
+    let rows = parse_network(slurp("/proc/net/dev"))
+    for row in mut rows {
+        let base = "/sys/class/net/${row.name}"
+        let state = slurp("$base/operstate").trim()
+        row.up = state == "up" || (state == "unknown" && slurp("$base/carrier").trim() == "1")
+        let speed = read_number("$base/speed") ?? 0
+        if speed < 4294967295 { row.speed = speed * 1000000 }
+    }
+    rows
+}
+
+/// The intr line can have thousands of trailing per-vector values.
+priv fn stat_total(rest: str) -> u64 {
+    let s = rest.trim()
+    let end = s.find(" ") ?? s.len()
+    std.num.parse_u64(s[..end]) ?? 0
+}
+
+priv fn parse_stat_totals(mut raw: KernelRaw, text: str) {
+    for line in text.lines() {
+        if line.starts_with("cpu ") {
+            let f = words(line)
+            for i in 1..9 { raw.ticks += number_at(f, i) }
+            // Linux already charged guest and guest_nice to user and nice.
+            raw.parts.user = growth(number_at(f, 9), number_at(f, 1))
+            raw.parts.nice = growth(number_at(f, 10), number_at(f, 2))
+            raw.parts.guest = number_at(f, 9) + number_at(f, 10)
+            raw.parts.system = number_at(f, 3)
+            raw.parts.iowait = number_at(f, 5)
+            raw.parts.irq = number_at(f, 6) + number_at(f, 7)
+            raw.parts.steal = number_at(f, 8)
+        }
+        if line.starts_with("ctxt ") { raw.parts.switches = stat_total(line[5..]) }
+        if line.starts_with("intr ") { raw.parts.interrupts = stat_total(line[5..]) }
+        if line.starts_with("softirq ") { raw.parts.soft_interrupts = stat_total(line[8..]) }
+    }
+}
+
+priv fn parse_swap(mut raw: KernelRaw, text: str, page: u64) {
+    for line in text.lines() {
+        if line.starts_with("pswpin ") || line.starts_with("pswpout ") {
+            let f = words(line)
+            if f.len() < 2 { continue }
+            let n = std.num.parse_u64(f[1]) ?? continue
+            if f[0] == "pswpin" { raw.swap_in = .Some(n * page) }
+            else { raw.swap_out = .Some(n * page) }
+        }
+    }
+}
+
+priv fn swap_rate(b: Option<u64>, a: Option<u64>, ns: u64) -> u64 {
+    let .Some(start) = b else { return 0 }
+    let .Some(end) = a else { return 0 }
+    per_second(growth(start, end), ns)
+}
+
+priv fn parse_interrupts(text: str) -> Vec<Interrupt> {
+    let rows: Vec<Interrupt> = []
+    let cores: u64 = 0
+    for line in text.lines() {
+        let f = words(line)
+        if f.is_empty() { continue }
+        if f[0].starts_with("CPU") { cores = f.len(); continue }
+        if cores == 0 || f.len() <= cores || !f[0].ends_with(":") { continue }
+        let sum: u64 = 0
+        for i in 1..cores + 1 { sum += number_at(f, i) }
+        let name = f[0].replace(":", "")
+        if is_number(name) && f.len() > cores + 1 { name.push(" ${f[f.len() - 1]}") }
+        rows.push(Interrupt { name: name, rate: sum })
+    }
+    rows
+}
+
+priv fn interrupt_rates(before: Vec<Interrupt>, after: Vec<Interrupt>, ns: u64) -> Vec<Interrupt> {
+    let rates: Vec<Interrupt> = []
+    for a in after {
+        for b in before {
+            if a.name == b.name {
+                let rate = per_second(growth(b.rate, a.rate), ns)
+                if rate > 0 { rates.push(Interrupt { name: a.name.clone(), rate: rate }) }
+                break
+            }
+        }
+    }
+    rates.sort_by { a, b => b.rate.cmp(a.rate) }
+    let out: Vec<Interrupt> = []
+    for i in 0..std.num.min(10, rates.len()) { out.push(rates[i].clone()) }
+    out
+}
+
+priv fn percent_tenths(text: str) -> Option<u64> {
+    let n = std.num.parse_f64(text) ?? return .None
+    if n >= 0.0 && n <= 100.0 { return .Some((n * 10.0).round().to_u64()) }
+    .None
+}
+
+priv fn parse_pressure(text: str) -> u64 {
+    for line in text.lines() {
+        if line.starts_with("some ") {
+            for field in words(line) {
+                if field.starts_with("avg10=") { return percent_tenths(field[6..]) ?? 0 }
+            }
+        }
+    }
+    0
+}
+
+priv fn parse_wireless(text: str) -> Vec<Wireless> {
+    let rows: Vec<Wireless> = []
+    for line in text.lines() {
+        let f = words(line)
+        if f.len() < 4 || !f[0].ends_with(":") || !f[3].starts_with("-") { continue }
+        let level = f[3].clone()
+        let signal = std.num.parse_u64(level[1..].clone().replace(".", "")) ?? continue
+        if signal > 0 && signal <= 127 {
+            rows.push(Wireless { name: f[0].replace(":", ""), weakness: signal })
+        }
+    }
+    rows
+}
+
+priv fn read_kernel(stat: str, page: u64) -> KernelRaw needs { std.sys.Fs, std.sys.Net, std.sys.Env } {
+    let raw = KernelRaw {}
+    parse_stat_totals(mut raw, stat)
+    parse_swap(mut raw, slurp("/proc/vmstat"), page)
+    raw.interrupts = parse_interrupts(slurp("/proc/interrupts"))
+    raw.wireless = parse_wireless(slurp("/proc/net/wireless"))
+    raw.pressure = Pressure {
+        cpu: parse_pressure(slurp("/proc/pressure/cpu"))
+        memory: parse_pressure(slurp("/proc/pressure/memory"))
+        io: parse_pressure(slurp("/proc/pressure/io"))
+    }
+    raw.machine = read_machine()
+    raw.connections = read_connections()
+    raw
+}
 
 priv fn kernel_report(before: KernelRaw, after: KernelRaw, elapsed_ns: u64) -> Kernel {
-    Kernel { machine: after.machine.clone() }
+    let total = growth(before.ticks, after.ticks)
+    Kernel {
+        machine: after.machine.clone()
+        connections: after.connections
+        wireless: after.wireless.clone()
+        interrupts: interrupt_rates(before.interrupts, after.interrupts, elapsed_ns)
+        pressure: after.pressure
+        swap_in: swap_rate(before.swap_in, after.swap_in, elapsed_ns)
+        swap_out: swap_rate(before.swap_out, after.swap_out, elapsed_ns)
+        parts: CpuParts {
+            user: share(growth(before.parts.user, after.parts.user), total)
+            nice: share(growth(before.parts.nice, after.parts.nice), total)
+            system: share(growth(before.parts.system, after.parts.system), total)
+            guest: share(growth(before.parts.guest, after.parts.guest), total)
+            irq: share(growth(before.parts.irq, after.parts.irq), total)
+            iowait: share(growth(before.parts.iowait, after.parts.iowait), total)
+            steal: share(growth(before.parts.steal, after.parts.steal), total)
+            switches: per_second(growth(before.parts.switches, after.parts.switches), elapsed_ns)
+            interrupts: per_second(growth(before.parts.interrupts, after.parts.interrupts), elapsed_ns)
+            soft_interrupts: per_second(growth(before.parts.soft_interrupts, after.parts.soft_interrupts), elapsed_ns)
+        }
+    }
 }

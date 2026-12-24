@@ -1,0 +1,38 @@
+namespace hemovane
+
+test "mdstat distinguishes inactive, failed members, recovery and complete mirrors" {
+    let raids = parse_mdstat("Personalities : [raid1] [raid5]\nmd0 : active raid1 sda1[0] sdb1[1]\n  1024 blocks super 1.2 [2/2] [UU]\nmd1 : active raid5 sda2[0] sdb2[1](F) sdc2[2]\n  2048 blocks level 5 [3/2] [U_U]\nmd2 : inactive sda3[0](S)\n  512 blocks super 1.2\nmd3 : active raid1 sdc3[1] sdd3[2]\n  1024 blocks [2/1] [_U]\n  [==>........] recovery = 23.7% (242/1024) finish=0.3min\nunused devices: <none>\n")
+    assert raids.len() == 4
+    assert raids[0].running && raids[0].level == "raid1" && raids[0].present == 2 && raids[0].expected == 2
+    assert raids[0].rebuilt is .None
+    assert raids[1].present == 2 && raids[1].expected == 3
+    assert !raids[2].running && raids[2].level == ""
+    assert raids[3].running && raids[3].present == 1 && raids[3].expected == 2
+    assert raids[3].rebuilt == .Some(237)
+}
+
+test "SMART ATA raw values, not normalized scores" {
+    let text = "{\"model_name\":\"Desk\",\"smart_status\":{\"passed\":false},\"temperature\":{\"current\":39},\"power_on_time\":{\"hours\":1100},\"ata_smart_attributes\":{\"table\":[{\"id\":5,\"value\":100,\"raw\":{\"value\":8}},{\"id\":197,\"raw\":{\"value\":0}}]}}"
+    let .Some(d) = (parse_drive("sda", std.bytes.of_str(text)) ?? .None) else { assert false; return }
+    assert d.model == "Desk" && d.name == "sda"
+    assert d.healthy == .Some(false) && d.celsius == .Some(39) && d.hours == .Some(1100)
+    assert d.reallocated == .Some(8) && d.pending == .Some(0)
+}
+
+test "NVMe health log and missing attributes" {
+    let text = "{\"model_name\":\"Flash\",\"nvme_smart_health_information_log\":{\"temperature\":44,\"critical_warning\":0,\"media_errors\":1,\"power_on_hours\":97}}"
+    let .Some(d) = (parse_drive("nvme0", std.bytes.of_str(text)) ?? .None) else { assert false; return }
+    assert d.healthy == .Some(true) && d.hours == .Some(97) && d.celsius == .Some(44)
+    assert d.pending is .None && d.reallocated is .None
+    assert (parse_drive("sda", std.bytes.of_str("{}")) ?? .None) is .None
+    assert (parse_drive("sda", std.bytes.of_str("{bad")) ?? .None) is .None
+}
+
+test "Intel busy is the complement of deep idle; resets are unknown" {
+    let a = HardwareRaw { idle: [GtIdle { card: "card0", ms: 3200 }] }
+    let b = HardwareRaw { idle: [GtIdle { card: "card0", ms: 4700 }], now: Hardware { gpus: [Gpu { name: "card0", driver: "i915" }] } }
+    assert hardware_report(a, b, 2000000000).gpus[0].busy == .Some(250)
+    a.idle[0].ms = 5100
+    assert hardware_report(a, b, 2000000000).gpus[0].busy is .None
+    assert temp_limit("85000\n") == 85000 && temp_limit("65535000") == 0 && temp_limit("") == 0
+}

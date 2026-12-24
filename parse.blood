@@ -13,6 +13,14 @@ pub struct Counter {
     pub name: str
     pub input: u64
     pub output: u64
+    pub up: bool = false
+    pub speed: u64 = 0
+    pub errors_in: u64 = 0
+    pub errors_out: u64 = 0
+    pub reads: u64 = 0
+    pub writes: u64 = 0
+    pub read_ms: u64 = 0
+    pub write_ms: u64 = 0
 }
 
 /// One mounted filesystem.
@@ -22,6 +30,7 @@ pub struct Mount {
     pub kind: str
     /// False when an earlier line already mounted the same device somewhere else.
     pub first: bool
+    pub read_only: bool = false
 }
 
 /// Splits on runs of spaces and tabs, dropping empty pieces.
@@ -64,6 +73,13 @@ priv fn parse_memory(text: str) -> Memory {
             let bytes = number_at(f, 1) * 1024
             if f[0] == "MemTotal:" { m.total = bytes }
             if f[0] == "MemAvailable:" { m.available = bytes }
+            if f[0] == "MemFree:" { m.free = bytes }
+            if f[0] == "Buffers:" { m.buffers = bytes }
+            if f[0] == "Cached:" { m.cached = bytes }
+            if f[0] == "Active:" { m.active = bytes }
+            if f[0] == "Inactive:" { m.inactive = bytes }
+            if f[0] == "Shmem:" { m.shared = bytes }
+            if f[0] == "Slab:" { m.slab = bytes }
             if f[0] == "SwapTotal:" { m.swap_total = bytes }
             if f[0] == "SwapFree:" { m.swap_free = bytes }
         }
@@ -80,7 +96,13 @@ priv fn parse_network(text: str) -> Vec<Counter> {
             let name = halves[0].trim()
             let f = words(halves[1])
             if name != "lo" && f.len() >= 9 {
-                out.push(Counter { name: name, input: number_at(f, 0), output: number_at(f, 8) })
+                out.push(Counter {
+                    name: name
+                    input: number_at(f, 0)
+                    output: number_at(f, 8)
+                    errors_in: number_at(f, 2)
+                    errors_out: number_at(f, 10)
+                })
             }
         }
     }
@@ -98,6 +120,10 @@ priv fn parse_disk_io(text: str, whole: Vec<str>) -> Vec<Counter> {
                 name: f[2].clone()
                 input: number_at(f, 5) * 512
                 output: number_at(f, 9) * 512
+                reads: number_at(f, 3)
+                read_ms: number_at(f, 6)
+                writes: number_at(f, 7)
+                write_ms: number_at(f, 10)
             })
         }
     }
@@ -118,7 +144,7 @@ priv fn parse_mounts(text: str) -> Vec<Mount> {
         if f.len() >= 3 && f[0].starts_with("/dev/") {
             let first = !seen.contains(f[0])
             if first { seen.push(f[0].clone()) }
-            out.push(Mount { device: f[0].clone(), path: unescape_mount(f[1]), kind: f[2].clone(), first: first })
+            out.push(Mount { device: f[0].clone(), path: unescape_mount(f[1]), kind: f[2].clone(), first: first, read_only: f.len() > 3 && f[3].split(",").contains("ro") })
         }
     }
     out

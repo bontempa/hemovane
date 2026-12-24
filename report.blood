@@ -21,13 +21,30 @@ priv fn cpu_share(before: CpuTimes, after: CpuTimes) -> u64 {
     share(growth(before.busy, after.busy), growth(before.total, after.total))
 }
 
+priv fn wait_us(ms: u64, ops: u64) -> u64 {
+    if ops == 0 { return 0 }
+    (ms.to_f64() * 1000.0 / ops.to_f64()).round().to_u64()
+}
+
 /// Rates for devices present in both readings.
 priv fn flows(before: Vec<Counter>, after: Vec<Counter>, elapsed_ns: u64) -> Vec<Flow> {
     let out: Vec<Flow> = []
     for a in after {
         for b in before {
             if a.name == b.name {
+                let reads = growth(b.reads, a.reads)
+                let writes = growth(b.writes, a.writes)
                 out.push(Flow {
+                    input_total: a.input
+                    output_total: a.output
+                    up: a.up
+                    speed: a.speed
+                    errors_in: per_second(growth(b.errors_in, a.errors_in), elapsed_ns)
+                    errors_out: per_second(growth(b.errors_out, a.errors_out), elapsed_ns)
+                    reads: per_second(reads, elapsed_ns)
+                    writes: per_second(writes, elapsed_ns)
+                    read_wait: wait_us(growth(b.read_ms, a.read_ms), reads)
+                    write_wait: wait_us(growth(b.write_ms, a.write_ms), writes)
                     name: a.name.clone()
                     input: per_second(growth(b.input, a.input), elapsed_ns)
                     output: per_second(growth(b.output, a.output), elapsed_ns)

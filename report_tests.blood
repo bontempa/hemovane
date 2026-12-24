@@ -1,5 +1,25 @@
 namespace hemovane
 
+test "memory counters are bytes and total network errors become rates" {
+    let m = parse_memory("MemFree: 3 kB\nActive: 2 kB\nInactive: 10 kB\nShmem: 8 kB\nSlab: 1 kB\nBuffers: 6 kB\nCached: 7 kB\n")
+    assert m.free == 3072 && m.active == 2048 && m.inactive == 10240 && m.shared == 8192
+    assert m.slab == 1024 && m.buffers == 6144 && m.cached == 7168
+    let b = parse_network("eth0: 2 1 1 0 0 0 0 0 4 1 2 0")
+    let a = parse_network("eth0: 8 3 3 0 0 0 0 0 8 3 6 0")
+    let n = flows(b, a, 2000000000)
+    assert n[0].input_total == 8 && n[0].output_total == 8
+    assert n[0].errors_in == 1 && n[0].errors_out == 2
+}
+
+test "disk waits divide elapsed IO milliseconds by operations, not rates" {
+    let b = parse_disk_io("8 0 sda 2 0 8 6 3 0 4 3", ["sda"])
+    let a = parse_disk_io("8 0 sda 6 0 16 9 3 0 4 5", ["sda"])
+    let d = flows(b, a, 2000000000)
+    assert d[0].input_total == 8192 && d[0].output_total == 2048
+    assert d[0].reads == 2 && d[0].read_wait == 750
+    assert d[0].writes == 0 && d[0].write_wait == 0
+}
+
 test "share is in tenths and capped" {
     assert share(1, 4) == 250
     assert share(9, 4) == 1000

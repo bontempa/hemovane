@@ -33,11 +33,12 @@ test "disk counters keep whole devices only" {
 }
 
 test "repeat mounts are marked and paths unescaped" {
-    let m = parse_mounts("proc /proc proc rw 0 0\n/dev/sda1 /my\\040disk ext4 rw 0 0\n/dev/sda1 /again ext4 rw 0 0\n")
+    let m = parse_mounts("proc /proc proc rw 0 0\n/dev/sda1 /my\\040disk ext4 rw 0 0\n/dev/sda1 /again ext4 ro,nosuid 0 0\n")
     assert m.len() == 2
     assert m[0].path == "/my disk"
     assert m[0].first
     assert !m[1].first
+    assert !m[0].read_only && m[1].read_only
 }
 
 test "cpu name and keyed values" {
