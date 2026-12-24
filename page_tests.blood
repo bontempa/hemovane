@@ -1,0 +1,12 @@
+namespace hemovane
+
+test "dashboard is one small self-contained document" {
+    assert PAGE.starts_with("<!doctype html>")
+    assert PAGE.ends_with("</body></html>\n")
+    assert !PAGE[1..].contains("<!doctype")
+    assert !PAGE.contains("https://")
+    assert !PAGE.contains("http://")
+    assert !PAGE.contains("src=\"//")
+    assert !PAGE.contains("href=\"//")
+    assert PAGE.len() < 120000
+}
