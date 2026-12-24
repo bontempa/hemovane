@@ -29,3 +29,33 @@ test "container cpu is a share of one core" {
     assert r[0].cpu == 500
     assert r[0].age == 60
 }
+
+test "Podman compatible response, published ports and paths" {
+    let id = std.text.repeat("cf", 32)
+    let binding = "{\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\"}"
+    let text = "[{\"Id\":\"$id\",\"Names\":[\"web\"],\"Command\":\"run me\",\"HostConfig\":{\"NetworkMode\":\"host\"},\"Ports\":[$binding,$binding,{\"PrivatePort\":22}]}]"
+    let list = parse_containers(std.bytes.of_str(text))?
+    assert list[0].ports == "8080->80/tcp"
+    assert list[0].command == "run me" && list[0].host_network
+    assert podman_socket("/runtime", "42") == "/runtime/podman/podman.sock"
+    assert podman_socket("", "42") == "/run/user/42/podman/podman.sock"
+    let paths = container_groups("podman", id, "42")
+    assert paths.contains("/sys/fs/cgroup/user.slice/user-42.slice/user@42.service/user.slice/libpod-$id.scope")
+    assert paths.contains("/sys/fs/cgroup/machine.slice/libpod-$id.scope")
+    assert container_groups("podman", "../../bad", "42").is_empty()
+}
+
+test "container limits, cache and multi-device rates" {
+    assert container_cpu_limit("max 100000") == 0
+    assert container_cpu_limit("150000 100000") == 1500
+    assert container_memory("4096\n", "anon 20\ninactive_file 1000\n") == 3096
+    assert container_memory("10", "inactive_file 20") == 0
+    let c = Container { id: "a", name: "a", image: "", status: "", engine: "podman" }
+    let b = c.clone()
+    c.disk = container_disk("8:0 rbytes=40 wbytes=26 rios=1\n8:1 wbytes=4 rbytes=2\n")
+    c.network = container_network("lo: 99 0 0 0 0 0 0 0 99\net0: 20 0 0 0 0 0 0 0 8\net1: 6 0 0 0 0 0 0 0 4")
+    let rows = crates([b], [c], 2000000000, 10)
+    assert rows[0].read == 21 && rows[0].written == 15
+    assert rows[0].received == 13 && rows[0].sent == 6
+    assert rows[0].engine == "podman"
+}

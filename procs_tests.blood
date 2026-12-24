@@ -42,3 +42,48 @@ test "sorting is stable by pid on ties" {
     assert t[1].pid == 3
     assert t[2].pid == 9
 }
+
+test "process ownership, resident memory and bounded arguments" {
+    let users = passwd_names("root:x:0:0::/:/bin/sh\nalex:x:42:7::/:/bin/sh\n")
+    let status = "Name:\tworker\nUid:\t0\t42\t0\t0\nVmRSS:\t  17 kB\n"
+    assert (users.lookup(effective_uid(status)) ?? "") == "alex"
+    assert (users.lookup("99") ?? "99") == "99"
+    assert (resident_bytes(status) ?? 0) == 17408
+    assert command_text(std.bytes.of_str("cat\0a b\0")) == "cat a b"
+    assert command_text(std.bytes.of_str("")) == ""
+    let long = std.text.repeat("é", 1025)
+    assert command_text(std.bytes.of_str(long)) == std.text.repeat("é", 1024)
+}
+
+test "stat field numbers, CPU seconds, counts and process IO" {
+    let text = "4 (name) R 1 1 1 0 -1 0 0 0 0 0 230 12 0 0 20 -7 7 0 999 4096 25 0 0 0 0 0 0 0 0 0 0 0 0 0 0 3"
+    let .Some(a) = parse_process(text) else {
+        assert false
+        return
+    }
+    assert a.nice == -7 && a.core == 3 && a.virtual_memory == 4096
+    let b = a.clone()
+    b.io = process_io("read_bytes: 10\nwrite_bytes: 15\n")
+    a.io = process_io("read_bytes: 30\nwrite_bytes: 5\ncancelled_write_bytes: 8\n")
+    let t = tasks([b.clone()], [a.clone()], 2000000000, 4096, 100)
+    assert t[0].seconds == 2
+    assert (t[0].read ?? 0) == 10 && (t[0].write ?? 99) == 0
+    assert process_io("").read is .None
+    b.started = 0
+    b.state = "Z"
+    assert tasks([b.clone()], [a.clone()], 1000, 4096, 100)[0].read is .None
+    let counts = count_tasks([b, a, proc(2, 3, 4, 5)])
+    assert counts.running == 1 && counts.sleeping == 1 && counts.other == 1 && counts.threads == 15
+}
+
+test "program rates are unknown if a member is unreadable" {
+    let rows = tasks([], [proc(1, 1, 0, 4), proc(2, 2, 0, 7), proc(3, 3, 0, 1)], 1, 1, 1)
+    rows[0].read = .Some(3)
+    rows[1].read = .Some(5)
+    rows[1].cpu = 20
+    rows[2].name = "other"
+    let groups = programs(rows)
+    assert groups.len() == 2 && groups[0].count == 2
+    assert groups[0].memory == 11 && groups[0].cpu == 20
+    assert (groups[0].read ?? 0) == 8 && groups[0].write is .None
+}

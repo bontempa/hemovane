@@ -1,4 +1,4 @@
-/// Containers: names and health from Docker's socket, usage from the kernel's control groups.
+/// Containers: names and health from engine sockets, usage from the kernel's control groups.
 namespace hemovane
 
 const DOCKER_SOCKET: str = "/var/run/docker.sock"
@@ -12,6 +12,20 @@ pub struct Container {
     pub cpu_usec: u64 = 0
     pub memory: u64 = 0
     pub started: u64 = 0
+    pub engine: str = "docker"
+    pub command: str = ""
+    pub ports: str = ""
+    pub host_network: bool = false
+    pub memory_limit: u64 = 0
+    pub cpu_limit: u64 = 0
+    pub disk: ContainerBytes = ContainerBytes {}
+    pub network: ContainerBytes = ContainerBytes {}
+}
+
+@derive(Copy)
+pub struct ContainerBytes {
+    pub input: u64 = 0
+    pub output: u64 = 0
 }
 
 /// Health when the container reports it, otherwise its state.
@@ -31,6 +45,26 @@ priv fn is_container_id(id: str) -> bool {
     true
 }
 
+/// A v4 and v6 binding of the same port needs only one entry.
+priv fn published_ports(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(ports) = c.opt_field("Ports")? else { return "" }
+    let seen: Set<str> = Set.new()
+    let text = ""
+    while ports.next_elem()? is .Some(p) {
+        let outside = p.u64_or("PublicPort", 0)?
+        let inside = p.u64_or("PrivatePort", 0)?
+        if outside == 0 || inside == 0 { continue }
+        let protocol = p.str_or("Type", "tcp")?
+        let binding = "$outside->$inside/$protocol"
+        if !seen.contains(binding) {
+            if !text.is_empty() { text.push(", ") }
+            text.push(binding)
+            seen.insert(binding)
+        }
+    }
+    text
+}
+
 /// Reads Docker's `/containers/json` reply.
 priv fn parse_containers(body: [u8]) -> Vec<Container> fails { std.json.Bad } {
     let out: Vec<Container> = []
@@ -39,10 +73,15 @@ priv fn parse_containers(body: [u8]) -> Vec<Container> fails { std.json.Bad } {
         let id = c.field("Id")?.as_str()?
         // the id becomes part of a path, so accept nothing but a real one
         if !is_container_id(id) { continue }
+        let host = false
+        if c.opt_field("HostConfig")? is .Some(config) { host = config.str_or("NetworkMode", "")? == "host" }
         let name = c.field("Names")?.index(0)?.as_str()?
         out.push(Container {
             id: id
             name: name.replace("/", "")
+            command: c.str_or("Command", "")?
+            ports: published_ports(c)?
+            host_network: host
             image: c.str_or("Image", "")?
             status: container_status(c.str_or("State", "")?, c.str_or("Status", "")?)
         })
@@ -62,13 +101,13 @@ priv fn reply_body(raw: [u8]) -> Option<Vec<u8>> {
     .None
 }
 
-/// Asks Docker for its running containers. Nothing when Docker is absent, refused or slow.
-priv fn docker_list() -> Option<Vec<Container>> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// Docker-compatible list endpoint. Never send a modifying request.
+priv fn engine_list(socket: str, engine: str) -> Option<Vec<Container>> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let raw = try {
-        let fd = std.sys.Unix.connect(DOCKER_SOCKET)?
+        let fd = std.sys.Unix.connect(socket)?
         defer std.sys.Net.close_quiet(move fd)
         std.sys.Net.set_nonblocking(fd, true)?
-        let until = std.sys.Clock.now() + 2000000000
+        let until = std.sys.Clock.now() + 750000000
         let ask = std.bytes.Bytes.new()
         // HTTP/1.0 keeps the reply unchunked and ends it by closing
         ask.push_str("GET /containers/json HTTP/1.0\r\nHost: docker\r\n\r\n")
@@ -84,46 +123,138 @@ priv fn docker_list() -> Option<Vec<Container>> needs { std.sys.Unix, std.sys.Ne
     }
     let .Some(body) = reply_body(raw.view_of()) else { return .None }
     let list = parse_containers(body) ?? return .None
+    for c in mut list { c.engine = engine.clone() }
     .Some(list)
 }
 
-/// Adds usage from the control group, whichever of the two standard layouts Docker uses.
-priv fn read_containers(hz: u64) -> Option<Vec<Container>> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let .Some(list) = docker_list() else { return .None }
-    for c in mut list {
-        let group = "/sys/fs/cgroup/system.slice/docker-${c.id}.scope"
+priv fn podman_socket(runtime: str, uid: str) -> str {
+    if runtime.starts_with("/") { return "$runtime/podman/podman.sock" }
+    if !is_number(uid) { return "" }
+    "/run/user/$uid/podman/podman.sock"
+}
+
+/// Rootless systemd places scopes below the user's manager, rootful under machine.slice.
+priv fn container_groups(engine: str, id: str, uid: str) -> Vec<str> {
+    if !is_container_id(id) { return [] }
+    let root = "/sys/fs/cgroup"
+    if engine == "docker" { return ["$root/system.slice/docker-$id.scope", "$root/docker/$id"] }
+    let scope = "libpod-$id.scope"
+    let paths: Vec<str> = []
+    if is_number(uid) {
+        let user = "$root/user.slice/user-$uid.slice/user@$uid.service"
+        paths.push("$user/user.slice/$scope")
+        paths.push("$user/app.slice/$scope")
+        paths.push("$user/machine.slice/$scope")
+        paths.push("$user/$scope")
+    }
+    paths.push("$root/machine.slice/$scope")
+    paths.push("$root/system.slice/$scope")
+    paths.push("$root/libpod_parent/libpod-$id")
+    paths
+}
+
+priv fn container_cpu_limit(text: str) -> u64 {
+    let f = std.text.split_whitespace(text)
+    let period = number_at(f, 1)
+    if period == 0 { return 0 }
+    (number_at(f, 0).to_f64() * 1000.0 / period.to_f64()).round().to_u64()
+}
+
+/// docker stats subtracts inactive file cache from cgroup v2 memory.current.
+priv fn container_memory(current: str, stats: str) -> u64 {
+    let bytes = std.num.parse_u64(current.trim()) ?? 0
+    growth(keyed(stats, "inactive_file"), bytes)
+}
+
+priv fn container_disk(text: str) -> ContainerBytes {
+    let totals = ContainerBytes {}
+    for field in std.text.split_whitespace(text) {
+        if field.starts_with("rbytes=") { totals.input += std.num.parse_u64(field[7..]) ?? 0 }
+        if field.starts_with("wbytes=") { totals.output += std.num.parse_u64(field[7..]) ?? 0 }
+    }
+    totals
+}
+
+priv fn container_network(text: str) -> ContainerBytes {
+    let totals = ContainerBytes {}
+    for n in parse_network(text) {
+        totals.input += n.input
+        totals.output += n.output
+    }
+    totals
+}
+
+priv fn read_group(mut c: Container, uid: str, hz: u64) needs { std.sys.Fs } {
+    for group in container_groups(c.engine, c.id, uid) {
         let cpu = slurp("$group/cpu.stat")
-        if cpu.is_empty() {
-            group = "/sys/fs/cgroup/docker/${c.id}"
-            cpu = slurp("$group/cpu.stat")
-        }
+        if cpu.is_empty() { continue }
         c.cpu_usec = keyed(cpu, "usage_usec")
-        c.memory = std.num.parse_u64(slurp("$group/memory.current").trim()) ?? 0
-        // the first process lives exactly as long as the container
+        c.memory = container_memory(slurp("$group/memory.current"), slurp("$group/memory.stat"))
+        c.memory_limit = std.num.parse_u64(slurp("$group/memory.max").trim()) ?? 0
+        c.cpu_limit = container_cpu_limit(slurp("$group/cpu.max"))
+        c.disk = container_disk(slurp("$group/io.stat"))
+        let procs = slurp("$group/cgroup.procs")
+        if procs.is_empty() && c.engine == "podman" { procs = slurp("$group/container/cgroup.procs") }
         let oldest = std.u64.MAX
-        for pid in slurp("$group/cgroup.procs").lines() {
-            if is_number(pid) {
-                if parse_process(slurp("/proc/$pid/stat")) is .Some(p) { oldest = std.num.min(oldest, p.started) }
+        let first = ""
+        for pid in procs.lines() {
+            if !is_number(pid) { continue }
+            if parse_process(slurp("/proc/$pid/stat")) is .Some(p) {
+                if first.is_empty() { first = pid.clone() }
+                oldest = std.num.min(oldest, p.started)
             }
         }
         if oldest != std.u64.MAX { c.started = oldest / std.num.max(hz, 1) }
+        if !c.host_network && !first.is_empty() {
+            c.network = container_network(slurp("/proc/$first/net/dev"))
+        }
+        return
     }
-    .Some(list)
+}
+
+priv fn read_containers(hz: u64) -> Option<Vec<Container>> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } {
+    let uid = effective_uid(slurp("/proc/self/status"))
+    let runtime = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
+    let local = podman_socket(runtime, uid)
+    let sockets: Vec<str> = [DOCKER_SOCKET, "/run/podman/podman.sock"]
+    if !local.is_empty() && !sockets.contains(local) { sockets.push(local) }
+    let out: Vec<Container> = []
+    let answered = false
+    for path in sockets {
+        let engine = if path == DOCKER_SOCKET { "docker" } else { "podman" }
+        let .Some(list) = engine_list(path, engine) else { continue }
+        answered = true
+        for c in mut list {
+            read_group(mut c, uid, hz)
+            out.push(c.clone())
+        }
+    }
+    if answered { .Some(out) } else { .None }
 }
 
 /// Container rows, busiest first. One that restarted has a smaller total and reads as idle once.
 priv fn crates(before: Vec<Container>, after: Vec<Container>, elapsed_ns: u64, uptime: u64) -> Vec<Crate> {
-    let earlier: Map<str, u64> = Map.new()
-    for b in before { earlier.insert(b.id.clone(), b.cpu_usec) }
+    let earlier: Map<str, (u64, ContainerBytes, ContainerBytes)> = Map.new()
+    for b in before { earlier.insert("${b.engine}:${b.id}", (b.cpu_usec, b.disk, b.network)) }
     let out: Vec<Crate> = []
     for a in after {
-        let old = earlier.lookup(a.id) ?? a.cpu_usec
+        let old = earlier.lookup("${a.engine}:${a.id}") ?? (a.cpu_usec, a.disk, a.network)
         out.push(Crate {
+            id: a.id.clone()
+            engine: a.engine.clone()
+            command: a.command.clone()
+            ports: a.ports.clone()
+            memory_limit: a.memory_limit
+            cpu_limit: a.cpu_limit
+            read: per_second(growth(old.1.input, a.disk.input), elapsed_ns)
+            written: per_second(growth(old.1.output, a.disk.output), elapsed_ns)
+            received: per_second(growth(old.2.input, a.network.input), elapsed_ns)
+            sent: per_second(growth(old.2.output, a.network.output), elapsed_ns)
             name: a.name.clone()
             image: a.image.clone()
             status: a.status.clone()
             // microseconds of work per second, in tenths of a percent
-            cpu: per_second(growth(old, a.cpu_usec), elapsed_ns) / 1000
+            cpu: per_second(growth(old.0, a.cpu_usec), elapsed_ns) / 1000
             memory: a.memory
             age: growth(a.started, uptime)
         })
