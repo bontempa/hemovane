@@ -2,20 +2,11 @@
 
 # hemovane
 
-A small system monitor for Linux, written in [Blood](https://github.com/anomalyco/blood). It shows CPU, memory, swap, temperatures, network and disk activity, storage and processes, live in the terminal, in a browser, as a one-shot report or as JSON. It also lists running containers, keeps a day of history and can raise alerts.
+A small system monitor written in [Blood](https://github.com/anomalyco/blood), for Linux and macOS. It shows processors, memory, temperatures, network, disks, storage, containers and processes, in a browser, live in the terminal, or as plain text and JSON. It keeps a day of history, raises alerts and can send its readings to 22 other systems.
 
-```text
-hemovane  up 3d 4h 12m  load 0.42 0.51 0.48  214 processes
+<img src="docs/web-dark.png" width="820" alt="The web page: open alerts, processor, memory, disk and temperature with small charts, and the busiest programs">
 
-cpu   ▪▪▪▪▪▪··················   25.0%  4 cores
-mem   ▪▪▪▪▪▪▪▪▪▪··············   41.7%  6.7G of 16.0G
-cores   31.0  22.4  19.8  26.8
-
-    pid    cpu%     mem  thr  s  name
-   1204    18.2  312.4M   24  S  example-server
-```
-
-(Example values.)
+One program of about 3.5 MB, one thread, and about 7 MB of memory while it serves the page.
 
 ## Build
 
@@ -31,34 +22,31 @@ Set `BLOOD_CPU=generic` when building for an older processor than your own.
 
 ## Use
 
-| Option | Meaning |
+| Command | What it does |
 |---|---|
-| `--once` | print one report and exit |
-| `--json` | print one report as JSON and exit |
-| `--interval SECS` | seconds between readings, 1 to 3600 (default 2) |
-| `--top N` | process rows to show (default 15) |
-| `--sort KEY` | `cpu`, `memory`, `pid`, `name`, `user`, `time` or `io` (default `cpu`) |
-| `--config FILE` | read settings from `FILE` |
-| `--export FILE` | append each reading to `FILE`, as CSV when it ends in `.csv`, otherwise as JSON lines |
-| `--connect ADDRESS` | watch another hemovane, read only |
-| `--serve` | run the web page and API |
-| `--bind ADDRESS` | address to serve on (default `127.0.0.1`) |
-| `--port N` | port to serve on (default 61209) |
-| `--password-file FILE` | ask visitors for the `name:password` in `FILE`, or sign in with it when using `--connect` |
-| `--show-commands` | show full command lines to visitors |
-| `--mount-prefix P` | put `P` before mount paths on the `/api/5` routes |
+| `hemovane` | live screen; `h` lists every key |
+| `hemovane --serve` | web page and API on http://127.0.0.1:61209 |
+| `hemovane --once`, `--json`, `--fetch` | one report as text, as JSON, or as a short summary |
+| `hemovane --lines cpu.user,load` | values on every beat, for scripts; also `--lines-json` and `--lines-csv` |
+| `hemovane --connect ADDRESS` | watch another machine, read only |
+| `hemovane --browse` | choose from the machines in your settings |
+| `hemovane --quiet` | run alerts and exports without a screen |
 
-On the live screen, `h` lists every key. The main ones are `v` for sections, `/` to filter, arrows and Enter for one process, `[` and `]` to scroll the readings, space to pause and `q` to quit. Set `NO_COLOR=1` to turn colour off. When output is not a terminal, hemovane prints one report and exits.
+`--help` shows the common options and `--help all` shows every one. `--list` names the readings, which `--disable` and `--enable` switch off and on. `--completion` prints a script for bash, zsh, fish, tcsh or PowerShell.
+
+On the live screen, `v` chooses sections, `/` filters by text or by `/expression/`, arrows and Enter open one process, space pauses and `q` quits. When output is not a terminal, hemovane prints one report and exits.
 
 ## What it reads
 
-- **Machine:** CPU by core and by kind of work, load, memory, swap, pressure, interrupts and uptime.
-- **Devices:** network links, Wi-Fi signal, connections, disk speed and wait, storage, temperatures, fans, batteries, graphics, RAID and drive health.
-- **Processes:** CPU, memory, threads, disk use, priority and time, one by one or grouped by program. On the live screen you can end a process or change its priority.
-- **Containers:** Docker and Podman, with CPU, memory, limits, network, disk, ports and health.
+- **Machine:** processor by core and by kind of work, load, memory, swap, pressure, interrupts and uptime.
+- **Devices:** network links, Wi-Fi signal, connections, disk speed and wait, storage, temperatures, fans, batteries, RAID and drive health.
+- **Accelerators:** graphics, neural processors and video engines.
+- **Processes:** processor, memory, threads, disk use, priority and time, one by one or grouped by program. On the live screen you can end a process or change its priority.
+- **Containers and virtual machines:** Docker, Podman, libvirt and Multipass.
 - **Checks you add:** folder sizes, ports, web addresses, ping, and whether a program is running.
+- **On request:** the public address, where a rented server runs, and other machines that run hemovane.
 
-A reading the machine does not offer is left out. Linux only shows the disk use of other users' processes to root.
+A reading the machine does not offer is left out, never shown as zero. Linux only shows the disk use of other users' processes to root.
 
 ## Settings and alerts
 
@@ -81,23 +69,42 @@ An alert can also run a command. None is set by default. Commands run without a 
 
 ## Web page and API
 
-`hemovane --serve` answers on http://127.0.0.1:61209.
-
 | Path | Answer |
 |---|---|
 | `/` | the web page |
+| `/docs` | a guide to the API, with a button to try each address |
 | `/api/report` | everything, as JSON |
 | `/api/history` | the last hour, or the last day with `?span=day` |
-| `/api/5/NAME` | one reading with Glances field names, such as `cpu`, `mem`, `fs` or `containers` |
-| `/api/5/all` | all of those together |
+| `/api/process/PID` | more about one process |
+| `/api/5/NAME` | one reading with Glances field names, such as `cpu`, `mem`, `fs` or `containers`; also `/history`, `/limits`, one field or one item |
+| `/api/5/all` | all of those together, or packed at `/api/5/all/msgpack` |
 | `/metrics` | Prometheus text |
+| `/mcp` | read-only tools for AI assistants, with `--mcp` |
 | `/health` | `ok`, without a password |
 
-The `/api/5` routes let a simple dashboard read either program. They cover common fields, not the full Glances API. History is kept in memory and starts again when hemovane does.
+The `/api/5` routes let a dashboard made for Glances read either program. History is kept in memory and starts again when hemovane does.
 
-The server only reads: it cannot end a process or change a setting. Without a password it shows process and container names to anyone who can reach it, so keep it on loopback or a network you trust. Command lines often hold secrets and stay hidden unless you set a password or pass `--show-commands`. The password is sent without encryption, so put a TLS proxy in front on any other network. Requests whose `Host` is not an IP address, `localhost` or this machine's name are refused.
+### Who can see it
+
+The server only reads: it cannot end a process or change a setting. Without a password it shows process and container names to anyone who can reach it, so keep it on loopback or a network you trust. Command lines often hold secrets and stay hidden unless you set a password or pass `--show-commands`.
+
+```sh
+umask 077
+hemovane --hash-password > password
+hemovane --serve --password-file password
+```
+
+The password travels unencrypted unless you use HTTPS. Name a `certificate` and a `key_file` in the `[server]` section, or put a proxy in front. That section also sets a path prefix, allowed names, sites that may frame the page, and request limits. Behind a proxy, every visitor shares one address, so raise `failed_logins` there. Requests whose `Host` is not an IP address, `localhost` or this machine's name are refused unless you allow it.
 
 Container names come from the engine's socket, so hemovane must be allowed to open it. For Docker, that access is equivalent to root. Without it, everything else still works.
+
+## Sending readings elsewhere
+
+`--export FILE` appends each reading to a CSV or JSON lines file. An `[export NAME]` section sends them to InfluxDB, PostgreSQL, TimescaleDB, ClickHouse, DuckDB, MongoDB, CouchDB, Elasticsearch, Cassandra, OpenTSDB, Graphite, StatsD, Riemann, Kafka, RabbitMQ, MQTT, NATS, ZeroMQ or any HTTP address. See [docs/exports.md](docs/exports.md).
+
+## Health reports by a language model
+
+With an `[ai]` section, the page and the live screen can ask Ollama, OpenAI or Anthropic for a short report on the machine's health. hemovane never asks by itself. It sends usage figures, alert types and the names of the five busiest programs. It does not send the machine's name, addresses, user names, container names or command lines.
 
 ## Drive health
 
@@ -123,24 +130,31 @@ It checks every 30 minutes, does not wake sleeping drives, and leaves serial num
 
 | Files | Role |
 |---|---|
-| `sample`, `parse`, `kernel*`, `hardware*`, `procs`, `containers*` | read the machine |
+| `sample`, `parse`, `kernel*`, `hardware*`, `procs`, `containers*`, `mac`, `platform_windows` | read the machine |
+| `extras`, `vms`, `cloud`, `accelerators`, `public_ip`, `peers*`, `discovery`, `insight*` | optional readings, other machines and health reports |
 | `model`, `report` | turn two readings into rates |
-| `config`, `alerts`, `checks*`, `watcher` | settings, alerts and checks |
-| `main`, `live*`, `keys`, `view*` | options and the live screen |
-| `serve*`, `net`, `auth`, `api*`, `history`, `export`, `remote`, `json*`, `page` | web server, page and data formats |
-| `native.blood`, `native/host.c` | the few system calls Blood does not offer |
+| `config`, `alerts`, `checks*`, `watcher`, `errand` | settings, alerts, checks and child processes |
+| `main`, `options`, `live*`, `keys`, `view*`, `pattern`, `fetch`, `lines`, `completion` | options and the terminal |
+| `serve*`, `auth`, `tls`, `api*`, `mcp`, `docs`, `page`, `history`, `remote`, `json*` | web server, page and data formats |
+| `export*` | everything that sends readings elsewhere |
+| `native.blood`, `native/*.c` | the system calls Blood does not offer |
 
-It runs as one thread. Nothing that can hang is waited for: visitors, container engines and checks each have their own time limit. `curl`, `ping` and GNU `timeout` are only needed for web checks, ping checks and commands.
+It runs as one thread. Nothing that can hang is waited for: visitors, container engines, checks and exports each have their own time limit. Some features use a program you may already have: `curl` for anything over HTTPS, `ping`, GNU `timeout`, `virsh`, `multipass` or `duckdb`. HTTPS on the web server uses OpenSSL 3, loaded only when you turn it on.
 
-`tests/live_pty.py` drives the live screen in a real terminal: `python3 tests/live_pty.py ./hemovane`.
+The scripts in `tests` drive the program from outside, for example `python3 tests/live_pty.py ./hemovane`.
 
 ## Limits
 
-Linux only, and tested only on x86-64. AMD and NVIDIA graphics, Wi-Fi, batteries, RAID and Podman are tested with sample data, not on real hardware or a real installation. Blood is pre-alpha, so a newer compiler may need changes here.
+- **Linux** is where it runs every day, tested only on x86-64.
+- **macOS** needs Apple silicon and macOS 15. It gives no temperatures, fans, RAID, drive health, Wi-Fi or connection counts, and shows some details only for your own processes. `contrib/com.example.hemovane.plist` starts it at login.
+- **Windows** has only the beginning of a reader. It is not supported.
+- AMD and NVIDIA graphics, neural processors, video engines, Wi-Fi, batteries, RAID, Podman and virtual machines are tested with sample data, not on real hardware or a real installation. OpenTSDB is tested against a recording, and health reports against stand-ins for the services.
+- Machines are discovered over IPv4 on one network link.
+- Blood is pre-alpha, so a newer compiler may need changes here.
 
 ## Credits
 
-The idea comes from [Glances](https://github.com/nicolargo/glances), a far more complete monitor by Nicolas Hennion. hemovane is an independent program that shares no code with it and is not affiliated with it.
+The idea comes from [Glances](https://github.com/nicolargo/glances) by Nicolas Hennion, which is older, runs on more systems and has far more users behind it. hemovane is an independent program that shares no code with it and is not affiliated with it.
 
 ## Licence
 
