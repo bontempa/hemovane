@@ -147,6 +147,8 @@ priv fn step_insight(mut x: InsightState, tick: u64, now: u64) needs { std.sys.F
     x.report.error = "answer not understood"
     if result.code == 28 || result.code == 124 { x.report.error = "no answer in time"; return }
     if result.code == 127 { x.report.error = "curl is not installed"; return }
+    if result.code == 6 || result.code == 7 { x.report.error = "service not reachable"; return }
+    if result.code == 35 || result.code == 60 { x.report.error = "certificate not trusted"; return }
     if result.code != 0 || result.text.len() < 3 { return }
     let end = result.text.len() - 3
     let code = result.text[end..].clone()
