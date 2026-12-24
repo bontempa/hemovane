@@ -1,4 +1,4 @@
-/// A small read-only web server: the page, hemovane' own report, and the readings a dashboard needs.
+/// A small read-only web server: the page, hemovane's own report, and the readings a dashboard needs.
 namespace hemovane
 
 /// What the server knows between requests.
@@ -10,6 +10,9 @@ pub struct Served {
     /// Put before mount paths on the dashboard routes, for clients that expect a container's view.
     pub prefix: str
     pub now: u64
+    pub history: History = History {}
+    pub token: Vec<u8> = []
+    pub reveal: bool = false
 }
 
 /// A reply before it becomes bytes.
@@ -25,8 +28,14 @@ priv fn refuse(status: str) -> Reply { Reply { status: status.clone(), kind: "te
 /// Only names that cannot be pointed here by someone else's DNS: addresses, localhost and this host.
 priv fn host_allowed(header: str, own: str) -> bool {
     let name = header.trim().clone()
-    if name.starts_with("[") { return name.contains("]") }
+    if name.starts_with("[") {
+        let .Ok(end) = try name.find("]") else { return false }
+        if !(try std.sys.SocketAddr.parse_ip(name[1..end].clone(), 1)).is_ok() { return false }
+        if end + 1 == name.len() { return true }
+        return name.byte(end + 1) == ':' && (std.num.parse_u64(name[end + 2..]) ?? 65536) <= 65535
+    }
     let colon = name.find(":") ?? name.len()
+    if colon < name.len() && (std.num.parse_u64(name[colon + 1..]) ?? 65536) > 65535 { return false }
     name = std.text.lower(name[0..colon].clone())
     if name == "localhost" || (!own.is_empty() && name == std.text.lower(own)) { return true }
     (try std.sys.SocketAddr.parse_ip(name, 1)).is_ok()
@@ -36,11 +45,12 @@ priv fn host_allowed(header: str, own: str) -> bool {
 priv fn request_path(head: str, own: str) -> Result<str, Reply> {
     let lines = head.split("\r\n")
     let first = lines[0].split(" ")
-    if first.len() != 3 || !first[2].starts_with("HTTP/1.") { return .Err(refuse("400 Bad Request")) }
+    if first.len() != 3 || !first[1].starts_with("/") || (first[2] != "HTTP/1.0" && first[2] != "HTTP/1.1") { return .Err(refuse("400 Bad Request")) }
     if first[0] != "GET" && first[0] != "HEAD" { return .Err(refuse("405 Method Not Allowed")) }
     let hosts: u64 = 0
     let good = false
     for i in 1..lines.len() {
+        if lines[i].is_empty() { break }
         let colon = lines[i].find(":") ?? 0
         if colon > 0 && std.text.lower(lines[i][0..colon].clone()) == "host" {
             hosts += 1
@@ -48,115 +58,31 @@ priv fn request_path(head: str, own: str) -> Result<str, Reply> {
         }
     }
     if hosts != 1 || !good { return .Err(refuse("403 Forbidden")) }
-    let cut = first[1].find("?") ?? first[1].len()
-    .Ok(first[1][0..cut].clone())
+    .Ok(first[1].clone())
 }
 
-priv fn prefixed(prefix: str, path: str) -> str {
-    if prefix.is_empty() { return path.clone() }
-    if path == "/" { prefix.clone() } else { "$prefix$path" }
-}
-
-/// Answers the routes a dashboard polls, using the field names those clients already read.
-priv fn reading(s: Served, name: str) -> Option<str> {
-    let r = s.report
-    let used = growth(r.memory.available, r.memory.total)
-    let swapped = growth(r.memory.swap_free, r.memory.swap_total)
-    let j = std.json.Writer.new()
-    j.begin_object()
-    if name == "version" {
-        j.field_str("version", VERSION)
-    } else if name == "quicklook" {
-        j.field_f64("cpu", percent(r.cpu))
-        j.field_f64("mem", percent(share(used, r.memory.total)))
-        j.field_f64("swap", percent(share(swapped, r.memory.swap_total)))
-        j.field_u64("cpu_log_core", r.cores.len())
-        j.field_str("cpu_name", s.cpu_name)
-    } else if name == "mem" {
-        j.field_u64("total", r.memory.total)
-        j.field_u64("available", r.memory.available)
-        j.field_u64("used", used)
-        j.field_f64("percent", percent(share(used, r.memory.total)))
-    } else if name == "uptime" {
-        j.field_u64("seconds", r.uptime)
-    } else if name == "load" {
-        let l = r.load.split(" ")
-        if l.len() != 3 { return .None }
-        j.field_f64("min1", std.num.parse_f64(l[0]) ?? 0.0)
-        j.field_f64("min5", std.num.parse_f64(l[1]) ?? 0.0)
-        j.field_f64("min15", std.num.parse_f64(l[2]) ?? 0.0)
-        j.field_u64("cpucore", r.cores.len())
-    } else {
-        j.key("data")
-        j.begin_array()
-        if name == "sensors" {
-            for x in r.sensors {
-                j.begin_object()
-                j.field_str("label", x.name)
-                j.field_u64("value", (x.milli + 500) / 1000)
-                j.field_str("unit", "C")
-                j.end_object()
-            }
-        } else if name == "network" {
-            for x in r.network {
-                j.begin_object()
-                j.field_str("interface_name", x.name)
-                j.field_u64("bytes_recv", x.input)
-                j.field_u64("bytes_sent", x.output)
-                j.end_object()
-            }
-        } else if name == "fs" {
-            for x in r.filesystems {
-                j.begin_object()
-                j.field_str("mnt_point", prefixed(s.prefix, x.path))
-                j.field_str("fs_type", x.kind)
-                j.field_u64("size", x.total)
-                j.field_u64("used", x.used)
-                j.field_u64("free", x.available)
-                j.field_f64("percent", percent(share(x.used, x.used + x.available)))
-                j.end_object()
-            }
-        } else if name == "containers" {
-            // no list is not the same as an empty one, so say unavailable
-            let .Some(list) = r.containers else { return .None }
-            for x in list {
-                j.begin_object()
-                j.field_str("name", x.name)
-                j.field_str("status", x.status)
-                j.key("image")
-                j.begin_array()
-                j.str(x.image)
-                j.end_array()
-                j.field_f64("cpu_percent", percent(x.cpu))
-                j.field_u64("memory_usage", x.memory)
-                j.field_u64("started_at", growth(x.age, s.now))
-                j.end_object()
-            }
-        } else {
-            return .None
-        }
-        j.end_array()
+priv fn route(s: Served, target: str, headers: str) -> Reply {
+    let cut = target.find("?") ?? target.len()
+    let path = target[0..cut].clone()
+    let query = if cut < target.len() { target[cut + 1..].clone() } else { "" }
+    if path != "/health" && !authorized(headers, s.token) { return refuse("401 Unauthorized") }
+    if path == "/metrics" { return Reply { status: "200 OK", kind: "text/plain; version=0.0.4; charset=utf-8", body: metrics(s.report) } }
+    if path == "/api/history" {
+        if query == "span=day" { return json_reply(history_json(s.history.day, s.now, 86400, 60)) }
+        if query.is_empty() || query == "span=hour" { return json_reply(history_json(s.history.hour, s.now, 3600, s.interval)) }
+        return refuse("400 Bad Request")
     }
-    j.end_object()
-    .Some(j.finish())
-}
-
-const READINGS: str = "version quicklook mem uptime load sensors network fs containers"
-
-priv fn route(s: Served, path: str) -> Reply {
     if path == "/" { return Reply { status: "200 OK", kind: "text/html; charset=utf-8", body: PAGE } }
     if path == "/health" { return Reply { status: "200 OK", kind: "text/plain; charset=utf-8", body: "ok\n" } }
     if path == "/api/report" {
         // the report is an object, so the server's own facts go in after its opening brace
-        let body = to_json(s.report, 100000)
+        let body = report_json(s.report, 100000, s.reveal)
         let head = "{\"host\":${std.json.encode(s.host)},\"cpu_name\":${std.json.encode(s.cpu_name)},\"interval_seconds\":${s.interval},"
         head.push(body[1..])
         return json_reply(head)
     }
     if path.starts_with("/api/5/") {
-        let name = path[7..].clone()
-        if reading(s, name) is .Some(body) { return json_reply(body) }
-        if words(READINGS).contains(name) { return refuse("503 Service Unavailable") }
+        return api_route(s, path[7..].clone(), query)
     }
     refuse("404 Not Found")
 }
@@ -164,27 +90,29 @@ priv fn route(s: Served, path: str) -> Reply {
 priv fn reply_bytes(r: Reply, with_body: bool) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     b.push_str("HTTP/1.1 ${r.status}\r\nContent-Type: ${r.kind}\r\nContent-Length: ${r.body.len()}\r\n")
+    if r.status == "401 Unauthorized" { b.push_str("WWW-Authenticate: Basic realm=\"hemovane\", charset=\"UTF-8\"\r\n") }
+    if r.status == "405 Method Not Allowed" { b.push_str("Allow: GET, HEAD\r\n") }
     b.push_str("Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n")
     b.push_str("Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'\r\n\r\n")
     if with_body { b.push_str(r.body) }
     b
 }
 
-/// Reads one request and answers it, spending at most a second on a slow client.
+/// Reads one request and answers it, spending at most 100 ms on a slow client.
 priv fn answer(s: Served, fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let until = std.sys.Clock.now() + 1000000000
+    let until = std.sys.Clock.now() + 100000000
     let got = std.bytes.Bytes.new()
     let head = ""
     while true {
-        if got.len() > 8192 { head = ""; break }
         if !ready_by(fd, .Readable, until)? { return }
         if std.sys.Net.recv_upto(fd, mut got, 4096)? == 0 { return }
         head = std.text.from_utf8_lossy(got.view_of())
+        if got.len() > 8192 { head = ""; break }
         if head.contains("\r\n\r\n") { break }
     }
     let r = if head.is_empty() { refuse("431 Request Header Fields Too Large") } else {
         match request_path(head, s.host) {
-            .Ok(path) => route(s, path)
+            .Ok(path) => route(s, path, head)
             .Err(no) => no.clone()
         }
     }
@@ -195,6 +123,8 @@ priv fn wall_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns
 
 /// Samples on a steady beat and answers requests in between, until told to stop.
 priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
+    let .Some(secret) = credentials(s.password_file) else { fail Usage { message: "password file must be private and contain one name:password line" } }
+    let warned = false
     let addr = std.sys.SocketAddr.parse_ip(s.bind, s.port.to_u16()) ?? fail Usage { message: "--bind needs an IP address" }
     let page = Native.page_size()
     let hz = Native.clock_ticks()
@@ -212,8 +142,11 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs
     let watcher_state = new_watcher(s)?
     let before = take_snapshot()
     std.sys.Clock.sleep(std.time.millis(500))
+    let after_first = take_snapshot()
     let state = Served {
-        report: compare(before, take_snapshot(), page, hz, .Cpu)
+        token: padded_token(secret)
+        reveal: s.show_commands || !secret.is_empty()
+        report: compare(before, after_first, page, hz, .Cpu)
         host: std.sys.Env.hostname() ?? ""
         cpu_name: parse_cpu_name(slurp("/proc/cpuinfo"))
         interval: s.interval
@@ -221,6 +154,9 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs
         now: wall_seconds()
     }
     observe(mut watcher_state, mut state.report, state.now)
+    remember(mut state.history, point_at(state.report, state.now))
+    export_report(s.export, state.report, state.now, mut warned)
+    before = move after_first
     std.sys.Stdio.eprintln("hemovane: listening on ${addr.text()}")
     let step = s.interval * 1000000000
     let due = std.sys.Clock.now() + step
@@ -232,6 +168,8 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs
             state.report = compare(before, after, page, hz, .Cpu)
             state.now = wall_seconds()
             observe(mut watcher_state, mut state.report, state.now)
+            remember(mut state.history, point_at(state.report, state.now))
+            export_report(s.export, state.report, state.now, mut warned)
             before = move after
             due = std.sys.Clock.now() + step
             continue
@@ -240,7 +178,7 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs
         for e in events {
             if e.token.raw == 2 { return }
             // a client that vanishes or misbehaves costs only its own connection
-            let _ = try serve_next(state, listener)
+            if (try serve_next(state, listener)).is_err() { continue }
         }
     }
 }

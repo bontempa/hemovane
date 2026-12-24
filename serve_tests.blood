@@ -7,8 +7,8 @@ priv fn ask(line: str, host: str) -> str {
     }
 }
 
-test "requests are read and the query dropped" {
-    assert ask("GET /api/report?x=1 HTTP/1.1", "127.0.0.1:61209") == "/api/report"
+test "requests are read and the query preserved" {
+    assert ask("GET /api/report?x=1 HTTP/1.1", "127.0.0.1:61209") == "/api/report?x=1"
     assert ask("GET / HTTP/1.1", "localhost") == "/"
     assert ask("GET / HTTP/1.1", "BOX:61209") == "/"
     assert ask("GET / HTTP/1.1", "[::1]:61209") == "/"
@@ -25,4 +25,85 @@ test "mount prefixes keep the root tidy" {
     assert prefixed("", "/") == "/"
     assert prefixed("/hostroot", "/") == "/hostroot"
     assert prefixed("/hostroot", "/media/A") == "/hostroot/media/A"
+}
+test "full sample serves all plugins and safe field projections" {
+    let s = Served { report: wire_fixture(), host: "host", cpu_name: "cpu", interval: 5, prefix: "/mnt", now: 1800000000 }
+    remember(mut s.history, point_at(s.report, s.now))
+    for name in words(READINGS) {
+        let reply = route(s, "/api/5/$name", "")
+        assert reply.status == "200 OK"
+        let c = std.json.Cursor.new(reply.body)
+        c.skip_value()?
+        assert c.at_end()
+    }
+    let all = route(s, "/api/5/all", "")
+    let c = std.json.Cursor.new(all.body)
+    for name in words(READINGS) { assert c.get_field(name)?.is_some() }
+    assert !all.body.contains("command\\")
+    let reply = route(s, "/api/5/processlist/pid", "")
+    assert std.json.Cursor.new(reply.body).field("pid")?.index(0)?.as_u64()? == s.report.tasks[0].pid
+    let private = route(s, "/api/report", "")
+    assert !private.body.contains("command\\")
+    s.reveal = true
+    assert route(s, "/api/report", "").body.contains("command\\")
+    assert route(s, "/api/5/cpu/unknown", "").status == "404 Not Found"
+    s.report.hardware.drives = .None
+    assert route(s, "/api/5/smart", "").status == "503 Service Unavailable"
+}
+
+test "history averages present values and wraps both rings" {
+    let h = History {}
+    let p = point_at(wire_fixture(), 120)
+    p.values[0] = 25.0
+    p.values[8] = -1.0
+    remember(mut h, p)
+    p.at = 125
+    p.values[0] = 50.0
+    p.values[8] = 39.5
+    remember(mut h, p)
+    assert h.day.rows.len() == 1
+    assert h.day.rows[0].values[0] == 37.5
+    assert h.day.rows[0].values[8] == 39.5
+    for i in 0..3601 { p.at = 180 + i * 60; remember(mut h, p) }
+    assert h.hour.rows.len() == 3600
+    assert h.day.rows.len() == 1440
+    assert h.hour.rows[h.hour.start].at == 240
+    assert h.day.rows[h.day.start].at == p.at - 1439 * 60
+    let hour = history_json(h.hour, p.at, 3600, 60)
+    let points = std.json.Cursor.new(hour).field("points")?
+    assert points.index(0)?.field("at")?.as_u64()? == p.at - 59 * 60
+    assert points.index(59)?.field("at")?.as_u64()? == p.at
+    p.at = 1
+    remember(mut h, p)
+    assert h.hour.rows.len() == 1
+    assert h.day.rows.len() == 1
+}
+
+test "authorization requires a single exact credential" {
+    let .Some(key) = basic_token("name:pass") else { assert false; return }
+    let expected = padded_token(key)
+    let line = "Authorization: Basic $key\r\n"
+    assert authorized(line, expected)
+    assert !authorized("$line$line", expected)
+    assert !authorized("Authorization: Basic ${key}a\r\n", expected)
+    assert !authorized("\r\n$line", expected)
+    assert basic_token("name:").is_none()
+    assert basic_token("name:pass\nextra").is_none()
+}
+
+test "remote authority and HTTP framing are strict" {
+    let .Some((_, port)) = remote_target("http://localhost") else { assert false; return }
+    assert port == 61209
+    assert remote_target("http://[::1]:61250/").is_some()
+    assert remote_target("http://localhost:0").is_none()
+    assert remote_target("https://example.com").is_none()
+    assert remote_target("http://host\r\nHeader").is_none()
+    let body = to_json(wire_fixture(), 0)
+    assert remote_body("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n$body").is_none()
+    assert remote_body("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body").is_some()
+    assert remote_body("HTTP/1.1 401 Unauthorized\r\n\r\n$body").is_none()
+}
+
+test "metrics escape quotes, slash and line breaks" {
+    assert metric_label("a\\b\"\nc") == "a\\\\b\\\"\\nc"
 }

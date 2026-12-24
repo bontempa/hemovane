@@ -1,0 +1,60 @@
+/// HTTP Basic is cleartext: use only on a trusted network or behind TLS.
+namespace hemovane
+
+priv fn basic_token(line: str) -> Option<str> {
+    let colon = line.find(":") ?? 0
+    if colon == 0 || colon + 1 >= line.len() || line.len() > 1024 { return .None }
+    for i in 0..line.len() { if line.byte(i) < 32 || line.byte(i) == 127 { return .None } }
+    .Some(std.enc.base64_str(line, .Standard))
+}
+
+/// Check the actual open descriptor, not a path that could be swapped before reading.
+priv fn credentials(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return .Some("") }
+    let result: Option<str> = try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind != .File || st.mode == 0 || (st.mode & 36) != 0 || st.len == 0 || st.len > 1026 { return .None }
+        let buf = std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(fd, 0, 1027, mut buf)? != st.len { return .None }
+        buf.to_str()?
+    }
+    let .Some(text) = result else { return .None }
+    let end = text.len()
+    if text.ends_with("\n") { end -= 1 }
+    if text.ends_with("\r\n") { end -= 1 }
+    basic_token(text[0..end])
+}
+
+/// Pad once at startup. Comparison visits every byte even for a short token.
+priv fn padded_token(token: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if token.is_empty() { return out }
+    for i in 0..1368 { out.push(if i < token.len() { token.byte(i) } else { 0 }) }
+    out
+}
+
+priv fn authorized(head: str, expected: Vec<u8>) -> bool {
+    if expected.len() == 0 { return true }
+    let token = ""
+    let seen = false
+    for line in head.split("\r\n") {
+        if line.is_empty() { break }
+        let colon = line.find(":") ?? 0
+        if colon == 0 || std.text.lower(line[0..colon].clone()) != "authorization" { continue }
+        if seen { return false }
+        seen = true
+        let parts = words(line[colon + 1..].clone())
+        if parts.len() != 2 || std.text.lower(parts[0]) != "basic" { return false }
+        token = parts[1].clone()
+    }
+    if token.is_empty() || token.len() > 1368 { return false }
+    let diff: u8 = 0
+    for i in 0..1368 {
+        let b = if i < token.len() { token.byte(i) } else { 0 }
+        if i < token.len() && b == 0 { return false }
+        diff = diff | (b ^ expected[i])
+    }
+    diff == 0
+}

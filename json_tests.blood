@@ -1,0 +1,236 @@
+namespace hemovane
+
+priv fn wire_fixture() -> Report {
+    Report {
+        cpu: 4
+        cores: [5]
+        memory: Memory {
+            total: 6
+            available: 7
+            swap_total: 8
+            swap_free: 9
+            free: 10
+            buffers: 11
+            cached: 12
+            active: 13
+            inactive: 14
+            shared: 15
+            slab: 16
+        }
+        load: "1.25 0.40 0.30"
+        uptime: 18
+        network: [Flow {
+            name: "name\"λ"
+            input: 20
+            output: 21
+            input_total: 22
+            output_total: 23
+            up: false
+            speed: 25
+            errors_in: 26
+            errors_out: 27
+        }]
+        disks: [Flow {
+            name: "name\"λ"
+            input: 29
+            output: 30
+            input_total: 31
+            output_total: 32
+            reads: 33
+            writes: 34
+            read_wait: 35
+            write_wait: 36
+        }]
+        filesystems: [Filesystem {
+            path: "path\"λ"
+            kind: "kind\"λ"
+            first: false
+            total: 40
+            used: 41
+            available: 42
+            read_only: true
+        }]
+        sensors: [Sensor {
+            name: "name\"λ"
+            milli: 45
+            high: 46
+            critical: 47
+        }]
+        task_count: 48
+        tasks: [Task {
+            pid: 49
+            name: "name\"λ"
+            state: "state\"λ"
+            cpu: 52
+            memory: 53
+            threads: 54
+            user: "user\"λ"
+            command: "command\"λ"
+            nice: -5
+            core: 58
+            virtual_memory: 59
+            seconds: 60
+            read: .Some(61)
+            write: .Some(62)
+        }]
+        containers: .Some([Crate {
+            name: "name\"λ"
+            image: "image\"λ"
+            status: "status\"λ"
+            cpu: 66
+            memory: 67
+            age: 68
+            id: "id\"λ"
+            engine: "engine\"λ"
+            command: "command\"λ"
+            ports: "ports\"λ"
+            memory_limit: 73
+            cpu_limit: 74
+            received: 75
+            sent: 76
+            read: 77
+            written: 78
+        }])
+        counts: TaskCounts {
+            running: 79
+            sleeping: 80
+            other: 81
+            threads: 82
+        }
+        kernel: Kernel {
+            parts: CpuParts {
+                user: 83
+                system: 84
+                nice: 85
+                iowait: 86
+                irq: 87
+                steal: 88
+                guest: 89
+                switches: 90
+                interrupts: 91
+                soft_interrupts: 92
+            }
+            swap_in: 93
+            swap_out: 94
+            connections: Connections {
+                listening: 95
+                opening: 96
+                established: 97
+                closing: 98
+                udp: 99
+                tracked: 100
+                tracked_max: 101
+            }
+            wireless: [Wireless {
+                name: "name\"λ"
+                weakness: 103
+            }]
+            interrupts: [Interrupt {
+                name: "name\"λ"
+                rate: 105
+            }]
+            pressure: Pressure {
+                cpu: 106
+                memory: 107
+                io: 108
+            }
+            machine: Machine {
+                host: "host\"λ"
+                os: "os\"λ"
+                arch: "arch\"λ"
+                cpu_name: "cpu_name\"λ"
+                addresses: ["addresses\"λ"]
+                kernel: "kernel_name\"λ"
+            }
+        }
+        hardware: Hardware {
+            fans: [Fan {
+                name: "name\"λ"
+                rpm: 116
+            }]
+            batteries: [Battery {
+                name: "name\"λ"
+                charge: 118
+                charging: true
+            }]
+            gpus: [Gpu {
+                name: "name\"λ"
+                driver: "driver\"λ"
+                busy: .Some(122)
+                memory_used: .Some(123)
+                memory_total: .Some(124)
+                mhz: .Some(125)
+                mhz_max: .Some(126)
+                milli: .Some(127)
+            }]
+            raids: [Raid {
+                name: "name\"λ"
+                level: "level\"λ"
+                running: true
+                present: 131
+                expected: 132
+                rebuilt: .Some(133)
+            }]
+            drives: .Some([Drive {
+                name: "name\"λ"
+                model: "model\"λ"
+                healthy: .Some(true)
+                celsius: .Some(137)
+                hours: .Some(138)
+                reallocated: .Some(139)
+                pending: .Some(140)
+            }])
+        }
+        checks: Checks {
+            folders: [Folder {
+                path: "path\"λ"
+                size: .Some(142)
+                level: .Warning
+            }]
+            probes: [Probe {
+                name: "name\"λ"
+                millis: .Some(145)
+                note: "note\"λ"
+                level: .Warning
+            }]
+            watches: [Watch {
+                name: "name\"λ"
+                count: 149
+                cpu: 150
+                memory: 151
+                note: "note\"λ"
+                level: .Warning
+            }]
+        }
+        alerts: [Alert {
+            subject: "subject\"λ"
+            level: .Warning
+            value: "value\"λ"
+            began: 157
+            ended: .Some(158)
+            culprits: ["culprits\"λ"]
+        }]
+    }
+}
+
+test "report round trip, unknown keys and private commands" {
+    let r = wire_fixture()
+    let text = to_json(r, 1)
+    let .Some(back) = from_json(text) else { assert false; return }
+    assert to_json(back, 1) == text
+    assert back.tasks[0].nice == -5
+    assert back.tasks[0].command == r.tasks[0].command
+    let extra = "{\"extra\":[true,null],"
+    extra.push(text[1..])
+    assert from_json(extra).is_some()
+    let hidden = report_json(r, 1, false)
+    assert !hidden.contains("command\\")
+    assert from_json(hidden).is_some()
+    assert from_json("{}").is_none()
+    assert from_json("$text{}").is_none()
+    assert from_json(text.replace("warning", "unknown")).is_none()
+    assert from_json(text.replace("uptime_seconds", "broken")).is_none()
+    let deep = ""
+    for _ in 0..1024 { deep.push("[") }
+    assert from_json(deep).is_none()
+}

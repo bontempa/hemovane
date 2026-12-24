@@ -1,0 +1,99 @@
+/// Fixed capacity rings. Negative values are missing, never part of a mean.
+namespace hemovane
+
+const SUMMARY_KEYS: str = "cpu_percent memory_percent swap_percent load network_in network_out disk_read disk_write celsius"
+
+pub struct HistoryPoint {
+    pub at: u64
+    pub values: [f64; 9]
+}
+
+pub struct HistoryRing {
+    pub rows: Vec<HistoryPoint>
+    pub start: u64 = 0
+}
+
+pub struct History {
+    pub hour: HistoryRing = HistoryRing { rows: Vec.with_capacity(3600) }
+    pub day: HistoryRing = HistoryRing { rows: Vec.with_capacity(1440) }
+    pub counts: [u64; 9] = [0,0,0,0,0,0,0,0,0]
+}
+
+priv fn point_at(r: Report, at: u64) -> HistoryPoint {
+    let m = r.memory
+    let used = growth(m.available, m.total)
+    let swapped = growth(m.swap_free, m.swap_total)
+    let load = words(r.load)
+    let p = HistoryPoint { at: at, values: [percent(r.cpu), -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0] }
+    if m.total > 0 { p.values[1] = percent(share(used, m.total)) }
+    if m.swap_total > 0 { p.values[2] = percent(share(swapped, m.swap_total)) }
+    if load.len() > 0 { p.values[3] = std.num.parse_f64(load[0]) ?? -1.0 }
+    if r.network.len() > 0 {
+        p.values[4] = 0.0
+        p.values[5] = 0.0
+        for x in r.network { p.values[4] += x.input.to_f64(); p.values[5] += x.output.to_f64() }
+    }
+    if r.disks.len() > 0 {
+        p.values[6] = 0.0
+        p.values[7] = 0.0
+        for x in r.disks { p.values[6] += x.input.to_f64(); p.values[7] += x.output.to_f64() }
+    }
+    for x in r.sensors { p.values[8] = std.num.max(p.values[8], x.milli.to_f64() / 1000.0) }
+    p
+}
+
+priv fn ring_add(mut ring: HistoryRing, p: HistoryPoint, cap: u64) {
+    if ring.rows.len() < cap { ring.rows.push(p.clone()); return }
+    ring.rows[ring.start] = p.clone()
+    ring.start = (ring.start + 1) % cap
+}
+
+priv fn remember(mut h: History, p: HistoryPoint) {
+    let count = h.hour.rows.len()
+    if count > 0 && h.hour.rows[(h.hour.start + count - 1) % count].at > p.at { h = History {} }
+    let minute = p.at - p.at % 60
+    let n = h.day.rows.len()
+    let last = if n == 0 { 0 } else { (h.day.start + n - 1) % n }
+    ring_add(mut h.hour, p, 3600)
+    if n == 0 || h.day.rows[last].at != minute {
+        let first = p.clone()
+        first.at = minute
+        for i in 0..9 { h.counts[i] = if p.values[i] >= 0.0 { 1 } else { 0 } }
+        ring_add(mut h.day, first, 1440)
+        return
+    }
+    for i in 0..9 {
+        if p.values[i] < 0.0 { continue }
+        h.counts[i] += 1
+        let mean = h.day.rows[last].values[i]
+        h.day.rows[last].values[i] = mean + (p.values[i] - mean) / h.counts[i].to_f64()
+    }
+}
+
+priv fn summary_value(mut j: std.json.Writer, value: f64) {
+    if value < 0.0 { j.null() } else { j.f64(value) }
+}
+
+priv fn write_point(mut j: std.json.Writer, p: HistoryPoint, keys: Vec<str>) {
+    j.begin_object()
+    j.field_u64("at", p.at)
+    for i in 0..9 { j.key(keys[i]); summary_value(mut j, p.values[i]) }
+    j.end_object()
+}
+
+priv fn history_json(ring: HistoryRing, now: u64, span: u64, step: u64) -> str {
+    let keys = words(SUMMARY_KEYS)
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_u64("step_seconds", step)
+    j.key("points")
+    j.begin_array()
+    let n = ring.rows.len()
+    for i in 0..n {
+        let p = ring.rows[(ring.start + i) % n]
+        if growth(p.at, now) < span { write_point(mut j, p, keys) }
+    }
+    j.end_array()
+    j.end_object()
+    j.finish()
+}

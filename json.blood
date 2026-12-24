@@ -1,29 +1,27 @@
-/// The report as JSON: written for `/api/report`, `--json` and exports, read back by `--connect`.
+/// Report wire format. All names and command lines pass through the JSON writer.
 namespace hemovane
 
-priv fn write_flows(mut j: std.json.Writer, name: str, rows: Vec<Flow>, into: str, from: str) {
-    j.key(name)
-    j.begin_array()
-    for f in rows {
-        j.begin_object()
-        j.field_str("name", f.name)
-        j.field_u64(into, f.input)
-        j.field_u64(from, f.output)
-        j.end_object()
+priv fn json_level(l: Level) -> str {
+    match l {
+        .Fine => "fine"
+        .Careful => "careful"
+        .Warning => "warning"
+        .Critical => "critical"
     }
-    j.end_array()
 }
 
-/// The report as one JSON object. Sizes are bytes; rates are bytes per second.
-priv fn to_json(r: Report, limit: u64) -> str {
+priv fn to_json(r: Report, limit: u64) -> str { report_json(r, limit, true) }
+
+priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     let j = std.json.Writer.new()
     j.begin_object()
-    j.field_u64("uptime_seconds", r.uptime)
-    j.field_str("load", r.load)
+    j.field_bool("commands_hidden", !reveal)
     j.field_f64("cpu_percent", percent(r.cpu))
     j.key("core_percent")
     j.begin_array()
-    for c in r.cores { j.f64(percent(c)) }
+    for x in r.cores {
+        j.f64(percent(x))
+    }
     j.end_array()
     j.key("memory")
     j.begin_object()
@@ -31,53 +29,79 @@ priv fn to_json(r: Report, limit: u64) -> str {
     j.field_u64("available", r.memory.available)
     j.field_u64("swap_total", r.memory.swap_total)
     j.field_u64("swap_free", r.memory.swap_free)
+    j.field_u64("free", r.memory.free)
+    j.field_u64("buffers", r.memory.buffers)
+    j.field_u64("cached", r.memory.cached)
+    j.field_u64("active", r.memory.active)
+    j.field_u64("inactive", r.memory.inactive)
+    j.field_u64("shared", r.memory.shared)
+    j.field_u64("slab", r.memory.slab)
+    j.field_u64("swap_in", r.kernel.swap_in)
+    j.field_u64("swap_out", r.kernel.swap_out)
     j.end_object()
-    write_flows(mut j, "network", r.network, "in", "out")
-    write_flows(mut j, "disks", r.disks, "read", "write")
+    j.field_str("load", r.load)
+    j.field_u64("uptime_seconds", r.uptime)
+    j.key("network")
+    j.begin_array()
+    for x in r.network {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_u64("in", x.input)
+        j.field_u64("out", x.output)
+        j.field_u64("in_total", x.input_total)
+        j.field_u64("out_total", x.output_total)
+        j.field_bool("up", x.up)
+        j.field_u64("speed", x.speed)
+        j.field_u64("errors_in", x.errors_in)
+        j.field_u64("errors_out", x.errors_out)
+        j.end_object()
+    }
+    j.end_array()
+    j.key("disks")
+    j.begin_array()
+    for x in r.disks {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_u64("read", x.input)
+        j.field_u64("write", x.output)
+        j.field_u64("read_total", x.input_total)
+        j.field_u64("write_total", x.output_total)
+        j.field_u64("reads", x.reads)
+        j.field_u64("writes", x.writes)
+        j.field_u64("read_wait", x.read_wait)
+        j.field_u64("write_wait", x.write_wait)
+        j.end_object()
+    }
+    j.end_array()
     j.key("filesystems")
     j.begin_array()
-    for f in r.filesystems {
+    for x in r.filesystems {
         j.begin_object()
-        j.field_str("path", f.path)
-        j.field_str("type", f.kind)
-        j.field_bool("repeat", !f.first)
-        j.field_u64("total", f.total)
-        j.field_u64("used", f.used)
-        j.field_u64("available", f.available)
+        j.field_str("path", x.path)
+        j.field_str("type", x.kind)
+        j.field_bool("repeat", !x.first)
+        j.field_u64("total", x.total)
+        j.field_u64("used", x.used)
+        j.field_u64("available", x.available)
+        j.field_bool("read_only", x.read_only)
         j.end_object()
     }
     j.end_array()
     j.key("sensors")
     j.begin_array()
-    for s in r.sensors {
+    for x in r.sensors {
         j.begin_object()
-        j.field_str("name", s.name)
-        j.field_f64("celsius", s.milli.to_f64() / 1000.0)
+        j.field_str("name", x.name)
+        j.field_f64("celsius", x.milli.to_f64() / 1000.0)
+        if x.high > 0 { j.field_f64("high", x.high.to_f64() / 1000.0) } else { j.field_null("high") }
+        if x.critical > 0 { j.field_f64("critical", x.critical.to_f64() / 1000.0) } else { j.field_null("critical") }
         j.end_object()
     }
     j.end_array()
-    j.key("containers")
-    if r.containers is .Some(list) {
-        j.begin_array()
-        for c in list {
-            j.begin_object()
-            j.field_str("name", c.name)
-            j.field_str("image", c.image)
-            j.field_str("status", c.status)
-            j.field_f64("cpu_percent", percent(c.cpu))
-            j.field_u64("memory", c.memory)
-            j.field_u64("age_seconds", c.age)
-            j.end_object()
-        }
-        j.end_array()
-    } else {
-        j.null()
-    }
     j.field_u64("process_count", r.task_count)
     j.key("processes")
     j.begin_array()
-    let n = std.num.min(limit, r.tasks.len())
-    for i in 0..n {
+    for i in 0..std.num.min(limit, r.tasks.len()) {
         j.begin_object()
         j.field_u64("pid", r.tasks[i].pid)
         j.field_str("name", r.tasks[i].name)
@@ -85,6 +109,212 @@ priv fn to_json(r: Report, limit: u64) -> str {
         j.field_f64("cpu_percent", percent(r.tasks[i].cpu))
         j.field_u64("memory", r.tasks[i].memory)
         j.field_u64("threads", r.tasks[i].threads)
+        j.field_str("user", r.tasks[i].user)
+        j.field_str("command", if reveal { r.tasks[i].command.clone() } else { "" })
+        j.field_i64("nice", r.tasks[i].nice)
+        j.field_u64("core", r.tasks[i].core)
+        j.field_u64("virtual_memory", r.tasks[i].virtual_memory)
+        j.field_u64("cpu_seconds", r.tasks[i].seconds)
+        if r.tasks[i].read is .Some(value) { j.field_u64("read", value) } else { j.field_null("read") }
+        if r.tasks[i].write is .Some(value) { j.field_u64("write", value) } else { j.field_null("write") }
+        j.end_object()
+    }
+    j.end_array()
+    j.key("containers")
+    if r.containers is .Some(rows) {
+        j.begin_array()
+        for x in rows {
+            j.begin_object()
+            j.field_str("name", x.name)
+            j.field_str("image", x.image)
+            j.field_str("status", x.status)
+            j.field_f64("cpu_percent", percent(x.cpu))
+            j.field_u64("memory", x.memory)
+            j.field_u64("age_seconds", x.age)
+            j.field_str("id", x.id)
+            j.field_str("engine", x.engine)
+            j.field_str("command", if reveal { x.command.clone() } else { "" })
+            j.field_str("ports", x.ports)
+            j.field_u64("memory_limit", x.memory_limit)
+            j.field_f64("cpu_limit_percent", percent(x.cpu_limit))
+            j.field_u64("received", x.received)
+            j.field_u64("sent", x.sent)
+            j.field_u64("read", x.read)
+            j.field_u64("written", x.written)
+            j.end_object()
+        }
+        j.end_array()
+    } else { j.null() }
+    j.key("process_counts")
+    j.begin_object()
+    j.field_u64("running", r.counts.running)
+    j.field_u64("sleeping", r.counts.sleeping)
+    j.field_u64("other", r.counts.other)
+    j.field_u64("threads", r.counts.threads)
+    j.end_object()
+    j.key("cpu_parts")
+    j.begin_object()
+    j.field_f64("user_percent", percent(r.kernel.parts.user))
+    j.field_f64("system_percent", percent(r.kernel.parts.system))
+    j.field_f64("nice_percent", percent(r.kernel.parts.nice))
+    j.field_f64("iowait_percent", percent(r.kernel.parts.iowait))
+    j.field_f64("irq_percent", percent(r.kernel.parts.irq))
+    j.field_f64("steal_percent", percent(r.kernel.parts.steal))
+    j.field_f64("guest_percent", percent(r.kernel.parts.guest))
+    j.field_u64("switches", r.kernel.parts.switches)
+    j.field_u64("interrupts", r.kernel.parts.interrupts)
+    j.field_u64("soft_interrupts", r.kernel.parts.soft_interrupts)
+    j.end_object()
+    j.key("connections")
+    j.begin_object()
+    j.field_u64("listening", r.kernel.connections.listening)
+    j.field_u64("opening", r.kernel.connections.opening)
+    j.field_u64("established", r.kernel.connections.established)
+    j.field_u64("closing", r.kernel.connections.closing)
+    j.field_u64("udp", r.kernel.connections.udp)
+    j.field_u64("tracked", r.kernel.connections.tracked)
+    j.field_u64("tracked_max", r.kernel.connections.tracked_max)
+    j.end_object()
+    j.key("wireless")
+    j.begin_array()
+    for x in r.kernel.wireless {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_f64("dbm", -x.weakness.to_f64())
+        j.end_object()
+    }
+    j.end_array()
+    j.key("interrupts")
+    j.begin_array()
+    for x in r.kernel.interrupts {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_u64("rate", x.rate)
+        j.end_object()
+    }
+    j.end_array()
+    j.key("pressure")
+    j.begin_object()
+    j.field_f64("cpu_percent", percent(r.kernel.pressure.cpu))
+    j.field_f64("memory_percent", percent(r.kernel.pressure.memory))
+    j.field_f64("io_percent", percent(r.kernel.pressure.io))
+    j.end_object()
+    j.key("machine")
+    j.begin_object()
+    j.field_str("host", r.kernel.machine.host)
+    j.field_str("os", r.kernel.machine.os)
+    j.field_str("arch", r.kernel.machine.arch)
+    j.field_str("cpu_name", r.kernel.machine.cpu_name)
+    j.field("addresses", r.kernel.machine.addresses)
+    j.field_str("kernel", r.kernel.machine.kernel)
+    j.end_object()
+    j.key("fans")
+    j.begin_array()
+    for x in r.hardware.fans {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_u64("rpm", x.rpm)
+        j.end_object()
+    }
+    j.end_array()
+    j.key("batteries")
+    j.begin_array()
+    for x in r.hardware.batteries {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_f64("charge_percent", percent(x.charge))
+        j.field_bool("charging", x.charging)
+        j.end_object()
+    }
+    j.end_array()
+    j.key("gpus")
+    j.begin_array()
+    for x in r.hardware.gpus {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_str("driver", x.driver)
+        if x.busy is .Some(value) { j.field_f64("busy_percent", percent(value)) } else { j.field_null("busy_percent") }
+        if x.memory_used is .Some(value) { j.field_u64("memory_used", value) } else { j.field_null("memory_used") }
+        if x.memory_total is .Some(value) { j.field_u64("memory_total", value) } else { j.field_null("memory_total") }
+        if x.mhz is .Some(value) { j.field_u64("mhz", value) } else { j.field_null("mhz") }
+        if x.mhz_max is .Some(value) { j.field_u64("mhz_max", value) } else { j.field_null("mhz_max") }
+        if x.milli is .Some(value) { j.field_f64("celsius", value.to_f64() / 1000.0) } else { j.field_null("celsius") }
+        j.end_object()
+    }
+    j.end_array()
+    j.key("raids")
+    j.begin_array()
+    for x in r.hardware.raids {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_str("level", x.level)
+        j.field_bool("running", x.running)
+        j.field_u64("present", x.present)
+        j.field_u64("expected", x.expected)
+        if x.rebuilt is .Some(value) { j.field_f64("rebuilt_percent", percent(value)) } else { j.field_null("rebuilt_percent") }
+        j.end_object()
+    }
+    j.end_array()
+    j.key("drives")
+    if r.hardware.drives is .Some(rows) {
+        j.begin_array()
+        for x in rows {
+            j.begin_object()
+            j.field_str("name", x.name)
+            j.field_str("model", x.model)
+            if x.healthy is .Some(value) { j.field_bool("healthy", value) } else { j.field_null("healthy") }
+            if x.celsius is .Some(value) { j.field_u64("celsius", value) } else { j.field_null("celsius") }
+            if x.hours is .Some(value) { j.field_u64("hours", value) } else { j.field_null("hours") }
+            if x.reallocated is .Some(value) { j.field_u64("reallocated", value) } else { j.field_null("reallocated") }
+            if x.pending is .Some(value) { j.field_u64("pending", value) } else { j.field_null("pending") }
+            j.end_object()
+        }
+        j.end_array()
+    } else { j.null() }
+    j.key("folders")
+    j.begin_array()
+    for x in r.checks.folders {
+        j.begin_object()
+        j.field_str("path", x.path)
+        if x.size is .Some(value) { j.field_u64("size", value) } else { j.field_null("size") }
+        j.field_str("level", json_level(x.level))
+        j.end_object()
+    }
+    j.end_array()
+    j.key("probes")
+    j.begin_array()
+    for x in r.checks.probes {
+        j.begin_object()
+        j.field_str("name", x.name)
+        if x.millis is .Some(value) { j.field_u64("millis", value) } else { j.field_null("millis") }
+        j.field_str("note", x.note)
+        j.field_str("level", json_level(x.level))
+        j.end_object()
+    }
+    j.end_array()
+    j.key("watches")
+    j.begin_array()
+    for x in r.checks.watches {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_u64("count", x.count)
+        j.field_f64("cpu_percent", percent(x.cpu))
+        j.field_u64("memory", x.memory)
+        j.field_str("note", x.note)
+        j.field_str("level", json_level(x.level))
+        j.end_object()
+    }
+    j.end_array()
+    j.key("alerts")
+    j.begin_array()
+    for x in r.alerts {
+        j.begin_object()
+        j.field_str("subject", x.subject)
+        j.field_str("level", json_level(x.level))
+        j.field_str("value", x.value)
+        j.field_u64("began", x.began)
+        if x.ended is .Some(value) { j.field_u64("ended", value) } else { j.field_null("ended") }
+        j.field("culprits", x.culprits)
         j.end_object()
     }
     j.end_array()

@@ -1,5 +1,85 @@
 /// Reads another hemovane over HTTP for `--connect`.
 namespace hemovane
 
-/// The other machine's latest report, or nothing when it does not answer properly within two seconds.
-priv fn fetch_report(s: Settings) -> Option<Report> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } { .None }
+priv fn remote_target(url: str) -> Option<(str, u16)> {
+    if !url.starts_with("http://") { return .None }
+    let end = if url.ends_with("/") { url.len() - 1 } else { url.len() }
+    if end <= 7 { return .None }
+    let authority = url[7..end].clone()
+    let host = ""
+    let cut = authority.find(":") ?? authority.len()
+    if authority.starts_with("[") {
+        let .Ok(close) = try authority.find("]") else { return .None }
+        host = authority[1..close].clone()
+        if (try std.sys.SocketAddr.parse_ip(host, 1)).is_err() { return .None }
+        cut = close + 1
+    } else {
+        host = authority[0..cut].clone()
+        if host.is_empty() { return .None }
+        for i in 0..host.len() {
+            let c = host.byte(i)
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-') { return .None }
+        }
+    }
+    let port: u64 = 61209
+    if cut < authority.len() {
+        if authority.byte(cut) != ':' { return .None }
+        port = std.num.parse_u64(authority[cut + 1..]) ?? 0
+        if port == 0 || port > 65535 { return .None }
+    }
+    .Some((host, port.to_u16()))
+}
+
+priv fn remote_body(text: str) -> Option<Report> {
+    if !text.starts_with("HTTP/1.1 200 ") && !text.starts_with("HTTP/1.0 200 ") { return .None }
+    let .Ok(end) = try text.find("\r\n\r\n") else { return .None }
+    if end > 8192 { return .None }
+    let body = text[end + 4..].clone()
+    for line in text[0..end].clone().split("\r\n") {
+        if std.text.lower(line).starts_with("content-length:") {
+            if (std.num.parse_u64(line[15..].clone().trim()) ?? std.u64.MAX) != body.len() { return .None }
+        }
+    }
+    from_json(body)
+}
+
+priv fn remote_exchange(addr: std.sys.SocketAddr, token: str, until: u64) -> Option<Report> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let left = growth(std.sys.Clock.now(), until)
+    if left == 0 { return .None }
+    let timeout = std.os.Timespec { sec: (left / 1000000000).to_i64(), nsec: (left % 1000000000).to_i64() }
+    let fd = std.sys.Net.connect(addr, .Some(timeout))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("GET /api/report HTTP/1.0\r\nHost: ${addr.text()}\r\nConnection: close\r\n")
+    if !token.is_empty() { tx.push_str("Authorization: Basic $token\r\n") }
+    tx.push_str("\r\n")
+    if !send_by(fd, tx, until)? { return .None }
+    let rx = std.bytes.Bytes.new()
+    let cap = REPORT_MAX + 8196
+    while rx.len() <= cap {
+        if !ready_by(fd, .Readable, until)? { return .None }
+        if std.sys.Net.recv_upto(fd, mut rx, std.num.min(65536, cap + 1 - rx.len()))? == 0 {
+            let .Ok(text) = try rx.to_str() else { return .None }
+            return remote_body(text)
+        }
+    }
+    .None
+}
+
+/// The synchronous resolver can overrun the deadline; never extend it for the dial or I/O.
+priv fn fetch_report(s: Settings) -> Option<Report> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let until = std.sys.Clock.now() + 2000000000
+    let .Some((host, port)) = remote_target(s.connect) else { return .None }
+    let .Some(token) = credentials(s.password_file) else { return .None }
+    let ips: Vec<str> = [host.clone()]
+    if (try std.sys.SocketAddr.parse_ip(host, port)).is_err() {
+        let .Ok(resolved) = try std.sys.Dns.resolve(host) else { return .None }
+        ips = resolved.clone()
+    }
+    for ip in ips {
+        let .Ok(addr) = try std.sys.SocketAddr.parse_ip(ip, port) else { continue }
+        if (try remote_exchange(addr, token, until)) is .Ok(result) { return result.clone() }
+    }
+    .None
+}

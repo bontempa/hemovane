@@ -1,0 +1,82 @@
+/// Prometheus text format. Cap each family and ignore duplicate identities.
+namespace hemovane
+
+priv fn metric_label(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+}
+
+priv fn metric_header(mut out: str, name: str, help: str, kind: str) {
+    out.push("# HELP hemovane_$name $help\n# TYPE hemovane_$name $kind\n")
+}
+
+priv fn prom_gauge(mut out: str, name: str, help: str, value: f64) {
+    metric_header(mut out, name, help, "gauge")
+    out.push("hemovane_$name ${std.json.encode(value)}\n")
+}
+
+priv fn metric_row(mut out: str, mut seen: Map<str, bool>, name: str, label: str, id: str, value: f64) {
+    if id.len() > 512 || (seen.get(id) ?? false) { return }
+    seen.insert(id.clone(), true)
+    out.push("hemovane_$name{$label=\"${metric_label(id)}\"} ${std.json.encode(value)}\n")
+}
+
+priv fn metrics(r: Report) -> str {
+    let out = ""
+    prom_gauge(mut out, "uptime_seconds", "Time since boot in seconds.", r.uptime.to_f64())
+    prom_gauge(mut out, "cpu_busy_ratio", "Busy fraction of CPU time.", r.cpu.to_f64() / 1000.0)
+    prom_gauge(mut out, "processes", "Number of processes.", r.task_count.to_f64())
+    if r.memory.total > 0 {
+        prom_gauge(mut out, "memory_total_bytes", "Physical memory in bytes.", r.memory.total.to_f64())
+        prom_gauge(mut out, "memory_available_bytes", "Available memory in bytes.", r.memory.available.to_f64())
+    }
+    prom_gauge(mut out, "swap_total_bytes", "Swap capacity in bytes.", r.memory.swap_total.to_f64())
+    prom_gauge(mut out, "swap_free_bytes", "Free swap in bytes.", r.memory.swap_free.to_f64())
+    metric_header(mut out, "network_receive_bytes_total", "Bytes received since interface creation.", "counter")
+    let seen_input_total_interface: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.network.len()) {
+        metric_row(mut out, mut seen_input_total_interface, "network_receive_bytes_total", "interface", r.network[i].name, r.network[i].input_total.to_f64())
+    }
+    metric_header(mut out, "network_transmit_bytes_total", "Bytes sent since interface creation.", "counter")
+    let seen_output_total_interface: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.network.len()) {
+        metric_row(mut out, mut seen_output_total_interface, "network_transmit_bytes_total", "interface", r.network[i].name, r.network[i].output_total.to_f64())
+    }
+    metric_header(mut out, "disk_read_bytes_total", "Cumulative bytes read.", "counter")
+    let seen_input_total_disk: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.disks.len()) {
+        metric_row(mut out, mut seen_input_total_disk, "disk_read_bytes_total", "disk", r.disks[i].name, r.disks[i].input_total.to_f64())
+    }
+    metric_header(mut out, "disk_written_bytes_total", "Cumulative bytes written.", "counter")
+    let seen_output_total_disk: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.disks.len()) {
+        metric_row(mut out, mut seen_output_total_disk, "disk_written_bytes_total", "disk", r.disks[i].name, r.disks[i].output_total.to_f64())
+    }
+    metric_header(mut out, "filesystem_size_bytes", "Filesystem size in bytes.", "gauge")
+    let seen_total_mount: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.filesystems.len()) {
+        metric_row(mut out, mut seen_total_mount, "filesystem_size_bytes", "mount", r.filesystems[i].path, r.filesystems[i].total.to_f64())
+    }
+    metric_header(mut out, "filesystem_available_bytes", "Available filesystem bytes.", "gauge")
+    let seen_available_mount: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.filesystems.len()) {
+        metric_row(mut out, mut seen_available_mount, "filesystem_available_bytes", "mount", r.filesystems[i].path, r.filesystems[i].available.to_f64())
+    }
+    metric_header(mut out, "temperature_celsius", "Sensor temperature in degrees Celsius.", "gauge")
+    let seen_milli_sensor: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.sensors.len()) {
+        metric_row(mut out, mut seen_milli_sensor, "temperature_celsius", "sensor", r.sensors[i].name, r.sensors[i].milli.to_f64() / 1000.0)
+    }
+    if r.containers is .Some(rows) {
+        metric_header(mut out, "container_cpu_ratio", "CPU use relative to one core.", "gauge")
+        let seen_cpu_container: Map<str, bool> = Map.new()
+        for i in 0..std.num.min(128, rows.len()) {
+            metric_row(mut out, mut seen_cpu_container, "container_cpu_ratio", "container", rows[i].name, rows[i].cpu.to_f64() / 1000.0)
+        }
+        metric_header(mut out, "container_memory_bytes", "Container memory in bytes.", "gauge")
+        let seen_memory_container: Map<str, bool> = Map.new()
+        for i in 0..std.num.min(128, rows.len()) {
+            metric_row(mut out, mut seen_memory_container, "container_memory_bytes", "container", rows[i].name, rows[i].memory.to_f64())
+        }
+    }
+    out
+}

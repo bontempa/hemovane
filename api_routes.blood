@@ -1,0 +1,106 @@
+namespace hemovane
+
+priv fn api_all(s: Served) -> str fails { std.json.Bad } {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    for name in words(READINGS) {
+        if reading(s, name) is .Some(body) { j.field_raw(name, body)? }
+    }
+    j.end_object()
+    j.finish()
+}
+
+/// Object fields return {field: value}; row fields return {field: [values ...]}.
+priv fn api_field(body: str, key: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let j = std.json.Writer.new()
+    j.begin_object()
+    if c.kind()? is .Object {
+        if c.get_field(key)? is .Some(v) {
+            j.field_raw(key, std.text.from_utf8_lossy(v.raw()?))?
+            j.end_object()
+            return j.finish()
+        }
+    }
+    let rows = if c.kind()? is .Array { c } else { c.field("data")? }
+    j.key(key)
+    j.begin_array()
+    let found = false
+    while rows.next_elem()? is .Some(x) {
+        if x.get_field(key)? is .Some(v) {
+            j.raw(std.text.from_utf8_lossy(v.raw()?))?
+            found = true
+        } else { j.null() }
+    }
+    if !found { fail invalid_report() }
+    j.end_array()
+    j.end_object()
+    j.finish()
+}
+
+priv fn api_series(mut j: std.json.Writer, h: HistoryRing, now: u64, limit: u64, key: str, index: u64, grouped: bool) {
+    j.key(key)
+    if grouped { j.begin_object(); j.key("total") }
+    j.begin_array()
+    let n = h.rows.len()
+    for i in growth(limit, n)..n {
+        let p = h.rows[(h.start + i) % n]
+        if growth(p.at, now) >= 3600 { continue }
+        if index == 9 { j.u64(p.at) } else { summary_value(mut j, p.values[index]) }
+    }
+    j.end_array()
+    if grouped { j.end_object() }
+}
+
+priv fn api_history(s: Served, name: str, limit: u64) -> Option<str> {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.key("series")
+    j.begin_object()
+    let h = s.history.hour
+    if name == "cpu" {
+        api_series(mut j, h, s.now, limit, "total", 0, false)
+    } else if name == "mem" || name == "memswap" {
+        api_series(mut j, h, s.now, limit, "percent", if name == "mem" { 1 } else { 2 }, false)
+    } else if name == "load" {
+        api_series(mut j, h, s.now, limit, "min1", 3, false)
+    } else if name == "quicklook" {
+        api_series(mut j, h, s.now, limit, "cpu", 0, false)
+        api_series(mut j, h, s.now, limit, "mem", 1, false)
+        api_series(mut j, h, s.now, limit, "swap", 2, false)
+    } else if name == "network" {
+        api_series(mut j, h, s.now, limit, "bytes_recv", 4, true)
+        api_series(mut j, h, s.now, limit, "bytes_sent", 5, true)
+    } else if name == "diskio" {
+        api_series(mut j, h, s.now, limit, "read_bytes", 6, true)
+        api_series(mut j, h, s.now, limit, "write_bytes", 7, true)
+    } else if name == "sensors" {
+        api_series(mut j, h, s.now, limit, "value", 8, false)
+    } else { return .None }
+    j.end_object()
+    api_series(mut j, h, s.now, limit, "timestamps", 9, false)
+    j.end_object()
+    .Some(j.finish())
+}
+
+priv fn api_route(s: Served, path: str, query: str) -> Reply {
+    let parts = path.split("/")
+    if parts.len() > 2 { return refuse("404 Not Found") }
+    let name = parts[0].clone()
+    if name == "pluginslist" && parts.len() == 1 { return json_reply(std.json.encode(words(READINGS))) }
+    if name == "all" && parts.len() == 1 {
+        if (try api_all(s)) is .Ok(body) { return json_reply(body) }
+        return refuse("503 Service Unavailable")
+    }
+    if !words(READINGS).contains(name) { return refuse("404 Not Found") }
+    if parts.len() == 2 && parts[1] == "history" {
+        let limit = if query.starts_with("nb=") { std.num.parse_u64(query[3..]) ?? 0 } else { 3600 }
+        if limit == 0 { return refuse("400 Bad Request") }
+        if api_history(s, name, limit) is .Some(body) { return json_reply(body) }
+        return refuse("503 Service Unavailable")
+    }
+    let .Some(body) = reading(s, name) else { return refuse("503 Service Unavailable") }
+    if parts.len() == 1 { return json_reply(body) }
+    if (try api_field(body, parts[1])) is .Ok(field) { return json_reply(field) }
+    refuse("404 Not Found")
+}

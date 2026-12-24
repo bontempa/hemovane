@@ -1,0 +1,31 @@
+/// Append a summary, never a command line or other free text.
+namespace hemovane
+
+priv fn append_point(path: str, p: HistoryPoint) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let line = ""
+    if path.ends_with(".csv") {
+        if std.sys.Fs.size(fd)? == 0 { line.push("at,${SUMMARY_KEYS.replace(" ", ",")}\n") }
+        line.push("${p.at}")
+        for v in p.values {
+            line.push(",")
+            if v >= 0.0 { line.push(std.json.encode(v)) }
+        }
+    } else {
+        let j = std.json.Writer.new()
+        write_point(mut j, p, words(SUMMARY_KEYS))
+        line = j.finish()
+    }
+    line.push("\n")
+    std.sys.Fs.write_all(fd, line)?
+}
+
+/// Keep one `warned` flag per monitor, not per reading. Retry after transient failures.
+priv fn export_report(path: str, r: Report, at: u64, mut warned: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    if path.is_empty() { return }
+    if (try append_point(path, point_at(r, at))).is_err() && !warned {
+        std.sys.Stdio.eprintln("hemovane: cannot append export; monitoring continues")
+        warned = true
+    }
+}

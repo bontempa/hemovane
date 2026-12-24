@@ -1,0 +1,448 @@
+/// skip_value validates syntax (including ignored members) and enforces std.json's depth bound.
+namespace hemovane
+
+const REPORT_MAX: u64 = 8388608
+
+priv fn invalid_report() -> std.json.Bad {
+    std.json.Bad { at: 0, expected: "report value", found: .Other }
+}
+
+priv fn read_level(text: str) -> Level fails { std.json.Bad } {
+    if text == "fine" { return .Fine }
+    if text == "careful" { return .Careful }
+    if text == "warning" { return .Warning }
+    if text == "critical" { return .Critical }
+    fail invalid_report()
+}
+
+priv fn scaled(v: f64, scale: f64) -> u64 fails { std.json.Bad } {
+    let n = v * scale
+    if !(n >= 0.0 && n <= 9007199254740991.0) { fail invalid_report() }
+    n.round().to_u64()
+}
+
+priv fn from_json(text: str) -> Option<Report> {
+    if text.len() > REPORT_MAX { return .None }
+    let parsed: Option<Report> = try parse_report(text)
+    parsed
+}
+
+priv fn parse_report(text: str) -> Report fails { std.json.Bad } {
+    let stream = std.json.Cursor.new(text)
+    stream.skip_value()?
+    let root = std.json.Cursor.new(text)
+    if !stream.at_end() { fail invalid_report() }
+    let hidden = root.field("commands_hidden")?.as_bool()?
+    let mem = root.field("memory")?
+    let obj_counts = root.field("process_counts")?
+    let obj_parts = root.field("cpu_parts")?
+    let obj_connections = root.field("connections")?
+    let obj_pressure = root.field("pressure")?
+    let obj_machine = root.field("machine")?
+    Report {
+        cpu: scaled(root.field("cpu_percent")?.as_f64()?, 10.0)?
+        cores: read_json_cores(root.field("core_percent")?)?
+        memory: Memory {
+            total: mem.field("total")?.as_u64()?
+            available: mem.field("available")?.as_u64()?
+            swap_total: mem.field("swap_total")?.as_u64()?
+            swap_free: mem.field("swap_free")?.as_u64()?
+            free: mem.field("free")?.as_u64()?
+            buffers: mem.field("buffers")?.as_u64()?
+            cached: mem.field("cached")?.as_u64()?
+            active: mem.field("active")?.as_u64()?
+            inactive: mem.field("inactive")?.as_u64()?
+            shared: mem.field("shared")?.as_u64()?
+            slab: mem.field("slab")?.as_u64()?
+        }
+        load: root.field("load")?.as_str()?
+        uptime: root.field("uptime_seconds")?.as_u64()?
+        network: read_json_network(root.field("network")?)?
+        disks: read_json_disks(root.field("disks")?)?
+        filesystems: read_json_filesystems(root.field("filesystems")?)?
+        sensors: read_json_sensors(root.field("sensors")?)?
+        task_count: root.field("process_count")?.as_u64()?
+        tasks: read_json_tasks(root.field("processes")?, hidden)?
+        containers: read_json_containers(root.field("containers")?, hidden)?
+        counts: TaskCounts {
+            running: obj_counts.field("running")?.as_u64()?
+            sleeping: obj_counts.field("sleeping")?.as_u64()?
+            other: obj_counts.field("other")?.as_u64()?
+            threads: obj_counts.field("threads")?.as_u64()?
+        }
+        kernel: Kernel {
+            parts: CpuParts {
+                user: scaled(obj_parts.field("user_percent")?.as_f64()?, 10.0)?
+                system: scaled(obj_parts.field("system_percent")?.as_f64()?, 10.0)?
+                nice: scaled(obj_parts.field("nice_percent")?.as_f64()?, 10.0)?
+                iowait: scaled(obj_parts.field("iowait_percent")?.as_f64()?, 10.0)?
+                irq: scaled(obj_parts.field("irq_percent")?.as_f64()?, 10.0)?
+                steal: scaled(obj_parts.field("steal_percent")?.as_f64()?, 10.0)?
+                guest: scaled(obj_parts.field("guest_percent")?.as_f64()?, 10.0)?
+                switches: obj_parts.field("switches")?.as_u64()?
+                interrupts: obj_parts.field("interrupts")?.as_u64()?
+                soft_interrupts: obj_parts.field("soft_interrupts")?.as_u64()?
+            }
+            swap_in: mem.field("swap_in")?.as_u64()?
+            swap_out: mem.field("swap_out")?.as_u64()?
+            connections: Connections {
+                listening: obj_connections.field("listening")?.as_u64()?
+                opening: obj_connections.field("opening")?.as_u64()?
+                established: obj_connections.field("established")?.as_u64()?
+                closing: obj_connections.field("closing")?.as_u64()?
+                udp: obj_connections.field("udp")?.as_u64()?
+                tracked: obj_connections.field("tracked")?.as_u64()?
+                tracked_max: obj_connections.field("tracked_max")?.as_u64()?
+            }
+            wireless: read_json_wireless(root.field("wireless")?)?
+            interrupts: read_json_interrupts(root.field("interrupts")?)?
+            pressure: Pressure {
+                cpu: scaled(obj_pressure.field("cpu_percent")?.as_f64()?, 10.0)?
+                memory: scaled(obj_pressure.field("memory_percent")?.as_f64()?, 10.0)?
+                io: scaled(obj_pressure.field("io_percent")?.as_f64()?, 10.0)?
+            }
+            machine: Machine {
+                host: obj_machine.field("host")?.as_str()?
+                os: obj_machine.field("os")?.as_str()?
+                arch: obj_machine.field("arch")?.as_str()?
+                cpu_name: obj_machine.field("cpu_name")?.as_str()?
+                addresses: read_json_strings(obj_machine.field("addresses")?)?
+                kernel: obj_machine.field("kernel")?.as_str()?
+            }
+        }
+        hardware: Hardware {
+            fans: read_json_fans(root.field("fans")?)?
+            batteries: read_json_batteries(root.field("batteries")?)?
+            gpus: read_json_gpus(root.field("gpus")?)?
+            raids: read_json_raids(root.field("raids")?)?
+            drives: read_json_drives(root.field("drives")?)?
+        }
+        checks: Checks {
+            folders: read_json_folders(root.field("folders")?)?
+            probes: read_json_probes(root.field("probes")?)?
+            watches: read_json_watches(root.field("watches")?)?
+        }
+        alerts: read_json_alerts(root.field("alerts")?)?
+    }
+}
+
+priv fn visible_command(move value: str, hidden: bool) -> str {
+    if hidden { "" } else { value }
+}
+
+priv fn read_json_cores(c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let rows: Vec<u64> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(scaled(x.as_f64()?, 10.0)?)
+    }
+    rows
+}
+
+priv fn read_json_network(c: std.json.Cursor) -> Vec<Flow> fails { std.json.Bad } {
+    let rows: Vec<Flow> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Flow {
+            name: x.field("name")?.as_str()?
+            input: x.field("in")?.as_u64()?
+            output: x.field("out")?.as_u64()?
+            input_total: x.field("in_total")?.as_u64()?
+            output_total: x.field("out_total")?.as_u64()?
+            up: x.field("up")?.as_bool()?
+            speed: x.field("speed")?.as_u64()?
+            errors_in: x.field("errors_in")?.as_u64()?
+            errors_out: x.field("errors_out")?.as_u64()?
+        })
+    }
+    rows
+}
+
+priv fn read_json_disks(c: std.json.Cursor) -> Vec<Flow> fails { std.json.Bad } {
+    let rows: Vec<Flow> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Flow {
+            name: x.field("name")?.as_str()?
+            input: x.field("read")?.as_u64()?
+            output: x.field("write")?.as_u64()?
+            input_total: x.field("read_total")?.as_u64()?
+            output_total: x.field("write_total")?.as_u64()?
+            reads: x.field("reads")?.as_u64()?
+            writes: x.field("writes")?.as_u64()?
+            read_wait: x.field("read_wait")?.as_u64()?
+            write_wait: x.field("write_wait")?.as_u64()?
+        })
+    }
+    rows
+}
+
+priv fn read_json_filesystems(c: std.json.Cursor) -> Vec<Filesystem> fails { std.json.Bad } {
+    let rows: Vec<Filesystem> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Filesystem {
+            path: x.field("path")?.as_str()?
+            kind: x.field("type")?.as_str()?
+            first: !x.field("repeat")?.as_bool()?
+            total: x.field("total")?.as_u64()?
+            used: x.field("used")?.as_u64()?
+            available: x.field("available")?.as_u64()?
+            read_only: x.field("read_only")?.as_bool()?
+        })
+    }
+    rows
+}
+
+priv fn read_json_sensors(c: std.json.Cursor) -> Vec<Sensor> fails { std.json.Bad } {
+    let rows: Vec<Sensor> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Sensor {
+            name: x.field("name")?.as_str()?
+            milli: scaled(x.field("celsius")?.as_f64()?, 1000.0)?
+            high: if x.field("high")?.kind()? is .Null { 0 } else { scaled(x.field("high")?.as_f64()?, 1000.0)? }
+            critical: if x.field("critical")?.kind()? is .Null { 0 } else { scaled(x.field("critical")?.as_f64()?, 1000.0)? }
+        })
+    }
+    rows
+}
+
+priv fn read_json_tasks(c: std.json.Cursor, hidden: bool) -> Vec<Task> fails { std.json.Bad } {
+    let rows: Vec<Task> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Task {
+            pid: x.field("pid")?.as_u64()?
+            name: x.field("name")?.as_str()?
+            state: x.field("state")?.as_str()?
+            cpu: scaled(x.field("cpu_percent")?.as_f64()?, 10.0)?
+            memory: x.field("memory")?.as_u64()?
+            threads: x.field("threads")?.as_u64()?
+            user: x.field("user")?.as_str()?
+            command: visible_command(x.field("command")?.as_str()?, hidden)
+            nice: x.field("nice")?.as_i64()?
+            core: x.field("core")?.as_u64()?
+            virtual_memory: x.field("virtual_memory")?.as_u64()?
+            seconds: x.field("cpu_seconds")?.as_u64()?
+            read: if x.field("read")?.kind()? is .Null { .None } else { .Some(x.field("read")?.as_u64()?) }
+            write: if x.field("write")?.kind()? is .Null { .None } else { .Some(x.field("write")?.as_u64()?) }
+        })
+    }
+    rows
+}
+
+priv fn read_json_containers(c: std.json.Cursor, hidden: bool) -> Option<Vec<Crate>> fails { std.json.Bad } {
+    if c.kind()? is .Null { return .None }
+    let rows: Vec<Crate> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Crate {
+            name: x.field("name")?.as_str()?
+            image: x.field("image")?.as_str()?
+            status: x.field("status")?.as_str()?
+            cpu: scaled(x.field("cpu_percent")?.as_f64()?, 10.0)?
+            memory: x.field("memory")?.as_u64()?
+            age: x.field("age_seconds")?.as_u64()?
+            id: x.field("id")?.as_str()?
+            engine: x.field("engine")?.as_str()?
+            command: visible_command(x.field("command")?.as_str()?, hidden)
+            ports: x.field("ports")?.as_str()?
+            memory_limit: x.field("memory_limit")?.as_u64()?
+            cpu_limit: scaled(x.field("cpu_limit_percent")?.as_f64()?, 10.0)?
+            received: x.field("received")?.as_u64()?
+            sent: x.field("sent")?.as_u64()?
+            read: x.field("read")?.as_u64()?
+            written: x.field("written")?.as_u64()?
+        })
+    }
+    .Some(rows)
+}
+
+priv fn read_json_wireless(c: std.json.Cursor) -> Vec<Wireless> fails { std.json.Bad } {
+    let rows: Vec<Wireless> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Wireless {
+            name: x.field("name")?.as_str()?
+            weakness: scaled(-x.field("dbm")?.as_f64()?, 1.0)?
+        })
+    }
+    rows
+}
+
+priv fn read_json_interrupts(c: std.json.Cursor) -> Vec<Interrupt> fails { std.json.Bad } {
+    let rows: Vec<Interrupt> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Interrupt {
+            name: x.field("name")?.as_str()?
+            rate: x.field("rate")?.as_u64()?
+        })
+    }
+    rows
+}
+
+priv fn read_json_strings(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let rows: Vec<str> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(x.as_str()?)
+    }
+    rows
+}
+
+priv fn read_json_fans(c: std.json.Cursor) -> Vec<Fan> fails { std.json.Bad } {
+    let rows: Vec<Fan> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Fan {
+            name: x.field("name")?.as_str()?
+            rpm: x.field("rpm")?.as_u64()?
+        })
+    }
+    rows
+}
+
+priv fn read_json_batteries(c: std.json.Cursor) -> Vec<Battery> fails { std.json.Bad } {
+    let rows: Vec<Battery> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Battery {
+            name: x.field("name")?.as_str()?
+            charge: scaled(x.field("charge_percent")?.as_f64()?, 10.0)?
+            charging: x.field("charging")?.as_bool()?
+        })
+    }
+    rows
+}
+
+priv fn read_json_gpus(c: std.json.Cursor) -> Vec<Gpu> fails { std.json.Bad } {
+    let rows: Vec<Gpu> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Gpu {
+            name: x.field("name")?.as_str()?
+            driver: x.field("driver")?.as_str()?
+            busy: if x.field("busy_percent")?.kind()? is .Null { .None } else { .Some(scaled(x.field("busy_percent")?.as_f64()?, 10.0)?) }
+            memory_used: if x.field("memory_used")?.kind()? is .Null { .None } else { .Some(x.field("memory_used")?.as_u64()?) }
+            memory_total: if x.field("memory_total")?.kind()? is .Null { .None } else { .Some(x.field("memory_total")?.as_u64()?) }
+            mhz: if x.field("mhz")?.kind()? is .Null { .None } else { .Some(x.field("mhz")?.as_u64()?) }
+            mhz_max: if x.field("mhz_max")?.kind()? is .Null { .None } else { .Some(x.field("mhz_max")?.as_u64()?) }
+            milli: if x.field("celsius")?.kind()? is .Null { .None } else { .Some(scaled(x.field("celsius")?.as_f64()?, 1000.0)?) }
+        })
+    }
+    rows
+}
+
+priv fn read_json_raids(c: std.json.Cursor) -> Vec<Raid> fails { std.json.Bad } {
+    let rows: Vec<Raid> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Raid {
+            name: x.field("name")?.as_str()?
+            level: x.field("level")?.as_str()?
+            running: x.field("running")?.as_bool()?
+            present: x.field("present")?.as_u64()?
+            expected: x.field("expected")?.as_u64()?
+            rebuilt: if x.field("rebuilt_percent")?.kind()? is .Null { .None } else { .Some(scaled(x.field("rebuilt_percent")?.as_f64()?, 10.0)?) }
+        })
+    }
+    rows
+}
+
+priv fn read_json_drives(c: std.json.Cursor) -> Option<Vec<Drive>> fails { std.json.Bad } {
+    if c.kind()? is .Null { return .None }
+    let rows: Vec<Drive> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Drive {
+            name: x.field("name")?.as_str()?
+            model: x.field("model")?.as_str()?
+            healthy: if x.field("healthy")?.kind()? is .Null { .None } else { .Some(x.field("healthy")?.as_bool()?) }
+            celsius: if x.field("celsius")?.kind()? is .Null { .None } else { .Some(x.field("celsius")?.as_u64()?) }
+            hours: if x.field("hours")?.kind()? is .Null { .None } else { .Some(x.field("hours")?.as_u64()?) }
+            reallocated: if x.field("reallocated")?.kind()? is .Null { .None } else { .Some(x.field("reallocated")?.as_u64()?) }
+            pending: if x.field("pending")?.kind()? is .Null { .None } else { .Some(x.field("pending")?.as_u64()?) }
+        })
+    }
+    .Some(rows)
+}
+
+priv fn read_json_folders(c: std.json.Cursor) -> Vec<Folder> fails { std.json.Bad } {
+    let rows: Vec<Folder> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Folder {
+            path: x.field("path")?.as_str()?
+            size: if x.field("size")?.kind()? is .Null { .None } else { .Some(x.field("size")?.as_u64()?) }
+            level: read_level(x.field("level")?.as_str()?)?
+        })
+    }
+    rows
+}
+
+priv fn read_json_probes(c: std.json.Cursor) -> Vec<Probe> fails { std.json.Bad } {
+    let rows: Vec<Probe> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Probe {
+            name: x.field("name")?.as_str()?
+            millis: if x.field("millis")?.kind()? is .Null { .None } else { .Some(x.field("millis")?.as_u64()?) }
+            note: x.field("note")?.as_str()?
+            level: read_level(x.field("level")?.as_str()?)?
+        })
+    }
+    rows
+}
+
+priv fn read_json_watches(c: std.json.Cursor) -> Vec<Watch> fails { std.json.Bad } {
+    let rows: Vec<Watch> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Watch {
+            name: x.field("name")?.as_str()?
+            count: x.field("count")?.as_u64()?
+            cpu: scaled(x.field("cpu_percent")?.as_f64()?, 10.0)?
+            memory: x.field("memory")?.as_u64()?
+            note: x.field("note")?.as_str()?
+            level: read_level(x.field("level")?.as_str()?)?
+        })
+    }
+    rows
+}
+
+priv fn read_json_alerts(c: std.json.Cursor) -> Vec<Alert> fails { std.json.Bad } {
+    let rows: Vec<Alert> = []
+    let cursor = c
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= 100000 { fail invalid_report() }
+        rows.push(Alert {
+            subject: x.field("subject")?.as_str()?
+            level: read_level(x.field("level")?.as_str()?)?
+            value: x.field("value")?.as_str()?
+            began: x.field("began")?.as_u64()?
+            ended: if x.field("ended")?.kind()? is .Null { .None } else { .Some(x.field("ended")?.as_u64()?) }
+            culprits: read_json_strings(x.field("culprits")?)?
+        })
+    }
+    rows
+}
