@@ -1,0 +1,156 @@
+/// One deadline spans lookup, connect and the whole transfer.
+namespace hemovane
+
+const PEER_LIMIT: u64 = 2097152
+
+pub struct PeerSocket {
+    pub index: u64
+    pub fd: std.os.Fd
+    pub connecting: bool
+    pub deadline: u64
+    pub tx: std.bytes.Bytes
+    pub sent: u64 = 0
+    pub raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub complete: bool = false
+}
+
+pub struct PeerJob {
+    pub index: u64
+    pub errand: Errand
+    pub https: bool = false
+    pub fallback: bool = false
+}
+
+priv fn peer_data(text: str) -> Peer fails { std.json.Bad } {
+    let stream = std.json.Cursor.new(text)
+    stream.skip_value()?
+    if !stream.at_end() { fail invalid_report() }
+    let c = std.json.Cursor.new(text)
+    let m = c.field("memory")?
+    let total = m.field("total")?.as_u64()?
+    let avail = m.field("available")?.as_u64()?
+    let cpu = scaled(c.field("cpu_percent")?.as_f64()?, 10.0)?
+    if cpu > 1000 { fail invalid_report() }
+    let alerts = c.field("alerts")?
+    let count: u64 = 0
+    let seen: u64 = 0
+    while alerts.next_elem()? is .Some(item) {
+        if seen >= 4096 { fail invalid_report() }
+        if item.field("ended")?.kind()? is .Null { count += 1 }
+        seen += 1
+    }
+    let version = if (try c.field("version")) is .Ok(v) { link_plain(v.as_str()?, 64) } else { "" }
+    Peer { name: "", address: "", state: "online", cpu: .Some(cpu), memory: if total == 0 { .None } else { .Some(share(growth(avail, total), total)) }, load: link_plain(c.field("load")?.as_str()?, 64), alerts: count, version: version }
+}
+
+priv fn peer_locked() -> Option<Peer> { .Some(Peer { name: "", address: "", state: "locked" }) }
+
+priv fn peer_http(raw: [u8]) -> Option<Peer> {
+    let status = std.text.from_utf8_lossy(raw[0..std.num.min(raw.len(), 14)])
+    if status.starts_with("HTTP/1.0 401 ") || status.starts_with("HTTP/1.1 401 ") { return peer_locked() }
+    let body = reply_body(raw) ?? return .None
+    if body.len() > PEER_LIMIT { return .None }
+    let text = std.text.from_utf8_slice(body) ?? return .None
+    let parsed: Option<Peer> = try peer_data(text)
+    parsed
+}
+
+priv fn peer_https(done: Outcome) -> Option<Peer> {
+    if done.code != 0 || done.text.len() < 3 { return .None }
+    if done.text.ends_with("401") { return peer_locked() }
+    if !done.text.ends_with("200") { return .None }
+    let parsed: Option<Peer> = try peer_data(done.text[0..done.text.len() - 3].clone())
+    parsed
+}
+
+priv fn peer_connect(mut x: PeersState, index: u64, addr: std.sys.SocketAddr, deadline: u64) -> bool needs { std.sys.Net } {
+    let p = x.targets[index]
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("GET ${p.path} HTTP/1.0\r\nHost: ${p.authority}\r\nConnection: close\r\n")
+    if !p.row.found && !p.token.is_empty() { tx.push_str("Authorization: Basic ${p.token}\r\n") }
+    tx.push_str("\r\n")
+    let start = std.sys.Net.connect_start(addr) ?? return false
+    match move start {
+        .Connected { fd } => x.sockets.push_linear(PeerSocket { index: index, fd: move fd, deadline: deadline, connecting: false, tx: move tx })
+        .InProgress { fd } => x.sockets.push_linear(PeerSocket { index: index, fd: move fd, deadline: deadline, connecting: true, tx: move tx })
+    }
+    true
+}
+
+priv fn peer_start(mut x: PeersState, index: u64, tick: u64) -> bool needs { std.sys.Net, std.sys.Process } {
+    let p = x.targets[index]
+    let secure = p.row.address.starts_with("https://")
+    if !secure && (try std.sys.SocketAddr.parse_ip(p.host, p.port)) is .Ok(addr) { return peer_connect(mut x, index, addr, tick + 3000000000) }
+    let job = if secure {
+        let lines = if p.row.found || p.token.is_empty() { "" } else { curl_line("header", "Authorization: Basic ${p.token}") }
+        link_curl("${p.row.address}/api/report", lines, PEER_LIMIT, tick, 3)
+    } else { send_errand([self_program(), "--helper", "resolve", p.host.clone(), "2"], "", 8192, tick, 3) }
+    match move job {
+        .Some(e) => { x.jobs.push_linear(PeerJob { index: index, errand: move e, https: secure }); true }
+        .None => false
+    }
+}
+
+priv fn poll_peer_jobs(mut x: PeersState, tick: u64) needs { std.sys.Net, std.sys.Process } {
+    let i: u64 = 0
+    while i < x.jobs.len() {
+        let .Some(done) = poll_errand(mut x.jobs[i].errand, tick) else { i += 1; continue }
+        let job = x.jobs.remove(i) ?? break
+        let index = job.index
+        let deadline = job.errand.deadline
+        end_errand(move job.errand)
+        if job.https { peer_done(mut x.targets[index], tick, x.interval, peer_https(done)); continue }
+        if done.code == 2 && !job.fallback && tick < deadline {
+            match send_errand(["getent", "ahosts", x.targets[index].host.clone()], "", 8192, tick, 3) {
+                .Some(e) => {
+                    e.deadline = deadline
+                    x.jobs.push_linear(PeerJob { index: index, errand: move e, fallback: true })
+                    continue
+                }
+                .None => {}
+            }
+        }
+        let sent = false
+        if done.code == 0 && tick < deadline {
+            let chosen: Option<std.sys.SocketAddr> = .None
+            for line in done.text.lines() {
+                let fields = words(line)
+                if fields.is_empty() { continue }
+                let addr = std.sys.SocketAddr.parse_ip(fields[0], x.targets[index].port) ?? continue
+                chosen = .Some(addr)
+                if addr.is_v4() { break }
+            }
+            if chosen is .Some(addr) { sent = peer_connect(mut x, index, addr, deadline) }
+        }
+        if !sent { peer_done(mut x.targets[index], tick, x.interval, .None) }
+    }
+}
+
+priv fn peer_writable(fd: std.os.Fd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer close_poll(mut poll)
+    std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poll, mut events, .Some(0))? > 0
+}
+
+/// True means the socket can be closed. A partial write or read stays in the pool.
+priv fn peer_io(mut s: PeerSocket, tick: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if tick >= s.deadline { return true }
+    if s.connecting {
+        if !(peer_writable(s.fd) ?? return true) { return false }
+        if (try std.sys.Net.connect_finish(s.fd)).is_err() { return true }
+        s.connecting = false
+    }
+    if s.sent < s.tx.len() {
+        let n = try { std.sys.Net.send_from(s.fd, s.tx, s.sent)? } catch { std.sys.IoError { kind, .. } => return !(kind is .WouldBlock) }
+        s.sent += n
+        if s.sent < s.tx.len() { return false }
+    }
+    for _ in 0..4 {
+        let n = try { std.sys.Net.recv_upto(s.fd, mut s.raw, 65536)? } catch { std.sys.IoError { kind, .. } => return !(kind is .WouldBlock) }
+        if n == 0 { s.complete = true; return true }
+        if s.raw.len() > PEER_LIMIT + 16384 { return true }
+    }
+    false
+}

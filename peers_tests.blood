@@ -1,0 +1,28 @@
+namespace hemovane
+
+test "a peer needs only the summary and never inherits stale readings" {
+    let r = wire_fixture()
+    r.memory.total = 100
+    r.memory.available = 40
+    let p = peer_target("test", "http://example.com:9090/mon/", "", 1)?
+    assert p.path == "/mon/api/report" && p.port == 9090
+    peer_done(mut p, 5, 10, .Some(peer_data(to_json(r, 0))?))
+    assert p.row.state == "online" && p.row.memory == .Some(600)
+    peer_done(mut p, 6, 10, peer_locked())
+    assert p.row.state == "locked" && p.row.memory is .None
+    peer_done(mut p, 7, 10, .None)
+    assert p.row.state == "offline" && p.due == 20000000007
+    assert peer_http(std.bytes.of_str("HTTP/1.1 302 Found\r\n\r\n")) is .None
+    assert peer_https(Outcome { code: 0, text: "{}401" }) is .Some(_)
+}
+
+test "no settings leave both wait times unbounded and start no work" {
+    provide { std.sys.SystemProcess, std.sys.Net.Live } {
+        let x = InsightState {}
+        defer close_insight(move x)
+        let y = PeersState {}
+        defer close_peers(move y)
+        assert wait_insight(x, 0) == std.u64.MAX && wait_peers(y, 0) == std.u64.MAX
+        assert x.jobs.is_empty() && y.jobs.is_empty() && y.sockets.is_empty() && y.dns.sockets.is_empty()
+    }
+}

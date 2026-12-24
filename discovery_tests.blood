@@ -1,0 +1,31 @@
+namespace hemovane
+
+test "discovery reads compressed names and rejects loops" {
+    let b = mdns_query()
+    let at = b.len()
+    b.push_u16_be(49164)
+    let .Some((name, end)) = mdns_read(b.view_of(), at) else { assert false; return }
+    assert name == HV_SERVICE && end == at + 2
+    b.push_u16_be((49152 + end).to_u16())
+    assert mdns_read(b.view_of(), end) is .None
+}
+
+test "a DNS announcement uses only the sender and never a password" {
+    provide { std.sys.Net.Live } {
+        let ip = std.sys.Ipv4Addr.parse("192.0.2.9")?
+        let d = Discovery { discover: true, instance: "sample.$HV_SERVICE", host: "sample.local", port: 61376 }
+        defer discovery_close(move d)
+        let peers: Vec<PeerTarget> = []
+        let b = mdns_packet(d, false, 120)
+        mdns_receive(mut d, mut peers, b.view_of(), ip, 0)
+        assert peers.len() == 1 && peers[0].row.found && peers[0].token.is_empty()
+        assert peers[0].row.name == "sample" && peers[0].host == "192.0.2.9"
+        let goodbye = mdns_packet(d, false, 0)
+        mdns_receive(mut d, mut peers, goodbye.view_of(), ip, 10)
+        assert peers[0].expires == 1000000010
+        mdns_found(mut peers, "other.$OTHER_SERVICE", ip, 61377, 120, 10)
+        assert peers[1].glances && peers[1].row.state == "waiting"
+        for i in 1..90 { mdns_found(mut peers, "node.$HV_SERVICE", ip, i, 120, 20) }
+        assert peers.len() == 64
+    }
+}

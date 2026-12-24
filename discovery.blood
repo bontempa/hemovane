@@ -1,0 +1,278 @@
+/// IPv4 multicast DNS. Share 5353 with the system responder; never use its cache
+/// for a probe. Service names from packets are display data, not DNS lookup targets.
+namespace hemovane
+
+const HV_SERVICE: str = "_hemovane._tcp.local"
+const OTHER_SERVICE: str = "_glances._tcp.local"
+
+pub struct Discovery {
+    pub announce: bool = false
+    pub discover: bool = false
+    pub bind: str = ""
+    pub port: u64 = 0
+    pub sockets: Vec<std.os.Fd> = []
+    pub ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 0 }
+    pub host: str = ""
+    pub instance: str = ""
+    pub phase: u64 = 0
+    pub next: u64 = 0
+    pub query: u64 = 0
+    pub retry: u64 = 0
+    pub last: u64 = 0
+    pub answer: u64 = std.u64.MAX
+}
+
+priv fn mdns_group() -> std.sys.Ipv4Addr { std.sys.Ipv4Addr { addr: 0xe00000fb } }
+
+priv fn mdns_header(flags: u16, questions: u16, answers: u16, authority: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0)
+    b.push_u16_be(flags)
+    b.push_u16_be(questions)
+    b.push_u16_be(answers)
+    b.push_u16_be(authority)
+    b.push_u16_be(0)
+    b
+}
+
+priv fn mdns_name(mut b: std.bytes.Bytes, name: str) {
+    for part in name.split(".") { b.push_byte(part.len().to_u8()); b.push_str(part) }
+    b.push_byte(0)
+}
+
+priv fn mdns_key(mut b: std.bytes.Bytes, name: str, kind: u16, unique: bool) {
+    mdns_name(mut b, name)
+    b.push_u16_be(kind)
+    b.push_u16_be(if unique { 32769 } else { 1 })
+}
+
+priv fn mdns_query() -> std.bytes.Bytes {
+    let b = mdns_header(0, 2, 0, 0)
+    mdns_key(mut b, HV_SERVICE, 12, false)
+    mdns_key(mut b, OTHER_SERVICE, 12, false)
+    b
+}
+
+/// Probe unique names with ANY/QU and put the proposed records in authority.
+/// The PTR is shared, so only the other records carry cache-flush in replies.
+priv fn mdns_packet(d: Discovery, probe: bool, ttl: u32) -> std.bytes.Bytes {
+    let b = if probe { mdns_header(0, 2, 0, 3) } else { mdns_header(33792, 0, 4, 0) }
+    if probe {
+        mdns_key(mut b, d.instance, 255, true)
+        mdns_key(mut b, d.host, 255, true)
+    } else {
+        mdns_key(mut b, HV_SERVICE, 12, false)
+        b.push_u32_be(ttl)
+        b.push_u16_be((d.instance.len() + 2).to_u16())
+        mdns_name(mut b, d.instance)
+    }
+    mdns_key(mut b, d.instance, 33, !probe)
+    b.push_u32_be(ttl)
+    b.push_u16_be((d.host.len() + 8).to_u16())
+    b.push_u32_be(0)
+    b.push_u16_be(d.port.to_u16())
+    mdns_name(mut b, d.host)
+    mdns_key(mut b, d.instance, 16, !probe)
+    b.push_u32_be(ttl)
+    b.push_u16_be(1)
+    b.push_byte(0)
+    mdns_key(mut b, d.host, 1, !probe)
+    b.push_u32_be(ttl)
+    b.push_u16_be(4)
+    b.push_u32_be(d.ip.addr)
+    b
+}
+
+priv fn mdns_word(raw: [u8], i: u64) -> u64 {
+    if i + 2 > raw.len() { return 0 }
+    raw[i].to_u64() * 256 + raw[i + 1].to_u64()
+}
+
+/// Return the position after the original name even when a suffix is compressed.
+priv fn mdns_read(raw: [u8], start: u64) -> Option<(str, u64)> {
+    let name = ""
+    let pos = start
+    let end: u64 = 0
+    for _ in 0..64 {
+        if pos >= raw.len() { return .None }
+        let n = raw[pos].to_u64()
+        if n == 0 { return .Some((name, if end > 0 { end } else { pos + 1 })) }
+        if n >= 192 {
+            if pos + 2 > raw.len() { return .None }
+            let dest = mdns_word(raw, pos) - 49152
+            if dest < 12 || dest >= pos { return .None }
+            if end == 0 { end = pos + 2 }
+            pos = dest
+            continue
+        }
+        pos += 1
+        if n > 63 || pos + n > raw.len() || name.len() + n + 1 > 254 { return .None }
+        if !name.is_empty() { name.push(".") }
+        let label = std.text.from_utf8_slice(raw[pos..pos + n]) ?? return .None
+        name.push(label)
+        pos += n
+    }
+    .None
+}
+
+/// Only contact the actual responder, never an address or a target host supplied
+/// inside an announcement. Never update the address or token of a configured peer.
+priv fn mdns_found(mut peers: Vec<PeerTarget>, name: str, ip: std.sys.Ipv4Addr, port: u64, ttl: u64, tick: u64) {
+    let lower = std.text.ascii_lower_str(name)
+    let other = lower.ends_with(".$OTHER_SERVICE")
+    if !other && !lower.ends_with(".$HV_SERVICE") { return }
+    let suffix = if other { OTHER_SERVICE } else { HV_SERVICE }
+    let label = link_plain(name[0..name.len() - suffix.len() - 1].clone(), 63).trim().clone()
+    if label.is_empty() || port == 0 { return }
+    let authority = "${ip.text()}:$port"
+    let address = "http://$authority"
+    let expires = tick + std.num.max(1, std.num.min(ttl, 4500)) * 1000000000
+    let slot = peers.len()
+    for i in 0..peers.len() {
+        if peers[i].row.address == address {
+            if peers[i].row.found { peers[i].expires = expires }
+            return
+        }
+        if peers[i].expires <= tick && !peers[i].busy { slot = i }
+    }
+    if ttl == 0 || slot >= 64 { return }
+    let row = Peer { name: move label, address: move address, found: true }
+    let target = PeerTarget { row: move row, host: ip.text(), port: port.to_u16(), authority: move authority, path: "/api/report", expires: expires, glances: other }
+    if slot == peers.len() { peers.push(move target) } else { peers[slot] = move target }
+}
+
+priv fn mdns_receive(mut d: Discovery, mut peers: Vec<PeerTarget>, raw: [u8], ip: std.sys.Ipv4Addr, tick: u64) {
+    if raw.len() < 12 || (mdns_word(raw, 2) & 30735) != 0 { return }
+    let response = (raw[2] & 128) != 0
+    let questions = mdns_word(raw, 4)
+    let records = mdns_word(raw, 6) + mdns_word(raw, 8) + mdns_word(raw, 10)
+    if questions + records > 96 { return }
+    let pos: u64 = 12
+    let wanted = false
+    let defend = false
+    for _ in 0..questions {
+        let .Some((name, at)) = mdns_read(raw, pos) else { return }
+        if at + 4 > raw.len() { return }
+        let key = std.text.ascii_lower_str(name)
+        let kind = mdns_word(raw, at)
+        if key == HV_SERVICE && (kind == 12 || kind == 255) { wanted = true }
+        if (key == d.host && (kind == 1 || kind == 255)) || (key == d.instance && (kind == 33 || kind == 16 || kind == 255)) {
+            wanted = true
+            defend = kind == 255
+        }
+        pos = at + 4
+    }
+    for _ in 0..records {
+        let .Some((name, at)) = mdns_read(raw, pos) else { return }
+        if at + 10 > raw.len() { return }
+        let kind = mdns_word(raw, at)
+        let ttl = mdns_word(raw, at + 4) * 65536 + mdns_word(raw, at + 6)
+        let data = at + 10
+        pos = data + mdns_word(raw, at + 8)
+        if pos > raw.len() { return }
+        if (mdns_word(raw, at + 2) & 32767) != 1 { continue }
+        let key = std.text.ascii_lower_str(name)
+        if d.announce && d.phase > 0 && d.phase <= 3 && ttl != 0 && (key == d.instance || key == d.host) && (response || ip.addr > d.ip.addr) {
+            d.phase = 0
+            d.next = tick + 5000000000
+            d.host = "hv-${d.port}-$tick.local"
+            d.instance = "hv-${d.port}-$tick.$HV_SERVICE"
+            return
+        }
+        if !response && key == HV_SERVICE && kind == 12 && ttl >= 60 {
+            if mdns_read(raw, data) is .Some((known, _)) && known == d.instance { wanted = false }
+        }
+        if !response || !d.discover || kind != 33 || data + 7 > pos { continue }
+        let port = mdns_word(raw, data + 4)
+        if ip.addr == d.ip.addr && port == d.port { continue }
+        let .Some((_, end)) = mdns_read(raw, data + 6) else { continue }
+        if end == pos { mdns_found(mut peers, name, ip, port, ttl, tick) }
+    }
+    if !response && wanted && d.announce && d.phase >= 4 {
+        let delay: u64 = if defend { 0 } else { 20000000 + tick % 100000000 }
+        let gap: u64 = if defend { 250000000 } else { 1000000000 }
+        d.answer = std.num.min(d.answer, std.num.max(tick + delay, d.last + gap))
+    }
+}
+
+priv fn mdns_setup(fd: std.os.Fd, ip: std.sys.Ipv4Addr) needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let raw = fd.borrow().raw_fd()
+    let on = std.os.SockOpt { value: 1 }
+    let _ = std.os.Libc.setsockopt(raw, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, on, 4)?
+    if std.os.target() == .MacOs {
+        let _ = std.os.Libc.setsockopt(raw, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, on, 4)?
+        let _ = std.os.Libc.setsockopt(raw, 0, 10, std.os.SockOpt { value: 255 }, 1)?
+    } else {
+        let _ = std.os.Libc.setsockopt(raw, 0, 33, std.os.SockOpt { value: 255 }, 4)?
+    }
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(5353))?
+    std.sys.Net.join_multicast_v4(fd, mdns_group(), ip)?
+}
+
+priv fn mdns_open(mut d: Discovery, tick: u64) needs { std.sys.Net, std.os.Libc, std.sys.Random } {
+    d.retry = tick + 60000000000
+    let ips = std.sys.Net.local_addrs() ?? return
+    for ip in ips {
+        if ip.addr == 0 || ip.octets()[0] == 127 { continue }
+        if d.bind == "0.0.0.0" || !d.announce || ip.text() == d.bind { d.ip = ip; break }
+    }
+    if d.ip.addr == 0 { return }
+    let fd = std.sys.Net.socket(.V4, .Datagram) ?? return
+    let setup: Option<()> = try mdns_setup(fd, d.ip)
+    if setup is .None { std.sys.Net.close_quiet(move fd); return }
+    d.sockets.push_linear(move fd)
+    let label = "hv-${d.ip.addr}-${d.port}"
+    d.host = "$label.local"
+    d.instance = "$label.$HV_SERVICE"
+    d.next = tick + (std.rand.below(250000000) ?? 125000000)
+}
+
+priv fn mdns_send(fd: std.os.Fd, b: std.bytes.Bytes) needs { std.sys.Net } {
+    let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.v4(mdns_group(), 5353), b.view_of()) ?? 0
+}
+
+priv fn discovery_step(mut d: Discovery, mut peers: Vec<PeerTarget>, tick: u64) needs { std.sys.Net, std.os.Libc, std.sys.Random } {
+    if !d.discover && !d.announce { return }
+    if d.sockets.is_empty() && tick >= d.retry { mdns_open(mut d, tick) }
+    if d.sockets.is_empty() { return }
+    for _ in 0..6 {
+        let buf = std.bytes.Bytes.new()
+        let info = std.sys.Net.recv_from(d.sockets[0], mut buf, 9000) ?? break
+        if info.addr.port() != 5353 { continue }
+        let .V4(ip) = info.addr.ip() else { continue }
+        if ip.octets()[0] == 0 || ip.octets()[0] == 127 || ip.octets()[0] >= 224 { continue }
+        mdns_receive(mut d, mut peers, buf.view_of(), ip, tick)
+    }
+    if d.discover {
+        if tick >= d.query { mdns_send(d.sockets[0], mdns_query()); d.query = tick + 60000000000 }
+        for p in mut peers {
+            if p.expires <= tick && !p.busy && p.row.state != "offline" { peer_done(mut p, tick, 1, .None) }
+        }
+    }
+    if !d.announce { return }
+    if tick >= d.next && d.phase < 3 {
+        mdns_send(d.sockets[0], mdns_packet(d, true, 120))
+        d.phase += 1
+        d.next = tick + 250000000
+    } else if tick >= d.next || tick >= d.answer {
+        mdns_send(d.sockets[0], mdns_packet(d, false, 120))
+        d.answer = std.u64.MAX
+        d.last = tick
+        if d.phase < 5 { d.phase += 1 }
+        d.next = if d.phase == 4 { tick + 1000000000 } else { std.u64.MAX }
+    }
+}
+
+priv fn discovery_wait(d: Discovery, tick: u64) -> u64 {
+    if !d.discover && !d.announce { return std.u64.MAX }
+    if d.sockets.is_empty() { return growth(tick, d.retry) }
+    if d.announce { return std.num.min(50000000, growth(tick, std.num.min(d.next, d.answer))) }
+    100000000
+}
+
+priv fn discovery_close(move d: Discovery) needs { std.sys.Net } {
+    if d.announce && d.phase >= 4 && !d.sockets.is_empty() { mdns_send(d.sockets[0], mdns_packet(d, false, 0)) }
+    let Discovery { sockets, .. } = move d
+    sockets.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+}
