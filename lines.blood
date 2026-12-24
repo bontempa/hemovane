@@ -46,7 +46,7 @@ priv fn item_value(body: str, item: str, field: str) -> str fails { std.json.Bad
 
 /// Extra devices are present on the native report even when a dashboard
 /// has no corresponding route. Avoid a second serialization for normal rows.
-priv fn terminal_reading(src: Served, group: str) -> Option<str> {
+priv fn raw_reading(src: Served, group: str) -> Option<str> {
     if reading(src, group) is .Some(body) { return .Some(body.clone()) }
     let x = src.report.extras
     let available = (group == "vms" && x.vms is .Some(_)) || (group == "cloud" && x.cloud is .Some(_)) ||
@@ -64,7 +64,9 @@ priv fn selected_value(src: Served, key: str, strict: bool) -> str fails { Usage
     let cut = key.find(".") ?? key.len()
     let group = canonical(key[0..cut].clone())
     if !reading_names().contains(group) { fail Usage { message: "unknown reading '$key'" } }
+    if is_missing(src.report, group) || (key == "host" && is_missing(src.report, "system")) { return "null" }
     if key == "host" { return std.json.encode(src.host) }
+    if cut < key.len() && absent_field(src.report.missing, group, key[(std.text.rfind(key, ".") ?? cut) + 1..].clone()) { return "null" }
     let .Some(body) = terminal_reading(src, group) else {
         if strict && cut < key.len() { fail Usage { message: "unknown or unavailable field '$key'" } }
         return "null"
@@ -170,7 +172,8 @@ priv fn expand_rows(mut data: Values, body: str, key: str, csv: bool) fails { st
 priv fn expand_key(mut data: Values, src: Served, key: str, csv: bool, first: bool) fails { Usage } {
     let cut = key.find(".") ?? key.len()
     let group = canonical(key[0..cut].clone())
-    if key == "host" { add_cell(mut data, key, std.json.encode(src.host)); return }
+    if is_missing(src.report, group) { add_cell(mut data, key, "null"); return }
+    if key == "host" { add_cell(mut data, key, selected_value(src, key, false)?); return }
     let .Some(body) = terminal_reading(src, group) else {
         if first { add_cell(mut data, key, "null") }
         return
@@ -216,7 +219,8 @@ priv fn line_output(s: Settings, src: Served, mut columns: Vec<str>) -> str fail
     for key in keys { expand_key(mut data, src, key, csv, columns.is_empty())? }
     if !csv {
         for key in data.keys {
-            let value = data.cells.lookup(key) ?? ""
+            let cell = data.cells.lookup(key) ?? ""
+            let value = if cell.is_empty() { "-" } else { cell.clone() }
             out.push("$key  $value\n")
         }
         return out
@@ -236,4 +240,45 @@ priv fn line_output(s: Settings, src: Served, mut columns: Vec<str>) -> str fail
     }
     out.push("\n")
     out
+}
+/// The compatibility API can use a different spelling from the system sampler.
+priv fn absent_field(missing: Vec<str>, group: str, field: str) -> bool {
+    if missing.contains("$group.$field") { return true }
+    if group == "processlist" && field == "cpu_num" { return missing.contains("processlist.core") }
+    if group == "percpu" { return missing.contains("cpu.$field") }
+    if group == "quicklook" { return missing.contains(field) }
+    false
+}
+
+priv fn clean_reading(mut j: std.json.Writer, c: std.json.Cursor, missing: Vec<str>, group: str) fails { std.json.Bad } {
+    let cursor = c
+    if c.kind()? is .Object {
+        j.begin_object()
+        while cursor.next_field()? is .Some(pair) {
+            let field = std.text.from_utf8_lossy(pair.key_raw)
+            if absent_field(missing, group, field) { continue }
+            if field == "data" {
+                j.key(field)
+                clean_reading(mut j, pair.value, missing, group)?
+            } else { j.field_raw(field, std.text.from_utf8_lossy(pair.value.raw()?))? }
+        }
+        j.end_object()
+    } else if c.kind()? is .Array {
+        j.begin_array()
+        while cursor.next_elem()? is .Some(row) { clean_reading(mut j, row, missing, group)? }
+        j.end_array()
+    } else { j.raw(std.text.from_utf8_lossy(c.raw()?))? }
+}
+
+priv fn terminal_reading(src: Served, group: str) -> Option<str> {
+    if is_missing(src.report, group) { return .None }
+    let .Some(body) = raw_reading(src, group) else { return .None }
+    for key in src.report.missing {
+        if key.starts_with("$group.") || group == "quicklook" || (group == "percpu" && key.starts_with("cpu.")) {
+            let j = std.json.Writer.new()
+            clean_reading(mut j, std.json.Cursor.new(body), src.report.missing, group) ?? return .None
+            return .Some(j.finish())
+        }
+    }
+    .Some(body.clone())
 }

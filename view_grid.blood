@@ -14,6 +14,7 @@ pub struct Section {
     pub shown: u64 = 0
     pub column: u64 = 0
     pub heading: bool = false
+    pub hide_cpu: bool = false
 }
 
 pub struct Grid {
@@ -171,7 +172,8 @@ priv fn container_columns(width: u64, c: ContainerLine) -> str {
     let pair: u64 = if width >= 76 { 15 } else { 9 }
     let label = std.num.min(26, std.num.max(10, growth(pair * 3 + 20, width)))
     let text = left(shorten(c.name, label), label)
-    for field in [right(c.cpu, 6), right(c.mem, pair), right(c.net, pair), right(c.disk, pair), c.status.clone()] {
+    if !c.cpu.is_empty() { text.push(" ${right(c.cpu, 6)}") }
+    for field in [right(c.mem, pair), right(c.net, pair), right(c.disk, pair), c.status.clone()] {
         if char_count(text) + 1 + char_count(field) > width { break }
         text.push(" $field")
     }
@@ -189,10 +191,10 @@ priv fn container_tiles(mut g: Grid, list: Vec<Crate>, ui: Screen) {
         let mem = if c.memory_limit > 0 { pair_size(c.memory, c.memory_limit, wide) } else { size(c.memory) }
         let text = container_columns(g.width, ContainerLine {
             name: c.name.clone()
-            cpu: tenths(c.cpu)
-            mem: mem
-            net: pair_size(c.received, c.sent, wide)
-            disk: pair_size(c.read, c.written, wide)
+            cpu: if ui.absent.contains("containers.cpu_percent") { "" } else { tenths(c.cpu) }
+            mem: if ui.absent.contains("containers.memory_usage") { "-" } else { mem }
+            net: if ui.absent.contains("containers.network") { "-" } else { pair_size(c.received, c.sent, wide) }
+            disk: if ui.absent.contains("containers.diskio") { "-" } else { pair_size(c.read, c.written, wide) }
             status: c.status.clone()
         })
         if ui.commands && !c.command.is_empty() { text.push("  ${c.command}") }
@@ -203,7 +205,7 @@ priv fn container_tiles(mut g: Grid, list: Vec<Crate>, ui: Screen) {
 
 priv fn machine_tiles(mut g: Grid, r: Report, ui: Screen) {
     let k = r.kernel.clone()
-    if ui.cores && r.cores.len() > 4 {
+    if ui.cores && !is_missing(r, "percpu") && r.cores.len() > 4 {
         let s = ""
         for i in 4..r.cores.len() {
             s.push("$i:${tenths(r.cores[i])}%  ")
@@ -218,8 +220,18 @@ priv fn machine_tiles(mut g: Grid, r: Report, ui: Screen) {
     storage_tiles(mut g, r, ui)
     let pr = k.pressure
     if pr.cpu + pr.memory + pr.io > 0 {
-        tile(mut g, "e", "cpu ${tenths(pr.cpu)}%  mem ${tenths(pr.memory)}%  io ${tenths(pr.io)}%", .Plain)
+        let row = ""
+        known_field(mut row, r, "cpu.pressure", "cpu ${tenths(pr.cpu)}%")
+        known_field(mut row, r, "memory.pressure", "mem ${tenths(pr.memory)}%")
+        known_field(mut row, r, "io.pressure", "io ${tenths(pr.io)}%")
+        if !row.is_empty() { tile(mut g, "e", row, .Plain) }
     }
+    let state = k.conditions
+    if !state.pressure.is_empty() { tile(mut g, "e", "memory ${state.pressure}", .Plain) }
+    if !state.thermal.is_empty() { tile(mut g, "e", "thermal ${state.thermal}", .Plain) }
+    if state.app is .Some(n) { tile(mut g, "b", "apps ${size(n)}", .Plain) }
+    if state.wired is .Some(n) { tile(mut g, "b", "wired ${size(n)}", .Plain) }
+    if state.compressed is .Some(n) { tile(mut g, "b", "compressed ${size(n)}", .Plain) }
     let c = k.connections
     if c.listening + c.opening + c.established + c.closing + c.udp + c.tracked_max > 0 {
         tile(mut g, "h", "listen ${c.listening}  open ${c.opening}  est ${c.established}  closing ${c.closing}  udp ${c.udp}", .Plain)
@@ -228,21 +240,38 @@ priv fn machine_tiles(mut g: Grid, r: Report, ui: Screen) {
     for w in k.wireless { tile(mut g, "w", "${w.name}  -${w.weakness} dBm", .Plain) }
     let cpu = k.parts.clone()
     if cpu.switches + cpu.interrupts + cpu.soft_interrupts + cpu.nice + cpu.steal + cpu.guest > 0 {
-        tile(mut g, "a", "nice ${tenths(cpu.nice)}%  steal ${tenths(cpu.steal)}%  guest ${tenths(cpu.guest)}%", .Plain)
-        tile(mut g, "v", "ctx ${cpu.switches}/s irq ${cpu.interrupts}/s soft ${cpu.soft_interrupts}/s", .Plain)
+        let row = ""
+        known_field(mut row, r, "cpu.nice", "nice ${tenths(cpu.nice)}%")
+        known_field(mut row, r, "cpu.steal", "steal ${tenths(cpu.steal)}%")
+        known_field(mut row, r, "cpu.guest", "guest ${tenths(cpu.guest)}%")
+        if !row.is_empty() { tile(mut g, "a", row, .Plain) }
+        let counts = ""
+        known_field(mut counts, r, "cpu.ctx_switches", "ctx ${cpu.switches}/s")
+        known_field(mut counts, r, "cpu.interrupts", "irq ${cpu.interrupts}/s")
+        known_field(mut counts, r, "cpu.soft_interrupts", "soft ${cpu.soft_interrupts}/s")
+        if !counts.is_empty() { tile(mut g, "v", counts, .Plain) }
     }
     for irq in k.interrupts { tile(mut g, "v", "${shorten(irq.name, 23)}  ${irq.rate}/s", .Plain) }
     let mem = r.memory
     if mem.free + mem.buffers + mem.cached + mem.slab + mem.active + mem.inactive + mem.shared > 0 {
-        tile(mut g, "b", "free ${size(mem.free)}  cache ${size(mem.cached)}  buffers ${size(mem.buffers)}", .Plain)
-        tile(mut g, "b", "active ${size(mem.active)}  idle ${size(mem.inactive)}  shared ${size(mem.shared)}  slab ${size(mem.slab)}", .Plain)
+        let first = ""
+        known_field(mut first, r, "mem.free", "free ${size(mem.free)}")
+        known_field(mut first, r, "mem.cached", "cache ${size(mem.cached)}")
+        known_field(mut first, r, "mem.buffers", "buffers ${size(mem.buffers)}")
+        if !first.is_empty() { tile(mut g, "b", first, .Plain) }
+        let second = ""
+        known_field(mut second, r, "mem.active", "active ${size(mem.active)}")
+        known_field(mut second, r, "mem.inactive", "idle ${size(mem.inactive)}")
+        known_field(mut second, r, "mem.shared", "shared ${size(mem.shared)}")
+        known_field(mut second, r, "mem.slab", "slab ${size(mem.slab)}")
+        if !second.is_empty() { tile(mut g, "b", second, .Plain) }
     }
     let m = k.machine.clone()
     if !m.os.is_empty() || !m.kernel.is_empty() || !m.arch.is_empty() { tile(mut g, "u", "${shorten(m.os, 23)}  ${m.kernel}  ${m.arch}", .Plain) }
     if !m.cpu_name.is_empty() { tile(mut g, "u", m.cpu_name, .Plain) }
-    if !ui.skip.contains("ip") { for addr in m.addresses { tile(mut g, "u", addr, .Plain) } }
+    if !ui.skip.contains("ip") && !is_missing(r, "ip") { for addr in m.addresses { tile(mut g, "u", addr, .Plain) } }
     let n = r.counts
-    if !ui.skip.contains("processcount") && n.threads > 0 { tile(mut g, "x", "${n.running} run  ${n.sleeping} sleep  ${n.other} other  ${n.threads} threads", .Plain) }
+    if !ui.skip.contains("processcount") && !is_missing(r, "processcount") && n.threads > 0 { tile(mut g, "x", "${n.running} run  ${n.sleeping} sleep  ${n.other} other  ${n.threads} threads", .Plain) }
 }
 
 priv fn hardware_tiles(mut g: Grid, r: Report, ui: Screen) {
@@ -352,4 +381,9 @@ priv fn check_tiles(mut g: Grid, r: Report, ui: Screen, pinned: u64) {
             for name in a.culprits { tile(mut g, "t", "at start ${a.subject} $name", .Quiet) }
         }
     }
+}
+priv fn known_field(mut row: str, r: Report, name: str, value: str) {
+    if is_missing(r, name) { return }
+    if !row.is_empty() { row.push("  ") }
+    row.push(value)
 }

@@ -21,7 +21,7 @@ priv fn fill_template(text: str, src: Served, skip: Vec<str>) -> str fails { Usa
         if skip.contains(canonical(key[0..(key.find(".") ?? key.len())].clone())) { fail Usage { message: "$key is disabled" } }
         let value = selected_value(src, key, true)?
         if out.len() + value.len() > 1048576 { fail Usage { message: "template result exceeds 1 MiB" } }
-        out.push(scalar_text(value))
+        out.push(if value == "null" { "-" } else { scalar_text(value) })
         pos = end + 1
     }
     out
@@ -95,20 +95,22 @@ priv fn vane(mut p: Page, row: u64) {
 }
 
 priv fn fetch_page(mut p: Page, r: Report, rules: Rules, s: Settings) needs { std.sys.Fs } {
+    let skip = s.skip.clone()
+    for name in r.missing { skip.push(name.clone()) }
     let x = r.kernel.machine
     vane(mut p, 0)
     put(mut p, "hemovane  /  ", .Title)
-    if !s.skip.contains("system") { put(mut p, x.host, .Good) }
-    if !s.skip.contains("uptime") { put(mut p, "    up ${span(r.uptime)}", .Quiet) }
+    if !skip.contains("system") { put(mut p, x.host, .Good) }
+    if !skip.contains("uptime") { put(mut p, "    up ${span(r.uptime)}", .Quiet) }
     end_line(mut p)
-    if !s.skip.contains("system") {
+    if !skip.contains("system") {
         vane(mut p, 1)
         line(mut p, "${x.os}  ${x.kernel}  ${x.arch}", .Plain)
         vane(mut p, 2)
         line(mut p, x.cpu_name, .Plain)
     }
     let index: u64 = 3
-    if !s.skip.contains("ip") {
+    if !skip.contains("ip") {
         let routes = if s.connect.is_empty() { slurp("/proc/net/route") } else { "" }
         let ipv6 = if s.connect.is_empty() { slurp("/proc/net/if_inet6") } else { "" }
         for addr in fetch_addresses(x.addresses, routes, ipv6) {
@@ -119,16 +121,16 @@ priv fn fetch_page(mut p: Page, r: Report, rules: Rules, s: Settings) needs { st
     }
     if p.vane && index == 3 { vane(mut p, index); end_line(mut p) }
     end_line(mut p)
-    if !s.skip.contains("cpu") { fetch_meter(mut p, rules, "cpu", "Processor", r.cpu, "${r.cores.len()} cores") }
+    if !skip.contains("cpu") { fetch_meter(mut p, rules, "cpu", "Processor", r.cpu, if r.cores.is_empty() || skip.contains("percpu") { "" } else { "${r.cores.len()} cores" }) }
     let m = r.memory
     let used = growth(m.available, m.total)
-    if !s.skip.contains("mem") && m.total > 0 { fetch_meter(mut p, rules, "memory", "Memory", share(used, m.total), "${size(used)} / ${size(m.total)}") }
-    if !s.skip.contains("fs") {
+    if !skip.contains("mem") && m.total > 0 { fetch_meter(mut p, rules, "memory", "Memory", share(used, m.total), "${size(used)} / ${size(m.total)}") }
+    if !skip.contains("fs") {
         for f in r.filesystems {
             if f.first && f.total > 0 { fetch_meter(mut p, rules, "fs.${f.path}", f.path, fullness(f), "${size(f.used)} / ${size(f.total)}  ${f.kind}") }
         }
     }
-    if s.top == 0 || s.skip.contains("programlist") || s.skip.contains("processlist") { return }
+    if s.top == 0 || skip.contains("programlist") || skip.contains("processlist") { return }
     let ui = initial_screen(s)
     ui.grouped = true
     let rows = screen_rows(r.tasks, ui)

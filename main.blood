@@ -13,7 +13,7 @@ priv fn run_once(s: Settings, login: str, core: bool) needs { std.sys.Process, s
     let columns: Vec<str> = []
     if !s.connect.is_empty() {
         while true {
-            let .Some(remote) = next_remote(s, login) else { fail Usage { message: "remote not answering" } }
+            let .Some(remote) = next_remote(s, login) else { fail Usage { message: "cannot read the remote report; check the address and login" } }
             let copy = remote.clone()
             sort_tasks(mut copy.tasks, s.order)
             if !finish_beat(s, copy, Rules {}, mut warned, beats, mut columns, core)? { return }
@@ -128,6 +128,7 @@ priv fn finish_beat(s: Settings, r: Report, rules: Rules, mut warned: bool, beat
     }
     let ui = initial_screen(s)
     ui.now = now
+    if ui.show_clock { ui.clock_label = screen_clock(ui.clock, now) }
     ui.by_core = core
     if s.fetch { fetch_page(mut p, r, rules, s) }
     else { draw(mut p, r, screen_rows(r.tasks, ui), mut ui) }
@@ -144,6 +145,10 @@ priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sy
         if args.len() == 2 && args[0] == "--terminal-login" { return terminal_login(args[1])? }
         let s = parse_args(args)?
         let core = core_sort(args)
+        if !s.help && !s.version && !s.connect.is_empty() && !s.password_file.is_empty() {
+            let .Some(line) = password_line(s.password_file) else { fail Usage { message: "the viewer needs a private file with one name:password line" } }
+            if hashed_line(line)? { fail Usage { message: "the viewer needs plain name:password, not a server hash; use --user NAME to enter the password" } }
+        }
         let login = ""
         if !s.help && !s.version && !s.user.is_empty() {
             let .Some(password) = read_hidden("Password: ") else { fail Usage { message: "no password given" } }

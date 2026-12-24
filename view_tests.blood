@@ -71,3 +71,34 @@ test "busiest devices come first and idle ones are dropped" {
     assert b.len() == 2
     assert b[0].name == "fast"
 }
+
+test "macOS pressure replaces unavailable counters in live and plain reports" {
+    let r = view_fixture()
+    r.missing = words(MAC_MISSING)
+    r.missing.push("mem.slab")
+    r.kernel.conditions = MacConditions { pressure: "normal", thermal: "fair", app: .Some(2048), wired: .Some(1024), compressed: .Some(512) }
+    for live in [true, false] {
+        let p = new_page(160, false, live)
+        p.max_rows = 60
+        let ui = Screen {}
+        draw(mut p, r, r.tasks, mut ui)
+        let text = p.out.to_str()?
+        assert text.contains("memory normal") && text.contains("thermal fair")
+        assert text.contains("wired 1.0K") && text.contains("compressed 512B")
+        assert !text.contains("buffers") && !text.contains("slab") && !text.contains("steal") && !text.contains("wait 0.0")
+    }
+}
+
+
+test "a missing container CPU column is omitted from the header and raw groups" {
+    let r = crowded_report()
+    r.missing = words(MAC_MISSING)
+    r.missing.push("containers.cpu_percent")
+    let ui = Screen { top: 0 }
+    let p = new_page(120, false, false)
+    draw(mut p, r, r.tasks, mut ui)
+    let text = p.out.to_str()?
+    assert text.contains("containers") && text.contains("mem/lim") && !text.contains("cpu%")
+    let body = selected_value(line_source(r, 1), "containers", true)?
+    assert body.contains("memory_usage") && !body.contains("cpu_percent")
+}

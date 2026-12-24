@@ -44,3 +44,20 @@ test "CSV expands one group, fixes its header and leaves missing rows empty" {
     let plain = line_output(Settings { lines: "network" }, src, mut other)?
     assert plain.contains("network.first.bytes_recv  3") && plain.contains("network.second.bytes_recv  4")
 }
+
+test "missing fields stay absent from groups and explicit selectors" {
+    let r = view_fixture()
+    r.missing = words(MAC_MISSING)
+    r.missing.push("mem.slab")
+    r.missing.push("containers.cpu_percent")
+    let src = line_source(r, 1)
+    let columns: Vec<str> = []
+    let csv = line_output(Settings { lines_csv: "cpu,memory" }, src, mut columns)?
+    assert !csv.contains("iowait") && !csv.contains("buffers") && !csv.contains("slab")
+    let text = line_output(Settings { lines: "cpu.iowait,raid" }, src, mut columns)?
+    assert text == "cpu.iowait  -\nraid  -\n"
+    assert fill_template("{cpu.iowait} {memory.buffers} {processlist.core} {raid}", src, [])? == "- - - -"
+    let json = line_output(Settings { lines_json: "memory,processlist,containers,cpu.irq" }, src, mut columns)?
+    assert !json.contains("buffers") && !json.contains("cpu_num")
+    assert std.json.Cursor.new(json).field("cpu.irq")?.kind()? is .Null
+}

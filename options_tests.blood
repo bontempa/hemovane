@@ -60,3 +60,12 @@ test "pinned tasks, whole CPU, range reset and cursor off" {
     keypress(mut ui, "M", 2)
     assert ui.max_mem == 0 && ui.min_cpu == std.u64.MAX
 }
+
+test "MCP path applies only to the server and cannot shadow API routes" {
+    let s = parse_args(["--serve", "--mcp", "--mcp-path", "/tools/read"])?
+    assert s.mcp_path == "/tools/read"
+    assert (try parse_args(["--serve", "--mcp-path", "/tools"])).is_err()
+    for value in ["/api/report", "/", "oops", "/../tools", "/docs"] {
+        assert (try parse_args(["--serve", "--mcp", "--mcp-path", value.clone()])).is_err()
+    }
+}

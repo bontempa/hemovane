@@ -93,15 +93,29 @@ priv fn run_live(s: Settings, login: str, core: bool) needs { std.sys.Process, s
         }
         if ui.ask {
             ui.ask = false
-            if !ui.remote.is_empty() { ui.note = "Health requests are local only" }
-            else if ask_insight(mut watchers[0].insight, ticks, wall_seconds()) {
-                ui.note = "Writing health report"
-                ui.refresh = true
-            } else { ui.note = "Check [ai] or try again later" }
+            if !ui.remote.is_empty() {
+                if last is .Some(r) { ui.health = r.extras.insight.clone() }
+                if ui.health is .None { ui.note = "No health report on this machine" }
+            } else if !watchers[0].insight.on {
+                ui.note = "Set up [ai] to ask for a report"
+            } else {
+                let _ = ask_insight(mut watchers[0].insight, ticks, wall_seconds())
+                ui.health = .Some(watchers[0].insight.report.clone())
+            }
+            if ui.health is .Some(_) { ui.panel = "health"; ui.panel_offset = 0 }
+            dirty = true
+        }
+        if ui.panel == "health" && ui.remote.is_empty() && ui.health is .Some(old) {
+            if old.state != watchers[0].insight.report.state {
+                ui.health = .Some(watchers[0].insight.report.clone())
+                dirty = true
+            }
         }
         if target != ui.remote {
             cancel_remote(mut jobs)
             target = ui.remote.clone()
+            ui.health = .None
+            ui.absent = []
             last = .None
             rows = []
             starts = Map.new()
@@ -161,7 +175,10 @@ priv fn run_live(s: Settings, login: str, core: bool) needs { std.sys.Process, s
             p.ascii = s.ascii
             p.no_bold = s.no_bold
             p.max_rows = std.num.max(height, 1)
+            if ui.show_clock { ui.clock_label = screen_clock(ui.clock, wall_seconds()) }
             if last is .Some(r) {
+                ui.absent = r.missing.clone()
+                if is_missing(r, "processlist.core") { ui.by_core = false }
                 if ui.rebuild {
                     if ui.automatic { ui.order = pressure_order(r) }
                     rows = screen_rows(r.tasks, ui)
@@ -169,7 +186,7 @@ priv fn run_live(s: Settings, login: str, core: bool) needs { std.sys.Process, s
                 }
                 draw(mut p, r, rows, mut ui)
             } else {
-                if ui.panel == "help" || ui.panel == "sections" { draw_panel(mut p, mut ui) }
+                if ui.panel == "help" || ui.panel == "sections" || ui.panel == "health" { draw_panel(mut p, mut ui) }
                 else { line(mut p, "not answering: ${ui.remote}", .Warn) }
                 draw_footer(mut p, ui)
             }

@@ -38,15 +38,18 @@ priv fn reading_description(name: str) -> str {
     if name == "peers" { return "other machines" }
     if name == "insight" { return "health report" }
     if name == "export" { return "delivery status" }
-    "dashboard reading"
+    if name == "core" { return "number of processor cores" }
+    "machine reading"
 }
 
 priv fn list_output() -> str {
     let out = "Readings (mem also accepts memory)\n"
     for n in reading_names() { out.push("  ${left(n, 17)}${reading_description(n)}\n") }
-    out.push("\nExports (kinds for an [export NAME] section, except the first two and the last)\n")
+    out.push("\nExports\n")
     for row in EXPORT_CATALOG.lines() {
         let f = row.split("|")
+        if f[0] == "influxdb" { out.push("\nDestinations for kind in [export NAME]\n") }
+        if f[0] == "prometheus" { out.push("\nServer\n") }
         out.push("  ${left(f[0], 17)}${f[1]}\n")
     }
     out
