@@ -1,12 +1,27 @@
 /// Append a summary, never a command line or other free text.
 namespace hemovane
 
-priv fn append_point(path: str, p: HistoryPoint) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Append)?
+/// Called only at startup, after validating the settings. Never truncate through a link.
+priv fn reset_export(s: Settings) needs { std.sys.Fs } fails { Usage } {
+    if !s.overwrite || s.export.is_empty() { return }
+    let fd = std.sys.Fs.open(s.export, .ReadWriteCreateNoFollow) ?? fail Usage { message: "cannot open export file" }
     defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail Usage { message: "cannot check export file" }
+    if stat.kind != .File { fail Usage { message: "expected a regular export file" } }
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() || (try std.sys.Fs.truncate(fd, 0)).is_err() {
+        fail Usage { message: "cannot clear export file" }
+    }
+}
+
+priv fn append_point(path: str, p: HistoryPoint) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.kind != .File { fail std.sys.io_of(std.os.EINVAL, path) }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    let size = std.sys.Fs.size(fd)?
     let line = ""
     if path.ends_with(".csv") {
-        if std.sys.Fs.size(fd)? == 0 { line.push("at,${SUMMARY_KEYS.replace(" ", ",")}\n") }
+        if size == 0 { line.push("at,${SUMMARY_KEYS.replace(" ", ",")}\n") }
         line.push("${p.at}")
         for v in p.values {
             line.push(",")
@@ -18,7 +33,7 @@ priv fn append_point(path: str, p: HistoryPoint) needs { std.sys.Fs } fails { st
         line = j.finish()
     }
     line.push("\n")
-    std.sys.Fs.write_all(fd, line)?
+    let _ = std.sys.Fs.write_at(fd, size, std.bytes.of_str(line))?
 }
 
 /// Keep one `warned` flag per monitor, not per reading. Retry after transient failures.

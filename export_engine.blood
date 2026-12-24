@@ -1,18 +1,493 @@
-/// Owns the connections to databases and message brokers, their time limits and retries.
+/// One connection per destination, or one per subscriber for a listening publisher.
 namespace hemovane
 
-pub struct ExportState {
-    pub on: bool = false
+struct Delivery {
+    fd: std.os.Fd
+    talk: Talk
+    opened: bool = false
+    dialing: bool = false
+    deadline: u64 = 0
+    offset: u64 = 0
+    sending: u64 = 0
 }
 
-priv fn open_exports(_c: Rules, _s: Settings) -> ExportState needs { std.sys.Fs, std.sys.Env } fails { Usage } { ExportState {} }
+struct Destination {
+    target: ExportTarget
+    status: Outlet
+    programs: Vec<str> = []
+    only: Vec<str> = []
+    skip: Vec<str> = []
+    due: u64 = 0
+    pending: u64 = 0
+    dropped: u64 = 0
+    retry: u64 = 0
+    pause: u64 = 5
+    listen: bool = false
+    listener: Option<std.os.Fd> = .None
+    peers: Vec<Delivery> = []
+    job: Option<Errand> = .None
+    lookup: bool = false
+    address: Option<std.sys.SocketAddr> = .None
+    writing: u64 = 0
+    last: u64 = 0
+    chart: u64 = 0
+}
 
-/// Queues a finished reading for every target that is due, and notes in it how each export is doing.
-priv fn feed_exports(mut _x: ExportState, mut _r: Report, _now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {}
+pub struct ExportState {
+    routes: Vec<Destination> = []
+    queue: Vec<Batch> = []
+    charts: HistoryRing = HistoryRing { rows: [] }
+    cursor: u64 = 0
+}
 
-priv fn step_exports(mut _x: ExportState, _tick: u64, _now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {}
+priv fn outlet_port(kind: str) -> u64 {
+    if kind == "http" { return 80 }
+    if kind == "influxdb" || kind == "influxdb2" { return 8086 }
+    if kind == "influxdb3" { return 8181 }
+    if kind == "clickhouse" { return 8123 }
+    if kind == "couchdb" { return 5984 }
+    if kind == "elasticsearch" { return 9200 }
+    if kind == "opentsdb" { return 4242 }
+    if kind == "graphite" { return 2003 }
+    if kind == "statsd" { return 8125 }
+    if kind == "riemann" { return 5555 }
+    if kind == "nats" { return 4222 }
+    if kind == "mqtt" { return 1883 }
+    binary_port(kind)
+}
 
-/// Nanoseconds until something is due; at most 50 ms while a conversation is open.
-priv fn wait_exports(_x: ExportState, _tick: u64) -> u64 { std.u64.MAX }
+priv fn outlet_url(mut t: ExportTarget, url: str, line: u64) fails { Usage } {
+    t.tls = url.starts_with("https://")
+    if !t.tls && !url.starts_with("http://") { fail invalid_line(line, "expected an HTTP or HTTPS address") }
+    for c in std.bytes.of_str(url) { if c <= 32 || c == 127 { fail invalid_line(line, "invalid address") } }
+    let rest = if t.tls { url[8..].clone() } else { url[7..].clone() }
+    let cut = rest.find("/") ?? rest.len()
+    let authority = rest[0..cut].clone()
+    let .Some((host, port)) = remote_target("http://$authority") else { fail invalid_line(line, "invalid host or port") }
+    t.host = move host
+    t.path = rest[cut..].clone()
+    t.port = if authority.contains(":") && !authority.ends_with("]") { port.to_u64() } else if t.tls { 443 } else { 80 }
+}
 
-pub fn close_exports(move _x: ExportState) needs { std.sys.Process, std.sys.Net } {}
+priv fn export_target(c: Rules, heading: Entry) -> ExportTarget needs { std.sys.Fs } fails { Usage } {
+    let rows = entries_of(c, "export", heading.name)
+    let t = ExportTarget { name: heading.name.clone(), kind: "" }
+    let line = heading.line
+    for e in rows { if e.key == "kind" { t.kind = e.value.clone(); line = e.line } }
+    let local = t.kind == "duckdb" || t.kind == "graph"
+    let binary = binary_port(t.kind) != 0 || words(BINARY_KINDS.replace(",", " ")).contains(t.kind)
+    let http = outlet_http(t.kind)
+    let broker = t.kind == "mqtt" || t.kind == "nats"
+    if !local && outlet_port(t.kind) == 0 { fail invalid_line(line, "missing or unknown export kind") }
+    let url = false
+    for e in rows {
+        let k = e.key
+        let v = e.value
+        let n = e.line
+        if v.is_empty() { fail invalid_line(n, "expected a value") }
+        if k == "kind" { continue }
+        if v.contains("\x00") { fail invalid_line(n, "invalid value") }
+        if k == "interval" {
+            t.interval = setting_num(v, n, 3600)?
+            if t.interval == 0 { fail invalid_line(n, "interval must be at least one second") }
+        } else if k == "programs" && t.kind != "graph" {
+            for part in v.split(",") {
+                if part.trim().is_empty() || part.contains("?") || part.len() > 255 { fail invalid_line(n, "expected program names or * patterns") }
+            }
+        } else if k == "only" || k == "skip" {
+            let names = words(v.replace(",", " "))
+            if names.is_empty() { fail invalid_line(n, "empty export filter") }
+            if k == "only" {
+                for name in names { if !words(EXPORT_TABLES).contains(name) { fail invalid_line(n, "unknown export table") } }
+            }
+        } else if k == "url" && http {
+            if !t.host.is_empty() || t.port != 0 { fail invalid_line(n, "use url or host and port, not both") }
+            outlet_url(mut t, v, n)?
+            url = true
+        } else if k == "host" && !local && !url {
+            if (try std.sys.SocketAddr.parse_ip(v, 1)).is_err() && remote_target("http://$v:1") is .None { fail invalid_line(n, "invalid host") }
+            t.host = v.clone()
+        } else if k == "port" && !local && !url {
+            t.port = setting_num(v, n, 65535)?
+            if t.port == 0 { fail invalid_line(n, "port must be at least one") }
+        } else if k == "user" && (binary || http || broker) {
+            if v.contains(":") && http { fail invalid_line(n, "invalid user") }
+            t.user = v.clone()
+        } else if k == "password_file" && (binary || http || broker) {
+            t.password = secret_file(v) ?? fail invalid_line(n, "cannot read a private password file")
+        } else if k == "token_file" && (binary || http || t.kind == "nats") {
+            t.token = secret_file(v) ?? fail invalid_line(n, "cannot read a private token file")
+        } else if k == "database" && (local || binary || http) {
+            if local && (v.starts_with("-") || v.contains("://")) { fail invalid_line(n, "expected a local path") }
+            t.database = v.clone()
+        } else if k == "topic" {
+            if v.len() > 1024 { fail invalid_line(n, "topic too long") }
+            if !binary && t.kind != "mqtt" {
+                for ch in std.bytes.of_str(v) {
+                    if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' { continue }
+                    if (ch == '.' || ch == '-') && t.kind != "clickhouse" && t.kind != "duckdb" { continue }
+                    fail invalid_line(n, "invalid table or topic")
+                }
+            }
+            if t.kind == "mqtt" && v.contains("+") { fail invalid_line(n, "cannot publish to a wildcard") }
+            if t.kind == "nats" && (v.starts_with(".") || v.ends_with(".") || v.contains("..")) { fail invalid_line(n, "invalid subject") }
+            t.topic = v.clone()
+        } else if k == "org" && t.kind == "influxdb2" { t.options.push(e.clone()) }
+        else if binary {
+            if k == "listen" && t.kind != "zeromq" && t.kind != "zmq" { fail invalid_line(n, "only a ZeroMQ publisher can listen") }
+            if k == "listen" && v != "yes" && v != "no" { fail invalid_line(n, "expected yes or no") }
+            t.options.push(e.clone())
+        } else { fail invalid_line(n, "unknown setting for this export") }
+    }
+    if t.port == 0 { t.port = outlet_port(t.kind) }
+    if !local && t.host.is_empty() { fail invalid_line(line, "missing export address") }
+    if !binary && (local || (http && t.kind != "http" && t.kind != "opentsdb")) && t.database.is_empty() { fail invalid_line(line, "missing database") }
+    if t.kind == "influxdb2" && (t.token.is_empty() || outlet_option(t, "org").is_empty()) { fail invalid_line(line, "expected org and token_file") }
+    if !binary && !t.password.is_empty() && t.user.is_empty() { fail invalid_line(line, "missing user") }
+    if !t.token.is_empty() && !t.user.is_empty() { fail invalid_line(line, "use a token or a user, not both") }
+    if binary {
+        let why = binary_check(t)
+        if !why.is_empty() { fail invalid_line(line, why) }
+    }
+    t
+}
+
+priv fn open_exports(c: Rules, s: Settings) -> ExportState needs { std.sys.Fs, std.sys.Env } fails { Usage } {
+    if s.skip.contains("export") { reset_export(s)?; return ExportState {} }
+    // Finish validation before owning any sockets or child processes.
+    let targets: Vec<ExportTarget> = []
+    for e in c.entries {
+        if e.section != "export" || !e.key.is_empty() { continue }
+        if targets.len() >= 16 { fail invalid_line(e.line, "at most 16 exports") }
+        targets.push(export_target(c, e)?)
+    }
+    reset_export(s)?
+    let x = ExportState {}
+    for t in targets {
+        let programs: Vec<str> = []
+        let only: Vec<str> = []
+        let skip: Vec<str> = []
+        for e in entries_of(c, "export", t.name) {
+            if e.key == "programs" { for part in e.value.split(",") { programs.push(part.trim().clone()) } }
+            if e.key == "only" { only = words(e.value.replace(",", " ")) }
+            if e.key == "skip" { skip = words(e.value.replace(",", " ")) }
+        }
+        x.routes.push(Destination { target: t.clone(), status: Outlet { name: t.name.clone(), kind: t.kind.clone() },
+            programs: move programs, only: move only, skip: move skip,
+            listen: outlet_option(t, "listen") == "yes" })
+    }
+    x
+}
+
+/// Targets due together share a single snapshot, even during a long outage.
+priv fn feed_exports(mut x: ExportState, mut r: Report, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {
+    let tick = std.sys.Clock.now()
+    let charts = false
+    let collect = false
+    let programs = false
+    for d in mut x.routes {
+        let graph = d.target.kind == "graph"
+        if graph { charts = true }
+        if tick + 50000000 >= d.due {
+            let interval = if graph { std.num.max(60, d.target.interval) } else { d.target.interval }
+            let step = interval * 1000000000
+            if d.due == 0 { d.due = tick + step }
+            else { d.due += ((tick + 50000000 - d.due) / step + 1) * step }
+            if d.pending != 0 { d.dropped += 1 }
+            d.pending = now
+            if !graph { collect = true }
+            if !d.programs.is_empty() { programs = true }
+        }
+        let status = d.status.clone()
+        if d.dropped > 0 {
+            if !status.error.is_empty() { status.error.push("; ") }
+            status.error.push("dropped ${d.dropped}")
+        }
+        r.extras.outlets.push(move status)
+    }
+    if charts { ring_add(mut x.charts, point_at(r, now), 3600) }
+    let i: u64 = 0
+    while i < x.queue.len() {
+        let keep = false
+        for d in x.routes {
+            if (d.pending == x.queue[i].at || d.writing == x.queue[i].at) && d.target.kind != "graph" { keep = true; break }
+        }
+        if keep && (!collect || x.queue[i].at != now) { i += 1 } else { let _ = x.queue.remove(i) ?? break }
+    }
+    if collect {
+        let b = samples_at(r, now)
+        if programs { program_rows(mut b, r.tasks) }
+        x.queue.push(move b)
+    }
+}
+
+priv fn outlet_batch(d: Destination, queue: Vec<Batch>) -> Batch {
+    let b = Batch { at: d.pending, host: "" }
+    for src in queue {
+        if src.at != d.pending { continue }
+        b.host = src.host.clone()
+        let count: u64 = 0
+        for s in src.samples {
+            if s.table == "programlist" {
+                if count >= 50 || !selected_program(d.programs, s.key) { continue }
+                count += 1
+            } else if !d.only.is_empty() && !d.only.contains(s.table) { continue }
+            let row = Sample { table: s.table.clone(), key: s.key.clone() }
+            for f in s.fields {
+                if !d.skip.is_empty() && (d.skip.contains(f.name) || d.skip.contains("${s.table}.${f.name}")) { continue }
+                row.fields.push(f.clone())
+            }
+            if !row.fields.is_empty() { b.samples.push(move row) }
+        }
+    }
+    b
+}
+
+priv fn outlet_fail(mut d: Destination, tick: u64, reason: str) {
+    d.status.state = "failed"
+    d.status.error = reason.clone()
+    d.retry = tick + d.pause * 1000000000
+    d.pause = std.num.min(d.pause * 2, 300)
+    d.address = .None
+}
+
+priv fn outlet_success(mut d: Destination, now: u64) {
+    d.status.state = "sent"
+    d.status.error = ""
+    d.status.sent += 1
+    d.status.at = now
+    d.pause = 5
+    d.retry = 0
+}
+
+priv fn outlet_job(mut d: Destination, move next: Option<Errand>, tick: u64, why: str) needs { std.sys.Process } {
+    let .Some(new_job) = move next else { outlet_fail(mut d, tick, why); d.lookup = false; return }
+    if std.mem.replace(mut d.job, .Some(move new_job)) is .Some(old) { end_errand(move old) }
+}
+
+priv fn outlet_poll_job(mut d: Destination, tick: u64, now: u64) needs { std.sys.Process } {
+    let .Some(job) = d.job.take() else { return }
+    let result = poll_errand(mut job, tick)
+    let .Some(o) = result else { outlet_job(mut d, .Some(move job), tick, "Command failed"); return }
+    end_errand(move job)
+    if d.lookup {
+        d.lookup = false
+        if o.code == 0 {
+            for ip in o.text.lines() {
+                let addr = std.sys.SocketAddr.parse_ip(ip, d.target.port.to_u16()) ?? continue
+                d.address = .Some(addr)
+                if addr.family() == .V4 { break }
+            }
+        }
+        if d.address is .None { outlet_fail(mut d, tick, "Cannot find host") }
+        return
+    }
+    let ok = o.code == 0
+    if d.target.tls {
+        let n = o.text.len()
+        ok = ok && n >= 3 && o.text.byte(n - 3) == '2' && bulk_ok(d.target.kind, o.text)
+    }
+    if ok { outlet_success(mut d, now) }
+    else {
+        if d.pending == 0 { d.pending = d.writing } else { d.dropped += 1 }
+        outlet_fail(mut d, tick, if d.target.tls { "HTTPS request failed" } else { "DuckDB write failed" })
+    }
+    d.writing = 0
+}
+
+priv fn outlet_command(mut d: Destination, b: Batch, tick: u64) needs { std.sys.Process } {
+    if d.target.tls {
+        let args: Vec<str> = ["curl", "-q", "-gs", "--noproxy", "*", "--proto", "=https", "--connect-timeout", "5", "--max-time", "15", "-w", "%{http_code}", "--config", "-"]
+        let job = send_errand(args, post_request(d.target, b), 131072, tick, 15)
+        outlet_job(mut d, move job, tick, "Cannot start curl")
+    } else {
+        let args: Vec<str> = ["duckdb", "-batch", "-bail", "-init", "/dev/null", d.target.database.clone()]
+        let job = send_errand(args, duck_rows(d.target, b), 4096, tick, 10)
+        outlet_job(mut d, move job, tick, "Cannot start duckdb")
+    }
+    if d.job is .Some(_) { d.writing = d.pending; d.pending = 0 }
+}
+
+priv fn outlet_connect(mut d: Destination, addr: std.sys.SocketAddr, tick: u64) needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    if d.listen && d.listener is .None {
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(err) { std.sys.Net.close_quiet(move listener); fail err.clone() }
+        if std.mem.replace(mut d.listener, .Some(move listener)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+        d.status.state = "connected"
+    }
+    if d.peers.len() >= 8 { return }
+    let dialing = false
+    let fd = if d.listener is .Some(listener) { std.sys.Net.accept_nonblocking(listener)? } else {
+        match std.sys.Net.connect_start(addr)? {
+            .Connected(sock) => move sock
+            .InProgress(sock) => { dialing = true; move sock }
+        }
+    }
+    let seed = std.sys.Random.bytes(32) ?? []
+    let k = Talk { kind: d.target.kind.clone(), seed: move seed, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() }
+    if k.seed.len() != 32 { k.failed = "Cannot get random bytes" }
+    d.peers.push(Delivery { fd: move fd, talk: move k, dialing: dialing, deadline: tick + 5000000000 })
+}
+
+priv fn outlet_writable(fd: std.os.Fd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer close_poll(mut poll)
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poll, mut events, .Some(0))? > 0
+}
+
+priv fn outlet_flush(mut p: Delivery) needs { std.sys.Net } fails { std.sys.IoError } {
+    if p.talk.outbox.is_empty() { return }
+    p.offset += std.sys.Net.send_from(p.fd, p.talk.outbox, p.offset)?
+    if p.offset == p.talk.outbox.len() { p.talk.outbox.clear(); p.offset = 0 }
+}
+
+priv fn outlet_io(t: ExportTarget, mut p: Delivery, tick: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if p.dialing {
+        if !outlet_writable(p.fd)? { return }
+        std.sys.Net.connect_finish(p.fd)?
+        p.dialing = false
+    }
+    if !p.opened {
+        p.opened = true
+        p.deadline = tick + 10000000000
+        if binary_port(t.kind) != 0 { binary_open(t, mut p.talk) }
+        else if t.kind == "mqtt" { mqtt_start(t, mut p.talk) }
+        else if t.kind != "nats" { p.talk.ready = true }
+    }
+    outlet_flush(mut p)?
+    if !p.talk.outbox.is_empty() { return }
+    if p.talk.ready && p.sending != 0 { return }
+    match try std.sys.Net.recv_upto(p.fd, mut p.talk.inbox, 16384) {
+        .Err(err) => { if err.kind != .WouldBlock { fail err.clone() } }
+        .Ok(n) => {
+            if n == 0 {
+                if outlet_http(t.kind) && p.sending != 0 { post_answer(mut p.talk, true) }
+                if p.sending == 0 || !p.talk.ready { p.talk.failed = "Connection closed" }
+            } else if p.talk.inbox.len() > 131072 { p.talk.failed = "Reply too large" }
+            else { outlet_input(t, mut p.talk) }
+        }
+    }
+    if p.talk.ready && p.talk.outbox.is_empty() { p.deadline = 0 }
+}
+
+priv fn outlet_udp(addr: std.sys.SocketAddr, data: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(addr.family(), .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let packet = std.bytes.Bytes.new()
+    for line in data.lines() {
+        if packet.len() + line.len() > 1300 && !packet.is_empty() {
+            let _ = std.sys.Net.send_to(fd, addr, packet.view_of())?
+            packet.clear()
+        }
+        packet.push_str(line)
+        packet.push_byte(10)
+    }
+    if !packet.is_empty() { let _ = std.sys.Net.send_to(fd, addr, packet.view_of())? }
+}
+
+priv fn outlet_step(mut d: Destination, queue: Vec<Batch>, ring: HistoryRing, tick: u64, now: u64) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Process, std.sys.Fs } {
+    if d.retry > tick { return }
+    if d.job is .Some(_) { outlet_poll_job(mut d, tick, now); return }
+    if !d.listen && d.pending == 0 && d.peers.is_empty() && d.writing == 0 { return }
+    if d.target.kind == "graph" { outlet_chart(mut d, ring, now, tick); return }
+    if d.target.tls || d.target.kind == "duckdb" {
+        let b = outlet_batch(d, queue)
+        if b.samples.is_empty() { d.pending = 0; return }
+        outlet_command(mut d, b, tick)
+        return
+    }
+    if d.address is .None {
+        if (try std.sys.SocketAddr.parse_ip(d.target.host, d.target.port.to_u16())) is .Ok(addr) { d.address = .Some(addr) }
+        else {
+            let args: Vec<str> = [self_program(), "--helper", "resolve", d.target.host.clone(), "5"]
+            d.lookup = true
+            outlet_job(mut d, send_errand(args, "", 4096, tick, 5), tick, "Cannot start name lookup")
+            return
+        }
+    }
+    let .Some(addr) = d.address else { return }
+    if d.target.kind == "statsd" {
+        let data = gauge_lines(d.target, outlet_batch(d, queue))
+        if (try outlet_udp(addr, data)).is_err() { outlet_fail(mut d, tick, "Cannot send datagram") }
+        else { d.pending = 0; outlet_success(mut d, now) }
+        return
+    }
+    if d.listen || d.peers.is_empty() {
+        if (try outlet_connect(mut d, addr, tick)) is .Err(err) {
+            if err.kind != .WouldBlock { outlet_fail(mut d, tick, "Cannot open connection"); return }
+        }
+    }
+    let dispatched = false
+    let i: u64 = 0
+    while i < d.peers.len() {
+        let p = d.peers.remove(0) ?? break
+        if p.deadline != 0 && tick >= p.deadline { p.talk.failed = "Connection timed out" }
+        if p.talk.failed.is_empty() && (try outlet_io(d.target, mut p, tick)) is .Err(err) {
+            if err.kind != .WouldBlock { p.talk.failed = "Connection failed" }
+        }
+        if !p.talk.failed.is_empty() {
+            std.sys.Net.close_quiet(move p.fd)
+            if d.listen { continue }
+            if d.writing != 0 {
+                if d.pending == 0 { d.pending = d.writing } else { d.dropped += 1 }
+                d.writing = 0
+            }
+            outlet_fail(mut d, tick, p.talk.failed)
+            return
+        }
+        if !p.dialing && p.talk.ready && p.talk.outbox.is_empty() {
+            p.deadline = 0
+            if p.sending != 0 {
+                if !d.listen || p.sending > d.last { outlet_success(mut d, now); d.last = p.sending }
+                d.writing = 0
+                p.sending = 0
+                if outlet_http(d.target.kind) { std.sys.Net.close_quiet(move p.fd); return }
+            }
+            if d.pending != 0 {
+                let b = outlet_batch(d, queue)
+                dispatched = true
+                if !b.samples.is_empty() {
+                    outlet_send(d.target, mut p.talk, b)
+                    p.sending = d.pending
+                    if !d.listen { d.writing = d.pending }
+                    p.deadline = tick + 10000000000
+                    d.status.state = "connected"
+                }
+            }
+        }
+        d.peers.push(move p)
+        i += 1
+    }
+    if dispatched { d.pending = 0 }
+}
+
+priv fn step_exports(mut x: ExportState, tick: u64, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {
+    for _ in 0..x.routes.len() {
+        let i = x.cursor
+        x.cursor = (i + 1) % x.routes.len()
+        outlet_step(mut x.routes[i], x.queue, x.charts, tick, now)
+        if std.sys.Clock.now() >= tick + 3000000 { break }
+    }
+}
+
+priv fn wait_exports(x: ExportState, tick: u64) -> u64 {
+    let ns = std.u64.MAX
+    for d in x.routes {
+        if d.retry > tick { ns = std.num.min(ns, d.retry - tick); continue }
+        if d.listen || !d.peers.is_empty() || d.pending != 0 || d.job is .Some(_) || d.writing != 0 { return 50000000 }
+    }
+    ns
+}
+
+pub fn close_exports(move x: ExportState) needs { std.sys.Process, std.sys.Net } {
+    let routes = move x.routes
+    for d in move routes {
+        if move d.listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        if move d.job is .Some(job) { end_errand(move job) }
+        let peers = move d.peers
+        for p in move peers { std.sys.Net.close_quiet(move p.fd) }
+    }
+}

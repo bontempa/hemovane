@@ -1,0 +1,28 @@
+namespace hemovane
+
+priv fn remove_export_test(dir: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(dir)).is_err() { return }
+}
+
+test "export file: truncate once, one header, do not follow a link" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let (pid, seed) = std.sys.Fs.temp_seed("export")
+        let dir = "${std.sys.temp_dir()}/test-export-$pid-$seed"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer remove_export_test(dir)
+        let settings = Settings { overwrite: true, export: "$dir/results.csv" }
+        let point = point_at(fixture_check_report(), 99)
+        append_point(settings.export, point)?
+        reset_export(settings)?
+        assert std.sys.Fs.read_text(settings.export)?.is_empty()
+        append_point(settings.export, point)?
+        append_point(settings.export, point)?
+        let data = std.sys.Fs.read_text(settings.export)?
+        assert data.starts_with("at,") && data.lines().len() == 3
+        std.sys.Fs.symlink("results.csv", "$dir/link")?
+        settings.export = "$dir/link"
+        assert (try reset_export(settings)).is_err()
+        assert (try append_point(settings.export, point)).is_err()
+        assert std.sys.Fs.read_text("$dir/results.csv")? == data
+    }
+}

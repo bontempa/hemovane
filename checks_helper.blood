@@ -111,6 +111,13 @@ priv fn check_helper(args: Vec<str>) -> Option<u8> needs { std.sys.Fs, Native, s
     let seconds = std.num.parse_u64(args[3]) ?? 0
     if seconds == 0 || seconds > 60 { return .Some(2) }
     Native.check_alarm(seconds)
+    if args[1] == "resolve" {
+        let ips = std.sys.Dns.resolve(args[2]) ?? return .Some(1)
+        for ip in ips {
+            if (try std.sys.Stdio.write_out("$ip\n")) is .Err(_) { return .Some(1) }
+        }
+        return .Some(0)
+    }
     let value = if args[1] == "tcp" { tcp_millis(args[2]) } else if args[1] == "folder" { folder_allocated(args[2]) } else { return .Some(2) }
     let .Some(n) = value else { return .Some(1) }
     if (try std.sys.Stdio.write_out("$n\n")) is .Err(_) { return .Some(1) }

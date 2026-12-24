@@ -1,0 +1,109 @@
+namespace hemovane
+
+priv fn example_batch() -> Batch {
+    Batch { at: 7, host: "box", samples: [Sample { table: "cpu", fields: [Field { name: "total", number: .Some(1.5) }] }] }
+}
+
+test "exports: formats from a one-field reading" {
+    let b = example_batch()
+    let t = ExportTarget { name: "demo", kind: "statsd" }
+    assert gauge_lines(t, b) == "hemovane.box.cpu.total:1.5|g\n"
+    t.kind = "graphite"
+    assert gauge_lines(t, b) == "hemovane.box.cpu.total 1.5 7\n"
+    t.kind = "opentsdb"
+    assert post_body(t, b) == "[{\"metric\":\"cpu.total\",\"timestamp\":7,\"value\":1.5,\"tags\":{\"host\":\"box\"}}]"
+    assert influx_rows(b) == "cpu,host=box total=1.5 7\n"
+    let raw = std.bytes.Bytes.new()
+    riemann_events(mut raw, b)
+    let expected = std.bytes.Bytes.new()
+    let _ = expected.push_hex_decoded("0000001d321b08071a096370752e746f74616c2203626f7871000000000000f83f")?
+    assert raw.view_of() == expected.view_of()
+}
+
+test "exports: quotes, line breaks and separators cannot add rows" {
+    let b = example_batch()
+    b.samples[0].key = "disk a,b=c"
+    assert influx_rows(b) == "cpu,host=box,key=disk\\ a\\,b\\=c total=1.5 7\n"
+    assert duck_quote("a'\n.b") == "'a'' .b'"
+    b.samples[0].key = "a\"\n\\"
+    let t = ExportTarget { name: "test", kind: "elasticsearch" }
+    let bulk = post_body(t, b)
+    assert bulk.starts_with("{\"index\":{}}\n") && bulk.ends_with("}\n")
+    assert bulk.contains("a\\\"\\n\\\\")
+    assert !bulk_ok(t.kind, "{\"errors\":true}")
+    assert !bulk_ok("couchdb", "[{\"ok\":true},{\"error\":\"conflict\"}]")
+}
+
+test "exports: table filters and private fields" {
+    let r = fixture_check_report()
+    r.containers = .Some([Crate { name: "demo", status: "up", command: "private", image: "example", cpu: 123, memory: 50, age: 10 }])
+    let rows: Vec<Batch> = [samples_at(r, 100)]
+    let d = Destination { target: ExportTarget { name: "test", kind: "http" }, status: Outlet { name: "test", kind: "http" }, pending: 100, only: ["containers"], skip: ["status", "containers.memory_usage"] }
+    let b = outlet_batch(d, rows)
+    let text = batch_json(b)
+    let x = ExportState {}
+    x.routes.push(move d)
+    provide { std.sys.SystemProcess, std.sys.Net.Live } { close_exports(move x) }
+    assert b.samples.len() == 1 && b.samples[0].key == "demo"
+    assert text.contains("12.3") && !text.contains("private") && !text.contains("status") && !text.contains("memory_usage")
+}
+
+test "exports: bad keys, port, topic, address and interval are refused" {
+    for body in ["kind = http\nurl = http://user@example.com", "kind = http\nhost = example.com\nother = yes", "kind = mqtt\nhost = example.com\nport = 0", "kind = mqtt\nhost = example.com\ninterval = 3601", "kind = duckdb\ndatabase = file\ntopic = x;DROP", "kind = graph"] {
+        let c = parse_rules("[export test]\n$body")?
+        let .Err(err) = provide { std.sys.SystemFs } { try export_target(c, c.entries[0]) } else { assert false; return }
+        assert err.message.starts_with("line ") && !err.message.contains("example.com")
+    }
+}
+
+test "exports: retry delay doubles up to five minutes and success resets it" {
+    let d = Destination { target: ExportTarget { name: "demo", kind: "http" }, status: Outlet { name: "demo", kind: "http" } }
+    let x = ExportState {}
+    provide { std.sys.SystemProcess, std.sys.Net.Live } {
+        defer close_exports(move x)
+        x.routes.push(move d)
+        for seconds in [5u64,10,20,40,80,160,300,300] {
+            outlet_fail(mut x.routes[0], 0, "Connection failed")
+            assert x.routes[0].retry == seconds * 1000000000
+        }
+        outlet_success(mut x.routes[0], 10)
+        assert x.routes[0].status.sent == 1 && x.routes[0].pause == 5
+    }
+}
+
+test "exports: only selected programs, grouped and capped without owners or arguments" {
+    let c = parse_rules("[export demo]\nkind = http\nurl = http://example.com/\nonly = cpu\nprograms = worker, job*\n")?
+    let r = fixture_check_report()
+    for i in 0..60 {
+        let name = if i < 2 { "worker" } else if i == 2 { "hidden" } else { "job$i" }
+        r.tasks.push(Task { pid: i, name: name.clone(), state: "R", cpu: 25, memory: 20, threads: 2,
+            user: "private", command: "private", read: .Some(10), write: if i == 0 { .None } else { .Some(1) } })
+    }
+    let batch = example_batch()
+    program_rows(mut batch, r.tasks)
+    let queue: Vec<Batch> = [move batch]
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Net.Live } {
+        let x = open_exports(c, Settings {})?
+        defer close_exports(move x)
+        x.routes[0].pending = 7
+        let b = outlet_batch(x.routes[0], queue)
+        assert b.samples.len() == 51
+        let text = batch_json(b)
+        assert !text.contains("private") && !text.contains("hidden") && text.contains("worker")
+        assert b.samples[1].fields.len() == 5
+        assert b.samples[1].fields[0].number == .Some(2.0)
+        assert b.samples[1].fields[1].number == .Some(5.0)
+        assert b.samples[1].fields[4].number == .Some(20.0)
+        x.routes[0].programs = []
+        assert outlet_batch(x.routes[0], queue).samples.len() == 1
+    }
+}
+
+test "exports: disabled sections never open" {
+    let c = parse_rules("[export demo]\nkind = unknown\n")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Net.Live } {
+        let x = open_exports(c, Settings { skip: ["export"] })?
+        defer close_exports(move x)
+        assert x.routes.is_empty()
+    }
+}
