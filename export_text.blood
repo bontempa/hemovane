@@ -1,0 +1,163 @@
+/// Wire formats that do not use HTTP.
+namespace hemovane
+
+priv fn outlet_atom(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(text) {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('_')
+            out.push_hex(c.to_u64(), 2, .Lower)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn gauge_lines(t: ExportTarget, b: Batch) -> str {
+    let out = ""
+    let prefix = "${t.topic}.${outlet_atom(b.host)}"
+    for s in b.samples {
+        let path = "$prefix.${s.table}"
+        if !s.key.is_empty() { path.push(".${outlet_atom(s.key)}") }
+        for f in s.fields {
+            let .Some(n) = f.number else { continue }
+            let v = std.json.encode(n)
+            if t.kind == "statsd" {
+                // A signed gauge is a delta. Reset first for an absolute negative value.
+                if n < 0.0 { out.push("$path.${f.name}:0|g\n") }
+                out.push("$path.${f.name}:$v|g\n")
+            } else { out.push("$path.${f.name} $v ${b.at}\n") }
+        }
+    }
+    out
+}
+
+priv fn outlet_varint(mut out: std.bytes.Bytes, value: u64) {
+    let n = value
+    while n >= 128 { out.push_byte((128 + n % 128).to_u8()); n /= 128 }
+    out.push_byte(n.to_u8())
+}
+
+priv fn riemann_events(mut out: std.bytes.Bytes, b: Batch) {
+    out.push_u32_be(0)
+    for s in b.samples {
+        let service = s.table.clone()
+        if !s.key.is_empty() { service.push(".${s.key}") }
+        for f in s.fields {
+            let .Some(n) = f.number else { continue }
+            let event = std.bytes.Bytes.new()
+            event.push_byte(8)
+            outlet_varint(mut event, b.at)
+            event.push_byte(26)
+            let name = "$service.${f.name}"
+            outlet_varint(mut event, name.len())
+            event.push_str(name)
+            event.push_byte(34)
+            outlet_varint(mut event, b.host.len())
+            event.push_str(b.host)
+            event.push_byte(113)
+            event.push_u64_le(n.to_bits())
+            out.push_byte(50)
+            outlet_varint(mut out, event.len())
+            out.push_bytes(event.view_of())
+        }
+    }
+    out.put_u32_be(0, (out.len() - 4).to_u32())
+}
+
+priv fn mqtt_string(mut out: std.bytes.Bytes, value: str) {
+    out.push_u16_be(value.len().to_u16())
+    out.push_str(value)
+}
+
+priv fn mqtt_start(t: ExportTarget, mut k: Talk) {
+    let buf = std.bytes.Bytes.new()
+    mqtt_string(mut buf, "MQTT")
+    buf.push_byte(4)
+    buf.push_byte(if t.user.is_empty() { 2 } else if t.password.is_empty() { 130 } else { 194 })
+    buf.push_u16_be(0)
+    let id = std.bytes.Bytes.new()
+    id.push_str("hv")
+    for i in 0..8 { id.push_hex(k.seed[i].to_u64(), 2, .Lower) }
+    mqtt_string(mut buf, id.into_str_lossy())
+    if !t.user.is_empty() { mqtt_string(mut buf, t.user) }
+    if !t.password.is_empty() { mqtt_string(mut buf, t.password) }
+    k.outbox.push_byte(16)
+    outlet_varint(mut k.outbox, buf.len())
+    k.outbox.push_bytes(buf.view_of())
+}
+
+priv fn nats_input(t: ExportTarget, mut k: Talk) {
+    let data = std.text.from_utf8_lossy(k.inbox.view_of())
+    let start: u64 = 0
+    while start < data.len() {
+        let stop = start + (data[start..].find("\r\n") ?? break)
+        let line = data[start..stop]
+        if line.starts_with("INFO ") && k.step == 0 {
+            let j = std.json.Writer.new()
+            j.begin_object()
+            j.field_bool("verbose", false)
+            if !t.user.is_empty() { j.field_str("user", t.user); j.field_str("pass", t.password) }
+            if !t.token.is_empty() { j.field_str("auth_token", t.token) }
+            j.end_object()
+            k.outbox.push_str("CONNECT ${j.finish()}\r\nPING\r\n")
+            k.step = 1
+        } else if line == "PING" { k.outbox.push_str("PONG\r\n") }
+        else if line == "PONG" && k.step == 1 { k.ready = true }
+        else if line.starts_with("-ERR") { k.failed = "NATS refused the request" }
+        start = stop + 2
+    }
+    k.inbox.consume(start)
+}
+
+priv fn outlet_input(t: ExportTarget, mut k: Talk) {
+    if binary_port(t.kind) != 0 { binary_input(t, mut k); return }
+    if t.kind == "nats" { nats_input(t, mut k); return }
+    if t.kind == "mqtt" {
+        if k.inbox.len() < 4 { return }
+        if k.inbox.byte(0) != 32 || k.inbox.byte(1) != 2 || k.inbox.byte(2) != 0 || k.inbox.byte(3) != 0 { k.failed = "MQTT refused the connection"; return }
+        k.inbox.consume(4)
+        k.ready = true
+    } else if t.kind == "riemann" {
+        if k.inbox.len() < 6 { return }
+        if k.inbox.byte(0) != 0 || k.inbox.byte(1) != 0 || k.inbox.byte(2) != 0 || k.inbox.byte(3) != 2 || k.inbox.byte(4) != 16 || k.inbox.byte(5) != 1 { k.failed = "Riemann refused the batch"; return }
+        k.inbox.consume(6)
+        k.ready = true
+    } else if outlet_http(t.kind) { post_answer(mut k, false) }
+}
+
+priv fn outlet_send(t: ExportTarget, mut k: Talk, b: Batch) {
+    if binary_port(t.kind) != 0 { binary_send(t, mut k, b) }
+    else if t.kind == "nats" {
+        let body = batch_json(b)
+        k.outbox.push_str("PUB ${t.topic} ${body.len()}\r\n$body\r\nPING\r\n")
+        k.ready = false
+    } else if t.kind == "mqtt" {
+        let body = batch_json(b)
+        k.outbox.push_byte(48)
+        outlet_varint(mut k.outbox, t.topic.len() + 2 + body.len())
+        mqtt_string(mut k.outbox, t.topic)
+        k.outbox.push_str(body)
+    } else if t.kind == "riemann" { riemann_events(mut k.outbox, b); k.ready = false }
+    else if t.kind == "graphite" { k.outbox.push_str(gauge_lines(t, b)) }
+    else { k.outbox.push_str(post_request(t, b)); k.ready = false }
+}
+
+priv fn duck_quote(text: str) -> str { "'${text.replace("'", "''").replace("\n", " ").replace("\r", " ")}'" }
+
+priv fn duck_rows(t: ExportTarget, b: Batch) -> str {
+    let table = "\"${t.topic}\""
+    let out = "BEGIN; CREATE TABLE IF NOT EXISTS $table (ts UBIGINT, host VARCHAR, reading VARCHAR, item VARCHAR, field VARCHAR, number DOUBLE, label VARCHAR);\nINSERT INTO $table VALUES "
+    let comma = ""
+    for s in b.samples {
+        for f in s.fields {
+            out.push("$comma(${b.at},${duck_quote(b.host)},${duck_quote(s.table)},${duck_quote(s.key)},${duck_quote(f.name)},")
+            if f.number is .Some(n) { out.push("${std.json.encode(n)},NULL)") }
+            else { out.push("NULL,${duck_quote(f.text)})") }
+            comma = ","
+        }
+    }
+    out.push("; COMMIT;\n")
+    out
+}

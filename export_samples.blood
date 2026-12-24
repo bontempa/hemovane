@@ -1,0 +1,311 @@
+/// Keep a positive list of fields. Process owners, arguments and free-form messages never enter a batch.
+namespace hemovane
+
+priv fn metric(mut s: Sample, name: str, n: f64) {
+    s.fields.push(Field { name: name.clone(), number: .Some(n) })
+}
+
+priv fn label_field(mut s: Sample, name: str, value: str) {
+    if !value.is_empty() { s.fields.push(Field { name: name.clone(), text: value.clone() }) }
+}
+
+const EXPORT_TABLES: str = "cpu mem quicklook memswap uptime load processcount connections percpu network diskio fs sensors gpu irq wifi raid folders ports amps npus video_engines peers containers smart vms programlist"
+
+priv fn samples_at(r: Report, at: u64) -> Batch {
+    let b = Batch { at: at, host: r.kernel.machine.host.clone() }
+    let used = growth(r.memory.available, r.memory.total)
+    let swapped = growth(r.memory.swap_free, r.memory.swap_total)
+    {
+        let x = r.kernel.parts
+        let s = Sample { table: "cpu" }
+        metric(mut s, "total", percent(r.cpu))
+        metric(mut s, "cpucore", r.cores.len().to_f64())
+        metric(mut s, "idle", percent(growth(r.cpu+x.iowait,1000)))
+        metric(mut s, "user", percent(x.user))
+        metric(mut s, "system", percent(x.system))
+        metric(mut s, "nice", percent(x.nice))
+        metric(mut s, "iowait", percent(x.iowait))
+        metric(mut s, "irq", percent(x.irq))
+        metric(mut s, "guest", percent(x.guest))
+        metric(mut s, "steal", percent(x.steal))
+        metric(mut s, "ctx_switches", x.switches.to_f64())
+        metric(mut s, "interrupts", x.interrupts.to_f64())
+        metric(mut s, "soft_interrupts", x.soft_interrupts.to_f64())
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    {
+        let x = r.memory
+        let s = Sample { table: "mem" }
+        metric(mut s, "total", x.total.to_f64())
+        metric(mut s, "available", x.available.to_f64())
+        metric(mut s, "used", used.to_f64())
+        metric(mut s, "percent", percent(share(used,x.total)))
+        metric(mut s, "active", x.active.to_f64())
+        metric(mut s, "inactive", x.inactive.to_f64())
+        metric(mut s, "free", x.free.to_f64())
+        metric(mut s, "buffers", x.buffers.to_f64())
+        metric(mut s, "cached", x.cached.to_f64())
+        metric(mut s, "shared", x.shared.to_f64())
+        metric(mut s, "slab", x.slab.to_f64())
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    {
+        let x = r.memory
+        let s = Sample { table: "quicklook" }
+        metric(mut s, "cpu", percent(r.cpu))
+        metric(mut s, "mem", percent(share(used,x.total)))
+        metric(mut s, "swap", percent(share(swapped,x.swap_total)))
+        metric(mut s, "cpu_log_core", r.cores.len().to_f64())
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    {
+        let x = r.memory
+        let s = Sample { table: "memswap" }
+        metric(mut s, "total", x.swap_total.to_f64())
+        metric(mut s, "free", x.swap_free.to_f64())
+        metric(mut s, "used", swapped.to_f64())
+        if x.swap_total > 0 { metric(mut s, "percent", percent(share(swapped,x.swap_total))) }
+        metric(mut s, "sin", r.kernel.swap_in.to_f64())
+        metric(mut s, "sout", r.kernel.swap_out.to_f64())
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    {
+        let s = Sample { table: "uptime" }
+        metric(mut s, "seconds", r.uptime.to_f64())
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    if words(r.load).len() == 3 {
+        let parts = words(r.load)
+        let s = Sample { table: "load" }
+        if (try std.num.parse_f64(parts[0])) is .Ok(v) { metric(mut s, "min1", v) }
+        if (try std.num.parse_f64(parts[1])) is .Ok(v) { metric(mut s, "min5", v) }
+        if (try std.num.parse_f64(parts[2])) is .Ok(v) { metric(mut s, "min15", v) }
+        metric(mut s, "cpucore", r.cores.len().to_f64())
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    {
+        let x = r.counts
+        let s = Sample { table: "processcount" }
+        metric(mut s, "total", r.task_count.to_f64())
+        metric(mut s, "running", x.running.to_f64())
+        metric(mut s, "sleeping", x.sleeping.to_f64())
+        metric(mut s, "thread", x.threads.to_f64())
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    {
+        let x = r.kernel.connections
+        let s = Sample { table: "connections" }
+        metric(mut s, "listening", x.listening.to_f64())
+        metric(mut s, "opening", x.opening.to_f64())
+        metric(mut s, "established", x.established.to_f64())
+        metric(mut s, "closing", x.closing.to_f64())
+        metric(mut s, "udp", x.udp.to_f64())
+        if x.tracked_max > 0 { metric(mut s, "tracked", x.tracked.to_f64()) }
+        if x.tracked_max > 0 { metric(mut s, "tracked_max", x.tracked_max.to_f64()) }
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for i in 0..r.cores.len() {
+        let s = Sample { table: "percpu", key: "$i" }
+        metric(mut s, "cpu_number", i.to_f64())
+        metric(mut s, "total", percent(r.cores[i]))
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.network {
+        let s = Sample { table: "network", key: x.name.clone() }
+        metric(mut s, "bytes_recv", x.input.to_f64())
+        metric(mut s, "bytes_sent", x.output.to_f64())
+        metric(mut s, "bytes_recv_cumul", x.input_total.to_f64())
+        metric(mut s, "bytes_sent_cumul", x.output_total.to_f64())
+        metric(mut s, "is_up", if x.up { 1.0 } else { 0.0 })
+        if x.speed > 0 { metric(mut s, "bytes_speed_rate_per_sec", (x.speed/8).to_f64()) }
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.disks {
+        let s = Sample { table: "diskio", key: x.name.clone() }
+        metric(mut s, "read_bytes", x.input.to_f64())
+        metric(mut s, "write_bytes", x.output.to_f64())
+        metric(mut s, "read_bytes_cumul", x.input_total.to_f64())
+        metric(mut s, "write_bytes_cumul", x.output_total.to_f64())
+        metric(mut s, "read_count", x.reads.to_f64())
+        metric(mut s, "write_count", x.writes.to_f64())
+        metric(mut s, "read_latency", (x.read_wait.to_f64()/1000.0))
+        metric(mut s, "write_latency", (x.write_wait.to_f64()/1000.0))
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.filesystems {
+        let s = Sample { table: "fs", key: x.path.clone() }
+        label_field(mut s, "fs_type", x.kind)
+        metric(mut s, "size", x.total.to_f64())
+        metric(mut s, "used", x.used.to_f64())
+        metric(mut s, "free", x.available.to_f64())
+        metric(mut s, "percent", percent(share(x.used,x.used+x.available)))
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.sensors {
+        let s = Sample { table: "sensors", key: x.name.clone() }
+        metric(mut s, "value", (x.milli.to_f64()/1000.0))
+        if x.high > 0 { metric(mut s, "warning", (x.high.to_f64()/1000.0)) }
+        if x.critical > 0 { metric(mut s, "critical", (x.critical.to_f64()/1000.0)) }
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.hardware.gpus {
+        let s = Sample { table: "gpu", key: x.name.clone() }
+        if x.memory_total is .Some(total) {
+            if total > 0 && x.memory_used is .Some(bytes) { metric(mut s, "mem", percent(share(bytes, total))) }
+        }
+        if x.busy is .Some(n) { metric(mut s, "proc", percent(n)) }
+        if x.milli is .Some(n) { metric(mut s, "temperature", n.to_f64() / 1000.0) }
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.kernel.interrupts {
+        let s = Sample { table: "irq", key: x.name.clone() }
+        metric(mut s, "rate", x.rate.to_f64())
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.kernel.wireless {
+        let s = Sample { table: "wifi", key: x.name.clone() }
+        metric(mut s, "quality_level", -x.weakness.to_f64())
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.hardware.raids {
+        let s = Sample { table: "raid", key: x.name.clone() }
+        label_field(mut s, "level", x.level)
+        metric(mut s, "running", if x.running { 1.0 } else { 0.0 })
+        metric(mut s, "present", x.present.to_f64())
+        metric(mut s, "expected", x.expected.to_f64())
+        if x.rebuilt is .Some(n) { metric(mut s, "rebuilt_percent", percent(n)) }
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.checks.folders {
+        let s = Sample { table: "folders", key: x.path.clone() }
+        if x.size is .Some(n) { metric(mut s, "size", n.to_f64()) }
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.checks.probes {
+        let s = Sample { table: "ports", key: x.name.clone() }
+        if x.millis is .Some(n) { metric(mut s, "status", n.to_f64() / 1000.0) }
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.checks.watches {
+        let s = Sample { table: "amps", key: x.name.clone() }
+        metric(mut s, "count", x.count.to_f64())
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.extras.npus {
+        let s = Sample { table: "npus", key: x.name.clone() }
+        label_field(mut s, "driver", x.driver)
+        if x.busy is .Some(n) { metric(mut s, "busy_percent", percent(n)) }
+        if x.mhz is .Some(n) { metric(mut s, "mhz", n.to_f64()) }
+        if x.mhz_max is .Some(n) { metric(mut s, "mhz_max", n.to_f64()) }
+        if x.memory_used is .Some(n) { metric(mut s, "memory_used", n.to_f64()) }
+        if x.memory_total is .Some(n) { metric(mut s, "memory_total", n.to_f64()) }
+        if x.milli is .Some(n) { metric(mut s, "celsius", n.to_f64() / 1000.0) }
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.extras.video {
+        let s = Sample { table: "video_engines", key: x.name.clone() }
+        label_field(mut s, "kind", x.kind)
+        if x.busy is .Some(n) { metric(mut s, "busy_percent", percent(n)) }
+        if x.used is .Some(n) { metric(mut s, "used_percent", percent(n)) }
+        if x.sessions is .Some(n) { metric(mut s, "sessions", n.to_f64()) }
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    for x in r.extras.peers {
+        let s = Sample { table: "peers", key: x.name.clone() }
+        label_field(mut s, "state", x.state)
+        if x.cpu is .Some(n) { metric(mut s, "cpu_percent", percent(n)) }
+        if x.memory is .Some(n) { metric(mut s, "memory_percent", percent(n)) }
+        metric(mut s, "alerts", x.alerts.to_f64())
+        if !s.fields.is_empty() { b.samples.push(move s) }
+    }
+    if r.containers is .Some(rows) {
+        for x in rows {
+            let s = Sample { table: "containers", key: x.name.clone() }
+            label_field(mut s, "status", x.status)
+            metric(mut s, "cpu_percent", percent(x.cpu))
+            metric(mut s, "memory_usage", x.memory.to_f64())
+            if x.memory_limit > 0 {
+                metric(mut s, "memory_limit", x.memory_limit.to_f64())
+                metric(mut s, "memory_percent", percent(share(x.memory,x.memory_limit)))
+            }
+            metric(mut s, "started_at", growth(x.age,at).to_f64())
+            if !s.fields.is_empty() { b.samples.push(move s) }
+        }
+    }
+    if r.hardware.drives is .Some(rows) {
+        for x in rows {
+            let s = Sample { table: "smart", key: x.name.clone() }
+            label_field(mut s, "model", x.model)
+            if x.celsius is .Some(n) { metric(mut s, "celsius", n.to_f64()) }
+            if x.hours is .Some(n) { metric(mut s, "hours", n.to_f64()) }
+            if x.reallocated is .Some(n) { metric(mut s, "reallocated", n.to_f64()) }
+            if x.pending is .Some(n) { metric(mut s, "pending", n.to_f64()) }
+            if !s.fields.is_empty() { b.samples.push(move s) }
+        }
+    }
+    if r.extras.vms is .Some(rows) {
+        for x in rows {
+            let s = Sample { table: "vms", key: x.name.clone() }
+            label_field(mut s, "engine", x.engine)
+            label_field(mut s, "status", x.status)
+            if x.cpu is .Some(n) { metric(mut s, "cpu_percent", percent(n)) }
+            if x.cores is .Some(n) { metric(mut s, "cores", n.to_f64()) }
+            if x.memory is .Some(n) { metric(mut s, "memory", n.to_f64()) }
+            if x.memory_total is .Some(n) { metric(mut s, "memory_total", n.to_f64()) }
+            if !s.fields.is_empty() { b.samples.push(move s) }
+        }
+    }
+    b
+}
+
+/// Sum only the fields we publish. An unreadable counter makes the group total unknown.
+struct ProgramTotal {
+    name: str
+    count: u64 = 0
+    cpu: u64 = 0
+    memory: u64 = 0
+    threads: u64 = 0
+    read: Option<u64> = .Some(0)
+    write: Option<u64> = .Some(0)
+}
+
+priv fn program_rate(total: Option<u64>, rate: Option<u64>) -> Option<u64> {
+    let .Some(a) = total else { return .None }
+    let .Some(b) = rate else { return .None }
+    if std.u64.MAX - a < b { return .None }
+    .Some(a + b)
+}
+
+priv fn program_rows(mut b: Batch, tasks: Vec<Task>) {
+    let index: Map<str, u64> = Map.new()
+    let totals: Vec<ProgramTotal> = []
+    for p in tasks {
+        if p.name.is_empty() { continue }
+        let i = index.get(p.name) ?? totals.len()
+        if i == totals.len() {
+            index.insert(p.name.clone(), i)
+            totals.push(ProgramTotal { name: p.name.clone() })
+        }
+        totals[i].count += 1
+        totals[i].cpu += p.cpu
+        totals[i].memory += p.memory
+        totals[i].threads += p.threads
+        totals[i].read = program_rate(totals[i].read, p.read)
+        totals[i].write = program_rate(totals[i].write, p.write)
+    }
+    for row in totals {
+        let s = Sample { table: "programlist", key: row.name.clone() }
+        metric(mut s, "count", row.count.to_f64())
+        metric(mut s, "cpu_percent", percent(row.cpu))
+        metric(mut s, "memory", row.memory.to_f64())
+        metric(mut s, "threads", row.threads.to_f64())
+        if row.read is .Some(n) { metric(mut s, "read", n.to_f64()) }
+        if row.write is .Some(n) { metric(mut s, "write", n.to_f64()) }
+        b.samples.push(move s)
+    }
+}
+
+priv fn selected_program(patterns: Vec<str>, name: str) -> bool {
+    for pattern in patterns { if check_match(pattern, name) { return true } }
+    false
+}

@@ -1,0 +1,41 @@
+namespace hemovane
+
+/// Chart labels and file names come only from SUMMARY_KEYS.
+priv fn outlet_svg(ring: HistoryRing, index: u64, key: str, now: u64) -> str {
+    let peak: f64 = 1.0
+    for p in ring.rows {
+        if p.at <= now && now - p.at <= 3600 { peak = std.num.max(peak, p.values[index]) }
+    }
+    let path = ""
+    let link = false
+    for i in 0..ring.rows.len() {
+        let p = ring.rows[(ring.start + i) % ring.rows.len()]
+        if p.at > now || now - p.at > 3600 { continue }
+        if p.values[index] < 0.0 { link = false; continue }
+        let x = 740 - (now - p.at) / 5
+        let y = 175 - (140.0 * p.values[index] / peak).to_u64()
+        path.push(if link { "L$x $y" } else { "M$x ${y}h0" })
+        link = true
+    }
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 760 210\"><title>$key — last hour</title><rect width=\"760\" height=\"210\" fill=\"#102334\"/><g fill=\"white\" font-family=\"sans-serif\"><text x=\"20\" y=\"23\">$key</text><text x=\"740\" y=\"23\" text-anchor=\"end\">${std.json.encode(peak)}</text><text x=\"20\" y=\"198\">1 hour ago</text><text x=\"740\" y=\"198\" text-anchor=\"end\">now</text></g><path stroke=\"#68dfbc\" stroke-width=\"2\" stroke-linecap=\"round\" fill=\"none\" d=\"$path\"/></svg>\n"
+}
+
+priv fn outlet_chart(mut d: Destination, ring: HistoryRing, now: u64, tick: u64) needs { std.sys.Fs } {
+    if d.writing == 0 {
+        if d.pending == 0 { return }
+        d.writing = d.pending
+        d.pending = 0
+        d.chart = 0
+    }
+    let keys = words(SUMMARY_KEYS)
+    let key = keys[d.chart]
+    let svg = outlet_svg(ring, d.chart, key, d.writing)
+    if (try std.sys.Fs.write_atomic("${d.target.database}/$key.svg", std.bytes.of_str(svg))).is_err() {
+        d.writing = 0
+        d.dropped += 1
+        outlet_fail(mut d, tick, "Cannot write charts")
+        return
+    }
+    d.chart += 1
+    if d.chart == keys.len() { d.writing = 0; outlet_success(mut d, now) }
+}

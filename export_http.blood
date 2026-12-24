@@ -1,0 +1,176 @@
+namespace hemovane
+
+const POST_KINDS: str = "influxdb influxdb2 influxdb3 clickhouse couchdb elasticsearch opentsdb http"
+
+priv fn outlet_http(kind: str) -> bool { words(POST_KINDS).contains(kind) }
+
+priv fn outlet_option(t: ExportTarget, name: str) -> str {
+    for e in t.options { if e.key == name { return e.value.clone() } }
+    ""
+}
+
+priv fn outlet_component(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(value) {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+            out.push_byte(c)
+        } else { out.push_byte('%'); out.push_hex(c.to_u64(), 2, .Upper) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn post_path(t: ExportTarget) -> str {
+    if t.kind == "http" { return if t.path.is_empty() { "/" } else { t.path.clone() } }
+    let db = outlet_component(t.database)
+    let base = t.path.clone()
+    if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if t.kind == "influxdb" { return "$base/write?db=$db&precision=s" }
+    if t.kind == "influxdb2" { return "$base/api/v2/write?bucket=$db&org=${outlet_component(outlet_option(t, "org"))}&precision=s" }
+    if t.kind == "influxdb3" { return "$base/api/v3/write_lp?db=$db&precision=second" }
+    if t.kind == "clickhouse" { return "$base/?database=$db&query=${outlet_component("INSERT INTO `${t.topic}` FORMAT JSONEachRow")}&wait_end_of_query=1" }
+    if t.kind == "couchdb" { return "$base/$db/_bulk_docs" }
+    if t.kind == "elasticsearch" { return "$base/$db/_bulk?filter_path=errors" }
+    "$base/api/put"
+}
+
+priv fn batch_json(b: Batch) -> str {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_u64("at", b.at)
+    j.field_str("host", b.host)
+    j.key("samples")
+    j.begin_array()
+    for s in b.samples {
+        j.begin_object()
+        j.field_str("table", s.table)
+        j.field_str("key", s.key)
+        j.key("fields")
+        j.begin_object()
+        for f in s.fields {
+            if f.number is .Some(n) { j.field_f64(f.name, n) } else { j.field_str(f.name, f.text) }
+        }
+        j.end_object()
+        j.end_object()
+    }
+    j.end_array()
+    j.end_object()
+    j.finish()
+}
+
+priv fn influx_atom(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\r", " ").replace("\n", " ").replace(" ", "\\ ").replace(",", "\\,").replace("=", "\\=")
+}
+
+priv fn influx_rows(b: Batch) -> str {
+    let out = ""
+    for s in b.samples {
+        out.push(influx_atom(s.table))
+        if !b.host.is_empty() { out.push(",host=${influx_atom(b.host)}") }
+        if !s.key.is_empty() { out.push(",key=${influx_atom(s.key)}") }
+        let sep = " "
+        for f in s.fields {
+            out.push("$sep${influx_atom(f.name)}=")
+            if f.number is .Some(n) { out.push(std.json.encode(n)) }
+            else { out.push(std.json.encode(f.text.replace("\r", " ").replace("\n", " "))) }
+            sep = ","
+        }
+        out.push(" ${b.at}\n")
+    }
+    out
+}
+
+/// Flatten to avoid conflicts between fields of the same name in unrelated tables.
+priv fn post_body(t: ExportTarget, b: Batch) -> str {
+    if t.kind.starts_with("influxdb") { return influx_rows(b) }
+    if t.kind == "http" { return batch_json(b) }
+    let array = t.kind == "opentsdb" || t.kind == "couchdb"
+    let out = ""
+    if t.kind == "couchdb" { out.push("{\"docs\":") }
+    if array { out.push("[") }
+    let first = true
+    for s in b.samples {
+        for f in s.fields {
+            let j = std.json.Writer.new()
+            j.begin_object()
+            if t.kind == "opentsdb" {
+                let .Some(n) = f.number else { continue }
+                j.field_str("metric", "${s.table}.${f.name}")
+                j.field_u64("timestamp", b.at)
+                j.field_f64("value", n)
+                j.key("tags")
+                j.begin_object()
+                j.field_str("host", outlet_atom(b.host))
+                if !s.key.is_empty() { j.field_str("key", outlet_atom(s.key)) }
+                j.end_object()
+            } else {
+                j.field_u64("ts", b.at)
+                j.field_str("host", b.host)
+                j.field_str("reading", s.table)
+                j.field_str("item", s.key)
+                j.field_str("field", f.name)
+                if f.number is .Some(n) { j.field_f64("number", n) } else { j.field_str("label", f.text) }
+            }
+            j.end_object()
+            if array && !first { out.push(",") }
+            if t.kind == "elasticsearch" { out.push("{\"index\":{}}\n") }
+            out.push(j.finish())
+            if !array { out.push("\n") }
+            first = false
+        }
+    }
+    if array { out.push("]") }
+    if t.kind == "couchdb" { out.push("}") }
+    out
+}
+
+priv fn curl_string(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+}
+
+priv fn post_request(t: ExportTarget, b: Batch) -> str {
+    let body = post_body(t, b)
+    let host = if t.host.contains(":") { "[${t.host}]:${t.port}" } else { "${t.host}:${t.port}" }
+    let path = post_path(t)
+    let mime = if t.kind.starts_with("influxdb") { "text/plain" } else if t.kind == "elasticsearch" { "application/x-ndjson" } else { "application/json" }
+    let auth = ""
+    let header = "Authorization"
+    if !t.token.is_empty() {
+        let scheme = if t.kind == "influxdb2" { "Token" } else if t.kind == "elasticsearch" { "ApiKey" } else { "Bearer" }
+        auth = "$header: $scheme ${t.token}"
+    } else if !t.user.is_empty() {
+        auth = "$header: Basic ${std.enc.base64_str(std.bytes.of_str("${t.user}:${t.password}"), .Standard)}"
+    }
+    if t.tls {
+        let out = "url = \"https://$host${curl_string(path)}\"\nheader = \"Content-Type: $mime\"\n"
+        if !auth.is_empty() { out.push("header = \"${curl_string(auth)}\"\n") }
+        out.push("data-raw = \"${curl_string(body)}\"\n")
+        return out
+    }
+    if !auth.is_empty() { auth.push("\r\n") }
+    "POST $path HTTP/1.1\r\nHost: $host\r\nConnection: close\r\nContent-Type: $mime\r\n${auth}Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn bulk_ok(kind: str, body: str) -> bool {
+    if kind == "elasticsearch" { return body.replace(" ", "").contains("\"errors\":false") }
+    if kind == "couchdb" { return body.contains("\"ok\"") && !body.contains("\"error\"") }
+    true
+}
+
+priv fn post_answer(mut k: Talk, eof: bool) {
+    let data = std.text.from_utf8_lossy(k.inbox.view_of())
+    let end = data.find("\r\n\r\n") ?? return
+    let first = words(data[0..end].clone().split("\r\n")[0])
+    if first.len() < 2 || (first[0] != "HTTP/1.0" && first[0] != "HTTP/1.1") { k.failed = "Invalid HTTP reply"; return }
+    let code = std.num.parse_u64(first[1]) ?? 0
+    if code < 200 || code >= 300 { k.failed = "HTTP request failed ($code)"; return }
+    if k.kind == "elasticsearch" || k.kind == "couchdb" {
+        if !eof { return }
+        let body = data[end + 4..].clone()
+        if std.text.ascii_lower_str(data[0..end].clone()).contains("transfer-encoding: chunked") {
+            let .Some(raw) = engine_chunks(k.inbox.view_of()[end + 4..]) else { k.failed = "Incomplete reply"; return }
+            body = std.text.from_utf8_lossy(raw.view_of())
+        }
+        if !bulk_ok(k.kind, body) { k.failed = "Some rows were refused"; return }
+    }
+    k.ready = true
+}
