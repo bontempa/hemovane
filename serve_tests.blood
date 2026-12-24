@@ -1,4 +1,4 @@
-namespace bloodgauge
+namespace hemovane
 
 priv fn ask(line: str, host: str) -> str {
     match request_path("$line\r\nHost: $host\r\n\r\n", "box") {

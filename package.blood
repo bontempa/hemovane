@@ -1,10 +1,10 @@
 Package {
-    name: "bloodgauge"
+    name: "hemovane"
     version: "0.1.0"
     toolchain: "0.0.22"
-    entry: "bloodgauge.main"
+    entry: "hemovane.main"
     ffi: Ffi {
-        symbols: ["bloodgauge_*"]
+        symbols: ["hemovane_*"]
         linux: Link { c_sources: ["native/host.c"] }
     }
 }

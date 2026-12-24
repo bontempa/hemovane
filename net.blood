@@ -1,5 +1,5 @@
 /// Socket reads and writes that always finish by a deadline.
-namespace bloodgauge
+namespace hemovane
 
 /// Waits until `fd` is ready, answering false once `until` (monotonic nanoseconds) passes.
 priv fn ready_by(fd: std.os.Fd, want: std.sys.InterestFlag, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {

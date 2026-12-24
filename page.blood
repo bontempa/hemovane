@@ -1,9 +1,9 @@
 /// The browser page: one self-contained document that polls `/api/report`.
-namespace bloodgauge
+namespace hemovane
 
 const PAGE: str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>bloodgauge</title><style>
+<title>hemovane</title><style>
 :root{color-scheme:light dark;--bg:#f6f3ee;--ink:#23201c;--dim:#6d665d;--line:#ddd6cb;--card:#fffdf9;--ok:#2f7d6b;--warn:#a86400;--hot:#b8322a}
 @media(prefers-color-scheme:dark){:root{--bg:#171513;--ink:#efe9df;--dim:#a49b8e;--line:#35302a;--card:#1f1c19;--ok:#62c2aa;--warn:#e5a443;--hot:#f0776c}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
@@ -16,7 +16,7 @@ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th{f
 .n{text-align:right;white-space:nowrap}.warn{color:var(--warn)}.hot{color:var(--hot);font-weight:600}.name{overflow-wrap:anywhere}
 button{font:inherit;color:inherit;background:none;border:0;padding:6px 0;cursor:pointer}button[aria-pressed=true]{text-decoration:underline;color:var(--ink)}button:focus-visible{outline:2px solid var(--ok)}
 </style></head><body><main>
-<header><h1>bloodgauge</h1><span id="host"></span><span id="up" class="dim"></span><span id="state" class="dim" role="status">connecting</span></header>
+<header><h1>hemovane</h1><span id="host"></span><span id="up" class="dim"></span><span id="state" class="dim" role="status">connecting</span></header>
 <div class="top" id="top"></div>
 <div class="two"><section><h2>Containers</h2><table id="containers"></table></section>
 <section><h2>Processes</h2><table id="processes"></table></section></div>

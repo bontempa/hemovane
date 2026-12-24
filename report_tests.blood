@@ -1,4 +1,4 @@
-namespace bloodgauge
+namespace hemovane
 
 priv fn proc(pid: u64, started: u64, ticks: u64, pages: u64) -> ProcStat {
     ProcStat { pid: pid, name: "p", state: "S", ticks: ticks, threads: 1, started: started, rss_pages: pages }

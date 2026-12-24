@@ -1,5 +1,5 @@
 /// Turns two snapshots into the rates a person wants to read.
-namespace bloodgauge
+namespace hemovane
 
 /// Which column orders the process table.
 @derive(Copy, Eq)

@@ -1,4 +1,4 @@
-namespace bloodgauge
+namespace hemovane
 
 test "docker replies are parsed and bad ids refused" {
     let good = std.text.repeat("ab", 32)

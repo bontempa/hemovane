@@ -1,4 +1,4 @@
-namespace bloodgauge
+namespace hemovane
 
 test "sizes use binary units" {
     assert size(0) == "0B"

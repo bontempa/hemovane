@@ -1,11 +1,11 @@
 /// Reads one snapshot of the machine through `std.sys.Fs` and the small C shim.
-namespace bloodgauge
+namespace hemovane
 
 /// Facts only libc can answer; see `native/host.c`.
 pub extern service Native {
-    fn page_size() -> u64 = "bloodgauge_page_size";
-    fn clock_ticks() -> u64 = "bloodgauge_clock_ticks";
-    fn fs_usage(path: [u8], mut out: [u64]) -> i32 = "bloodgauge_fs_usage";
+    fn page_size() -> u64 = "hemovane_page_size";
+    fn clock_ticks() -> u64 = "hemovane_clock_ticks";
+    fn fs_usage(path: [u8], mut out: [u64]) -> i32 = "hemovane_fs_usage";
 }
 
 /// How full one filesystem is, in bytes.

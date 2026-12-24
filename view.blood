@@ -1,5 +1,5 @@
 /// Draws a report as terminal text or JSON.
-namespace bloodgauge
+namespace hemovane
 
 /// What a piece of text means; colour follows from it.
 @derive(Copy, Eq)
@@ -241,7 +241,7 @@ const COMPACT_ROWS: u64 = 40
 
 /// Draws the report. `limit` caps process rows.
 priv fn draw(mut p: Page, r: Report, limit: u64, status: str) {
-    put(mut p, "bloodgauge", .Title)
+    put(mut p, "hemovane", .Title)
     put(mut p, "  up ${span(r.uptime)}  load ${r.load}  ${r.task_count} processes", .Plain)
     if !status.is_empty() { put(mut p, "  $status", .Quiet) }
     end_line(mut p)

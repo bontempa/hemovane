@@ -1,5 +1,5 @@
 /// Containers: names and health from Docker's socket, usage from the kernel's control groups.
-namespace bloodgauge
+namespace hemovane
 
 const DOCKER_SOCKET: str = "/var/run/docker.sock"
 
