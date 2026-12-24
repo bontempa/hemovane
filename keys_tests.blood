@@ -1,0 +1,153 @@
+namespace hemovane
+
+test "new options and credential boundaries" {
+    let s = parse_args(["--config", "file", "--password-file", "secret-file", "--export", "out.csv", "--show-commands", "--connect", "host:61260", "--sort", "io"])?
+    assert s.config == "file" && s.password_file == "secret-file"
+    assert s.connect == "host:61260" && s.export == "out.csv"
+    assert s.show_commands && s.order == Order.Io
+    for key in ["cpu", "memory", "pid", "name", "user", "time", "io"] {
+        let parsed = parse_args(["--sort", key.clone()])?
+        assert order_label(parsed.order) == key
+    }
+    assert (try parse_args(["--password", "bad"])).is_err()
+    assert (try parse_args(["--password-file", "--help"])).is_err()
+    assert (try parse_args(["--connect", "a:b@host"])).is_err()
+    assert (try parse_args(["--connect", "host", "--serve"])).is_err()
+    assert (try parse_args(["--sort", "disk"])).is_err()
+}
+
+test "keys split across reads preserve sequences and consume unknown CSI" {
+    let pending = ""
+    assert decode_key(mut pending, 27) == ""
+    assert decode_key(mut pending, '[') == ""
+    assert decode_key(mut pending, '6') == ""
+    assert decode_key(mut pending, '~') == "next"
+    assert pending.is_empty()
+    assert decode_key(mut pending, 27) == ""
+    assert decode_key(mut pending, 'O') == ""
+    assert decode_key(mut pending, 'H') == "home"
+    assert decode_key(mut pending, 27) == ""
+    assert decode_key(mut pending, '[') == ""
+    assert decode_key(mut pending, 'q') == ""
+    assert decode_key(mut pending, 3) == "quit"
+    let ui = Screen { page: 8 }
+    keypress(mut ui, "next", 10)
+    assert ui.cursor == 8
+    keypress(mut ui, "end", 10)
+    assert ui.cursor == 9
+    keypress(mut ui, "prev", 10)
+    assert ui.cursor == 1
+    keypress(mut ui, "enter", 10)
+    assert ui.panel == "details"
+    keypress(mut ui, "escape", 10)
+    assert ui.panel.is_empty() && !ui.quit
+}
+
+test "wildcards match in order and filters inspect all three fields" {
+    assert field_match("AlphaBeta", "phab")
+    assert field_match("AlphaBeta", "a**a*b*a")
+    assert !field_match("AlphaBeta", "ph*b*")
+    assert !field_match("aaa", "aa*aa")
+    assert field_match("abcabc", "*abc")
+    let r = view_fixture()
+    let ui = Screen {}
+    for pattern in ["A*b", "*HELLO*", "Sam"] {
+        ui.filter = pattern.clone()
+        assert screen_rows(r.tasks, ui).len() == 1
+    }
+    ui.filter = "not found"
+    assert screen_rows(r.tasks, ui).is_empty()
+    let rows: Vec<Task> = [r.tasks[0].clone(), r.tasks[0].clone()]
+    let merged = screen_programs(rows)
+    assert merged.len() == 1 && merged[0].pid == 2 && merged[0].cpu == 100
+}
+
+test "a changed start time or zombie cannot be targeted" {
+    let text = "10 (x)y) S 1 2 3 4 5 0 7 8 9 10 11 12 13 14 15 16 17 18 390"
+    assert action_fields(text, 10, 390).len() == 20
+    assert action_fields(text, 10, 391).is_empty()
+    assert action_fields(text, 11, 390).is_empty()
+    assert action_fields(text.replace(" S ", " Z "), 10, 390).is_empty()
+}
+
+priv fn view_fixture() -> Report {
+    Report {
+        cpu: 250
+        cores: [400, 100]
+        memory: Memory { total: 1024, available: 300, swap_total: 900, swap_free: 400, free: 130, buffers: 10, cached: 20, active: 5, inactive: 7, shared: 2, slab: 6 }
+        load: "1 2 3"
+        uptime: 3600
+        network: [Flow { name: "eth", input: 300, output: 400, input_total: 900, output_total: 800, up: false, speed: 100000000, errors_in: 1, errors_out: 2 }]
+        disks: [Flow { name: "ssd", input: 100, output: 200, input_total: 300, output_total: 400, reads: 10, writes: 20, read_wait: 300, write_wait: 80 }]
+        filesystems: [Filesystem { path: "/home", kind: "ext4", first: true, total: 900, used: 300, available: 600, read_only: true }]
+        sensors: [Sensor { name: "die", milli: 81000, high: 80000, critical: 95000 }]
+        task_count: 1
+        tasks: [Task { pid: 123, name: "a${std.text.from_scalar(27)}b", user: "sam", command: "hello world", state: "S", cpu: 50, memory: 900, threads: 3, nice: 5, core: 1, virtual_memory: 2000, seconds: 30, read: .Some(100), write: .Some(50) }]
+        containers: .Some([Crate { name: "db", image: "database", status: "running", cpu: 20, memory: 800, age: 60, id: "abcd", engine: "podman", command: "query", ports: "80", memory_limit: 900, cpu_limit: 1000, received: 40, sent: 30, read: 80, written: 90 }])
+        counts: TaskCounts { running: 1, sleeping: 2, other: 3, threads: 6 }
+        kernel: Kernel {
+            parts: CpuParts { user: 10, system: 20, nice: 30, iowait: 40, irq: 50, steal: 60, guest: 70, switches: 100, interrupts: 200, soft_interrupts: 300 }
+            swap_in: 100
+            swap_out: 200
+            connections: Connections { listening: 1, opening: 2, established: 3, closing: 4, udp: 5, tracked: 6, tracked_max: 99 }
+            wireless: [Wireless { name: "wlan", weakness: 40 }]
+            interrupts: [Interrupt { name: "eth-irq", rate: 10 }]
+            pressure: Pressure { cpu: 10, memory: 20, io: 30 }
+            machine: Machine { host: "here", os: "Linux", kernel: "6", arch: "arm64", cpu_name: "chip", addresses: ["127.0.0.1"] }
+        }
+        hardware: Hardware {
+            fans: [Fan { name: "case", rpm: 600 }]
+            batteries: [Battery { name: "BAT", charge: 800, charging: true }]
+            gpus: [Gpu { name: "card", driver: "amd", busy: .Some(500), memory_used: .Some(300), memory_total: .Some(400), mhz: .Some(1000), mhz_max: .Some(2000), milli: .Some(60000) }]
+            raids: [Raid { name: "md0", level: "raid1", running: true, present: 1, expected: 2, rebuilt: .Some(500) }]
+            drives: .Some([Drive { name: "sda", model: "fast", healthy: .Some(true), celsius: .Some(34), hours: .Some(600), reallocated: .Some(1), pending: .Some(4) }])
+        }
+        checks: Checks {
+            folders: [Folder { path: "/srv", size: .Some(1024), level: .Careful }]
+            probes: [Probe { name: "web", millis: .Some(24), note: "ready", level: .Fine }]
+            watches: [Watch { name: "worker", count: 3, cpu: 25, memory: 80, note: "busy", level: .Warning }]
+        }
+        alerts: [Alert { subject: "heat", level: .Critical, value: "hot", began: 50, culprits: ["guilty"] }, Alert { subject: "past", level: .Warning, value: "ok", began: 20, ended: .Some(40) }]
+    }
+}
+
+test "full report and alternate units" {
+    let r = view_fixture()
+    let ui = Screen { cores: true, stale: true, remote: "peer" }
+    let p = new_page(200, false, false)
+    draw(mut p, r, r.tasks, mut ui)
+    let text = p.out.to_str()?
+    for part in ["not answering - OLD", "here", "usr 1.0", "cores", "slab", "swap", "load", "pressure", "eth down", "err 1/2", "ssd", "sockets", "wlan", "eth-irq", "die", "crit 95.0", "600 rpm", "BAT", "amd", "2000 MHz", "raid1", "sda", "pending 4", "/home ro", "podman", "/srv", "24ms", "worker", "heat", "past", "guilty", "chip", "127.0.0.1", "a?b"] { assert text.contains(part) }
+    assert help_lines(ui).len() < help_lines(Screen {}).len()
+    ui.disk = 1
+    ui.bits = true
+    ui.totals = true
+    ui.commands = true
+    ui.free = false
+    let q = new_page(100, false, false)
+    draw(mut q, r, r.tasks, mut ui)
+    let alt = q.out.to_str()?
+    assert alt.contains("7.2Kb") && alt.contains("ops") && alt.contains("300B used") && alt.contains("hello world")
+    ui.disk = 2
+    ui.hidden = "f"
+    let z = new_page(100, false, false)
+    draw(mut z, r, r.tasks, mut ui)
+    assert z.out.to_str()?.contains("300us") && !z.out.to_str()?.contains("eth down")
+}
+
+test "one or two columns preserve the process table and open alerts" {
+    let r = view_fixture()
+    for width in [40u64, 80, 120, 200] {
+        let p = new_page(width, false, true)
+        p.max_rows = 12
+        let ui = Screen {}
+        draw(mut p, r, r.tasks, mut ui)
+        let text = p.out.to_str()?
+        assert text.contains("heat") && text.contains("a?b") && text.contains("cpu") && text.contains("mem")
+        assert std.text.count(text, "\n") == 11
+        assert p.rows == 12
+        let first = std.text.split(text, "\n")
+        assert first[5].contains("net")
+        assert first[5].contains("disk") == (width >= 110)
+    }
+}

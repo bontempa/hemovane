@@ -1,4 +1,4 @@
-/// Draws a report as terminal text or JSON.
+/// Draws a report as terminal text in a bounded grid.
 namespace hemovane
 
 /// What a piece of text means; colour follows from it.
@@ -54,12 +54,11 @@ priv fn put(mut p: Page, text: str, tone: Tone) {
         p.out.push_str("m")
     }
     for c in text.chars() {
-        if p.used < p.cols {
-            // names come from other programs: never let one send control codes to the terminal
-            let safe: u32 = if c < 32 || (c >= 127 && c < 160) { 63 } else { c }
-            p.out.push_str(std.text.from_scalar(safe))
-            p.used += 1
-        }
+        if p.used >= p.cols { break }
+        // Keep terminal controls, direction overrides and double-width glyphs out of the grid.
+        let safe: u32 = if c < 32 || (c >= 127 && c < 160) || (c >= 768 && c < 880) || (c >= 4352 && c != 9642) { 63 } else { c }
+        p.out.push_str(std.text.from_scalar(safe))
+        p.used += 1
     }
     if paint {
         p.out.push_byte(ESC)
@@ -71,12 +70,12 @@ priv fn end_line(mut p: Page) {
     if is_full(p) { return }
     if p.live {
         p.out.push_byte(ESC)
-        p.out.push_str("[K\r")
+        p.out.push_str("[K")
     }
     p.used = 0
     p.rows += 1
-    // a newline after the bottom row would scroll the screen
-    if !is_full(p) { p.out.push_str("\n") }
+    // On the bottom row LF scrolls, and CR would let the final erase eat the footer.
+    if !is_full(p) { p.out.push_str(if p.live { "\r\n" } else { "\n" }) }
 }
 
 priv fn char_count(s: str) -> u64 {
@@ -90,10 +89,9 @@ priv fn left(s: str, width: u64) -> str {
     let out = ""
     let n: u64 = 0
     for c in s.chars() {
-        if n < width {
-            out.push(std.text.from_scalar(c))
-            n += 1
-        }
+        if n >= width { break }
+        out.push(std.text.from_scalar(c))
+        n += 1
     }
     while n < width {
         out.push(" ")
@@ -147,16 +145,10 @@ priv fn meter(mut p: Page, amount: u64, width: u64) {
 
 priv fn gauge(mut p: Page, label: str, amount: u64, note: str) {
     put(mut p, left(label, 6), .Title)
-    meter(mut p, amount, 24)
+    meter(mut p, amount, std.num.min(24, p.cols / 4))
     put(mut p, right(tenths(amount), 7), tone_of(amount))
     put(mut p, "%  ", .Quiet)
     put(mut p, note, .Plain)
-    end_line(mut p)
-}
-
-priv fn heading(mut p: Page, text: str) {
-    end_line(mut p)
-    put(mut p, text, .Title)
     end_line(mut p)
 }
 
@@ -170,116 +162,110 @@ priv fn busiest(rows: Vec<Flow>) -> Vec<Flow> {
     out
 }
 
-const FLOW_ROWS: u64 = 4
-const CONTAINER_ROWS: u64 = 5
+priv fn percent(n: u64) -> f64 { n.to_f64() / 10.0 }
+priv fn line(mut p: Page, text: str, tone: Tone) {
+    put(mut p, text, tone)
+    end_line(mut p)
+}
 
-priv fn flow_rows(mut p: Page, all: Vec<Flow>, into: str, from: str) {
-    // container hosts have dozens of virtual interfaces, so only the busiest get a row
-    let rows = busiest(all)
-    for i in 0..rows.len() {
-        if i < FLOW_ROWS {
-            let f = rows[i].clone()
-            put(mut p, "  ", .Plain)
-            put(mut p, left(f.name, 16), .Plain)
-            put(mut p, " $into ", .Quiet)
-            put(mut p, right(size(f.input), 8), .Plain)
-            put(mut p, "/s  $from ", .Quiet)
-            put(mut p, right(size(f.output), 8), .Plain)
-            put(mut p, "/s", .Quiet)
-            end_line(mut p)
-        }
-    }
-    if rows.len() > FLOW_ROWS {
-        put(mut p, "  and ${rows.len() - FLOW_ROWS} quieter", .Quiet)
+priv fn draw_footer(mut p: Page, ui: Screen) {
+    if !p.live { return }
+    while p.rows + 1 < p.max_rows { end_line(mut p) }
+    if ui.panel == "filter" { line(mut p, "filter / ${ui.draft}_", .Good) }
+    else if !ui.note.is_empty() { line(mut p, ui.note, .Warn) }
+    else if !ui.panel.is_empty() { line(mut p, "Esc close   up/down scroll", .Quiet) }
+    else {
+        put(mut p, "h help  v views  / find  q quit", .Quiet)
+        if ui.section_end > 0 { put(mut p, "  [] more", .Good) }
+        if !ui.filter.is_empty() { put(mut p, "  /${ui.filter}", .Good) }
+        else { put(mut p, "  Enter details  space pause", .Quiet) }
         end_line(mut p)
     }
 }
 
-priv fn draw_devices(mut p: Page, r: Report) {
-    heading(mut p, "network")
-    flow_rows(mut p, r.network, "in", "out")
-    heading(mut p, "disk activity")
-    flow_rows(mut p, r.disks, "read", "write")
-
-    if r.containers is .Some(list) {
-        if !list.is_empty() {
-            heading(mut p, "containers")
-            for i in 0..std.num.min(list.len(), CONTAINER_ROWS) {
-                put(mut p, "  ", .Plain)
-                put(mut p, left(list[i].name, 24), .Plain)
-                put(mut p, right(tenths(list[i].cpu), 8), tone_of(list[i].cpu))
-                put(mut p, "%", .Quiet)
-                put(mut p, right(size(list[i].memory), 9), .Plain)
-                put(mut p, "  ${list[i].status}", if list[i].status == "unhealthy" { .Hot } else { .Quiet })
-                end_line(mut p)
-            }
-            if list.len() > CONTAINER_ROWS {
-                put(mut p, "  and ${list.len() - CONTAINER_ROWS} quieter", .Quiet)
-                end_line(mut p)
-            }
+priv fn summary(mut p: Page, r: Report, ui: Screen) {
+    put(mut p, "hemovane  ", .Title)
+    if ui.stale { put(mut p, "not answering - OLD  ", .Hot) }
+    if ui.paused { put(mut p, "paused  ", .Warn) }
+    if !ui.remote.is_empty() { put(mut p, "remote ${ui.remote}  ", .Good) }
+    if !ui.hidden.contains("u") && !r.kernel.machine.host.is_empty() { put(mut p, "${r.kernel.machine.host}  ", .Good) }
+    if !ui.hidden.contains("d") && !r.load.is_empty() { put(mut p, "load ${r.load}  ", .Plain) }
+    line(mut p, "up ${span(r.uptime)}  ${r.task_count} processes", .Quiet)
+    if !ui.hidden.contains("a") {
+        let cpu = r.kernel.parts
+        let note = "${r.cores.len()} cores"
+        if cpu.user + cpu.system + cpu.iowait + cpu.switches > 0 {
+            note = "usr ${tenths(cpu.user)}  sys ${tenths(cpu.system)}  wait ${tenths(cpu.iowait)}  irq ${tenths(cpu.irq)}"
         }
+        gauge(mut p, "cpu", r.cpu, note)
     }
-
-    heading(mut p, "storage")
-    for f in r.filesystems {
-        if !f.first { continue }
-        // like df: of the space ordinary users can reach, how much is gone
-        let full = share(f.used, f.used + f.available)
-        put(mut p, "  ", .Plain)
-        put(mut p, left(f.path, 24), .Plain)
-        put(mut p, " ", .Plain)
-        meter(mut p, full, 12)
-        put(mut p, right(tenths(full), 7), tone_of(full))
-        put(mut p, "%  ", .Quiet)
-        put(mut p, "${size(f.available)} free of ${size(f.total)}", .Plain)
-        end_line(mut p)
-    }
-}
-
-/// Below this height the device sections give way to the process table.
-const COMPACT_ROWS: u64 = 40
-
-/// Draws the report. `limit` caps process rows.
-priv fn draw(mut p: Page, r: Report, limit: u64, status: str) {
-    put(mut p, "hemovane", .Title)
-    put(mut p, "  up ${span(r.uptime)}  load ${r.load}  ${r.task_count} processes", .Plain)
-    if !status.is_empty() { put(mut p, "  $status", .Quiet) }
-    end_line(mut p)
-    end_line(mut p)
-
-    gauge(mut p, "cpu", r.cpu, "${r.cores.len()} cores")
     let m = r.memory
-    let used = growth(m.available, m.total)
-    gauge(mut p, "mem", share(used, m.total), "${size(used)} of ${size(m.total)}")
-    if m.swap_total > 0 {
-        let swapped = growth(m.swap_free, m.swap_total)
-        gauge(mut p, "swap", share(swapped, m.swap_total), "${size(swapped)} of ${size(m.swap_total)}")
+    if m.total > 0 && !ui.hidden.contains("b") {
+        let used = growth(m.available, m.total)
+        gauge(mut p, "mem", share(used, m.total), "${size(used)} / ${size(m.total)}  available ${size(m.available)}")
     }
-    put(mut p, left("cores", 6), .Title)
-    for c in r.cores { put(mut p, right(tenths(c), 6), tone_of(c)) }
-    end_line(mut p)
-    if !r.sensors.is_empty() {
-        put(mut p, left("temp", 6), .Title)
-        for s in r.sensors { put(mut p, "${s.name} ${tenths(s.milli / 100)}°C   ", .Plain) }
-        end_line(mut p)
+    if m.swap_total > 0 && !ui.hidden.contains("c") {
+        let used = growth(m.swap_free, m.swap_total)
+        gauge(mut p, "swap", share(used, m.swap_total), "${size(used)} / ${size(m.swap_total)}  in ${size(r.kernel.swap_in)}/s out ${size(r.kernel.swap_out)}/s")
     }
-
-    if p.max_rows == 0 || p.max_rows >= COMPACT_ROWS { draw_devices(mut p, r) }
-
-    heading(mut p, "    pid    cpu%     mem  thr  s  name")
-    let shown: u64 = 0
-    for t in r.tasks {
-        if shown < limit && !is_full(p) {
-            put(mut p, right("${t.pid}", 7), .Quiet)
-            put(mut p, right(tenths(t.cpu), 8), tone_of(t.cpu))
-            put(mut p, right(size(t.memory), 8), .Plain)
-            put(mut p, right("${t.threads}", 5), .Quiet)
-            put(mut p, "  ${t.state}  ", .Quiet)
-            put(mut p, t.name, .Plain)
-            end_line(mut p)
+    if !ui.hidden.contains("t") {
+        let shown: u64 = 0
+        for a in r.alerts {
+            if a.ended is .Some(_) { continue }
+            if p.live && shown >= std.num.max(1, p.max_rows / 10) { break }
+            put(mut p, "! ${level_word(a.level)}  ", level_tone(a.level))
+            line(mut p, "${a.subject}  ${a.value}  since ${a.began}", .Plain)
             shown += 1
         }
     }
 }
 
-priv fn percent(n: u64) -> f64 { n.to_f64() / 10.0 }
+priv fn maybe_size(v: Option<u64>) -> str {
+    if v is .Some(n) { return size(n) }
+    "-"
+}
+
+priv fn process_rows(mut p: Page, rows: Vec<Task>, mut ui: Screen) {
+    if ui.top == 0 || ui.hidden.contains("x") || is_full(p) { return }
+    let wide = p.cols >= 90
+    let medium = p.cols >= 59
+    let what = if ui.grouped { "count" } else { "pid" }
+    let sort = order_label(ui.order)
+    put(mut p, " ${right(what, 7)}   cpu%     mem", .Title)
+    if medium { put(mut p, "  user        thr s", .Title) }
+    if wide { put(mut p, "    time   read/s  write/s", .Title) }
+    let label = if ui.commands { "cmd" } else { "name" }
+    line(mut p, "  $label [$sort]", .Title)
+    if rows.is_empty() {
+        line(mut p, "  no matches", .Quiet)
+        return
+    }
+    let capacity = if p.live { growth(p.rows + 1, p.max_rows) } else { ui.top }
+    ui.page = std.num.max(1, std.num.min(capacity, ui.top))
+    ui.cursor = std.num.min(ui.cursor, rows.len() - 1)
+    let start = std.num.min(ui.cursor / ui.page * ui.page, growth(ui.page, rows.len()))
+    for i in start..std.num.min(rows.len(), start + ui.page) {
+        let t = rows[i].clone()
+        let chosen = p.live && ui.cursor == i
+        put(mut p, if chosen { ">" } else { " " }, .Title)
+        put(mut p, right("${t.pid}", 7), if chosen { .Title } else { .Quiet })
+        put(mut p, right(tenths(t.cpu), 7), tone_of(t.cpu))
+        put(mut p, right(size(t.memory), 8), .Plain)
+        if medium { put(mut p, "  ${left(t.user, 10)}${right("${t.threads}", 5)} ${t.state}", .Quiet) }
+        if wide { put(mut p, "${right("${t.seconds}s", 8)}${right(maybe_size(t.read), 9)}${right(maybe_size(t.write), 9)}", .Quiet) }
+        put(mut p, "  ", .Plain)
+        let title = if ui.commands && !t.command.is_empty() { t.command.clone() } else { t.name.clone() }
+        line(mut p, title, if chosen { .Title } else { .Plain })
+    }
+}
+
+priv fn draw(mut p: Page, r: Report, rows: Vec<Task>, mut ui: Screen) {
+    if ui.panel != "" && ui.panel != "filter" {
+        draw_panel(mut p, mut ui)
+    } else {
+        summary(mut p, r, ui)
+        draw_grid(mut p, r, mut ui)
+        process_rows(mut p, rows, mut ui)
+    }
+    draw_footer(mut p, ui)
+}

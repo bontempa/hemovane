@@ -1,4 +1,7 @@
-// The three facts hemovane needs from libc that Blood's standard library does not expose.
+// What hemovane needs from libc that Blood's standard library does not expose.
+#define _GNU_SOURCE
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -34,4 +37,19 @@ int32_t hemovane_fs_usage(const uint8_t *path, size_t path_len, uint64_t *out, s
     out[1] = (uint64_t)(st.f_blocks - st.f_bfree) * unit;
     out[2] = (uint64_t)st.f_bavail * unit;
     return 0;
+}
+// Pin the signal target before checking its start time. Never fall back to kill(pid).
+int32_t hemovane_pin(uint64_t pid) {
+    int fd = syscall(SYS_pidfd_open, pid, 0);
+    return fd < 0 ? -errno : fd;
+}
+
+void hemovane_release(int32_t fd) { close(fd); }
+
+int32_t hemovane_signal(int32_t fd, int32_t sig) {
+    return syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0) ? errno : 0;
+}
+
+int32_t hemovane_priority(uint64_t pid, int64_t nice) {
+    return setpriority(PRIO_PROCESS, (id_t)pid, (int)nice) ? errno : 0;
 }

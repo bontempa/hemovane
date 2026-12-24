@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Run from the built package. Only act on verified, disposable sleep children."""
+import fcntl
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+DUMPS = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+HOME, END = b'\x1b[H', b'\x1b[J'
+SGR = re.compile(rb'\x1b\[[0-9;]+m')
+
+
+class Terminal:
+    def __init__(self, width, height, *args, color=False):
+        self.fd, slave = pty.openpty()
+        self.orig = termios.tcgetattr(slave)
+        self.resize(width, height)
+        self.color = color
+        env = dict(os.environ, NO_COLOR='1')
+        if color:
+            env.pop('NO_COLOR', None)
+        def tty():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        self.proc = subprocess.Popen(['./hemovane', '--interval', '60', *args], stdin=slave,
+                                     stdout=slave, stderr=slave, env=env, preexec_fn=tty)
+        os.close(slave)
+
+    def resize(self, width, height):
+        self.width, self.height = width, height
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack('HHHH', height, width, 0, 0))
+
+    def frame(self, key=b'', expect=''):
+        if key:
+            os.write(self.fd, key)
+        raw = b''
+        until = time.monotonic() + 6
+        while END not in raw:
+            assert select.select([self.fd], [], [], max(0, until-time.monotonic()))[0], (key, raw)
+            raw += os.read(self.fd, 65536)
+        data = raw.split(HOME)[-1].split(END)[0]
+        if not self.color:
+            assert not SGR.search(data)
+        else:
+            assert SGR.search(data)
+        assert data.endswith(b'\x1b[K'), 'carriage return before ED would erase the footer'
+        clean = SGR.sub(b'', data).replace(b'\x1b[K', b'').replace(b'\r\n', b'\n').decode()
+        lines = clean.split('\n')
+        assert len(lines) == self.height, (key, len(lines), self.height, clean)
+        for line in lines:
+            assert len(line) < self.width and all(ord(c) >= 32 for c in line), repr(line)
+        assert expect in clean, (key, expect, clean)
+        return clean
+
+    def finish(self, stop):
+        if isinstance(stop, bytes):
+            os.write(self.fd, stop)
+        else:
+            self.proc.send_signal(stop)
+        assert self.proc.wait(timeout=5) == 0
+        assert termios.tcgetattr(self.fd) == self.orig
+        os.close(self.fd)
+
+
+def exercise(t):
+    for key, order in zip(b'cmpnuti', ['cpu','memory','pid','name','user','time','io']):
+        t.frame(bytes([key]), '[' + order + ']')
+    t.frame(b' ', 'paused')
+    t.frame(b' ')
+    t.frame(b'h', 'TERM')
+    t.frame(b'\x1b', 'cpu%')
+    t.frame(b'v', 'sections')
+    for c in b'abcdefghijklmnopqrstuvwx':
+        t.frame(bytes([c]), chr(c) + ' -')
+        t.frame(bytes([c]), chr(c) + ' +')
+    t.frame(b'\r', 'cpu%')
+    for key in b'1rbd[dfag':
+        t.frame(bytes([key]))
+    t.frame(b'\r', 'processes')
+    t.frame(b'\x1b')
+    for key in b'gaf]dbr1':
+        t.frame(bytes([key]))
+    for key in [b'\x1b[B', b'\x1b[A', b'\x1b[6~', b'\x1b[5~', b'\x1b[F', b'\x1bOH', b'\x1b[C', b'\x1b[D']:
+        t.frame(key, '>')
+    os.write(t.fd, b'\x1b')
+    time.sleep(.015)
+    os.write(t.fd, b'[')
+    time.sleep(.015)
+    t.frame(b'B', '>')
+    t.frame(b'\r', 'details')
+    t.frame(b'\x1b')
+    t.frame('/typé'.encode(), 'typé_')
+    t.frame(b'\x7f', 'typ_')
+    t.frame(b'\x15NO-MATCH-823967\r', 'no matches')
+    t.frame(b'\x1b', 'cpu%')
+
+
+def actions(tmp, ignore):
+    # Linux sets comm to the symlink basename on exec. Include an escape byte.
+    name = 'hv' + str(os.getpid()) + ('b' if ignore else 'a')
+    link = tmp / (name + '\x1bX')
+    link.symlink_to('/bin/sleep')
+    child = subprocess.Popen([str(link), '90'], preexec_fn=(lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN)) if ignore else None)
+    try:
+        t = Terminal(120, 40)
+        t.frame()
+        frame = t.frame(b' /' + name.upper().encode() + b'*\r', name+'?X')
+        def verify(data):
+            selected = re.search(r'^>\s*(\d+)\s', data, re.M)
+            assert child.poll() is None and selected and int(selected[1]) == child.pid, data
+        verify(frame)
+        nice = os.getpriority(os.PRIO_PROCESS, child.pid)
+        data = t.frame(b'-', 'nice ' + str(nice+1))
+        assert os.getpriority(os.PRIO_PROCESS, child.pid) == nice+1
+        verify(data)
+        data = t.frame(b'+')
+        assert 'Permission denied' in data or os.getpriority(os.PRIO_PROCESS, child.pid) == nice
+        verify(data)
+        t.frame(b'ky', 'Send TERM?')
+        verify(t.frame(b'n'))
+        confirm = t.frame(b'k', 'Send TERM?')
+        assert f'{child.pid}  {name}?X' in confirm and 'user ' in confirm
+        sent = t.frame(b'y', 'TERM sent')
+        if ignore:
+            time.sleep(1.1)
+            verify(sent)
+            confirm = t.frame(b'k', 'Send KILL?')
+            assert f'{child.pid}  {name}?X' in confirm
+            t.frame(b'y', 'KILL sent')
+        assert child.wait(timeout=3) == (-9 if ignore else -15)
+        t.finish(b'q')
+        print('sleep', child.pid, 'priority and exit', child.returncode)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
+if __name__ == '__main__':
+    for w, h, stop in [(200,60,b'q'), (120,40,b'\x03'), (80,24,signal.SIGTERM), (40,12,signal.SIGHUP)]:
+        term = Terminal(w, h, color=w == 200)
+        text = term.frame(expect='cpu%')
+        if DUMPS and w in (80,120):
+            (DUMPS/f'screen-{w}.txt').write_text(text+'\n')
+        if w == 120:
+            exercise(term)
+            for width, height in [(40,12), (80,24), (200,60), (120,40)]:
+                term.resize(width,height)
+                term.frame(expect='cpu%')
+        term.finish(stop)
+        print(w, h, 'restored', stop)
+    remote = Terminal(80, 24, '--connect', '127.0.0.1:61269')
+    remote.frame(expect='not answering')
+    remote.frame(b'k', 'not answering')
+    assert 'TERM' not in remote.frame(b'h', 'help')
+    remote.frame(b'\x1b')
+    remote.finish(b'\x1b')
+    with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as path:
+        actions(Path(path), False)
+        actions(Path(path), True)

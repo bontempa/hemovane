@@ -1,0 +1,264 @@
+/// Input state is independent of terminal read boundaries.
+namespace hemovane
+
+pub struct Screen {
+    pub order: Order = .Cpu
+    pub top: u64 = 15
+    pub remote: str = ""
+    pub stale: bool = false
+    pub panel: str = ""
+    pub hidden: str = ""
+    pub filter: str = ""
+    pub draft: str = ""
+    pub note: str = ""
+    pub paused: bool = false
+    pub totals: bool = false
+    pub bits: bool = false
+    pub disk: u64 = 0
+    pub free: bool = true
+    pub commands: bool = false
+    pub grouped: bool = false
+    pub cores: bool = false
+    pub cursor: u64 = 0
+    pub page: u64 = 1
+    pub offset: u64 = 0
+    pub section_end: u64 = 0
+    pub panel_offset: u64 = 0
+    pub quit: bool = false
+    pub rebuild: bool = false
+    pub detail: Option<Task> = .None
+    pub target: u64 = 0
+    pub started: u64 = 0
+    pub identity: str = ""
+    pub owner: str = ""
+    pub sent_at: u64 = 0
+}
+
+priv fn order_label(order: Order) -> str {
+    match order {
+        .Cpu => "cpu"
+        .Memory => "memory"
+        .Pid => "pid"
+        .Name => "name"
+        .User => "user"
+        .Time => "time"
+        .Io => "io"
+    }
+}
+
+/// CSI and SS3. Unknown sequences are consumed, never interpreted as commands.
+priv fn decode_key(mut pending: str, byte: u8) -> str {
+    if byte == 3 {
+        pending = ""
+        return "quit"
+    }
+    if byte == ESC {
+        pending = "esc"
+        return ""
+    }
+    let ch = std.text.from_scalar(byte.to_u32())
+    if pending == "esc" {
+        pending = ""
+        if ch == "[" || ch == "O" {
+            pending = ch.clone()
+            return ""
+        }
+        return "escape"
+    }
+    if !pending.is_empty() {
+        if byte >= 32 && byte < 64 && pending.len() < 24 {
+            pending.push(ch)
+            return ""
+        }
+        let seq = pending.clone()
+        pending = ""
+        if ch == "A" { return "up" }
+        if ch == "B" { return "down" }
+        if ch == "C" { return "right" }
+        if ch == "D" { return "left" }
+        if ch == "H" || (ch == "~" && (seq == "[1" || seq == "[7")) { return "home" }
+        if ch == "F" || (ch == "~" && (seq == "[4" || seq == "[8")) { return "end" }
+        if ch == "~" && seq == "[5" { return "prev" }
+        if ch == "~" && seq == "[6" { return "next" }
+        return ""
+    }
+    if byte == 13 || byte == 10 { return "enter" }
+    if byte == 127 || byte == 8 { return "backspace" }
+    if byte == 21 { return "clear" }
+    if byte >= 32 && byte < 127 { return ch }
+    ""
+}
+
+/// The terminal may split one typed Unicode character across several reads.
+priv fn input_key(mut pending: str, mut utf8: std.bytes.Bytes, byte: u8) -> str {
+    if byte < 128 {
+        utf8.clear()
+        return decode_key(mut pending, byte)
+    }
+    if byte >= 192 { utf8.clear() }
+    if byte < 192 && utf8.len() == 0 { return "" }
+    utf8.push_byte(byte)
+    let first = utf8.view_of()[0]
+    let need: u64 = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+    if utf8.len() < need { return "" }
+    let text = utf8.to_str() ?? ""
+    utf8.clear()
+    text
+}
+
+/// Plain filters are substrings; with stars the pattern describes the whole field.
+priv fn field_match(text: str, pattern: str) -> bool {
+    let s = std.text.lower(text)
+    if !pattern.contains("*") { return s.contains(pattern) }
+    let parts = std.text.split(pattern, "*")
+    let pos: u64 = 0
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part.is_empty() { continue }
+        if i == 0 && !s.starts_with(part) { return false }
+        if i + 1 == parts.len() { return s.ends_with(part) && pos + part.len() <= s.len() }
+        let at = std.text.find_from(s, part, pos) ?? s.len()
+        if at == s.len() { return false }
+        pos = at + part.len()
+    }
+    true
+}
+
+priv fn screen_rows(rows: Vec<Task>, ui: Screen) -> Vec<Task> {
+    let pattern = std.text.lower(ui.filter)
+    let out: Vec<Task> = []
+    for t in rows {
+        if pattern.is_empty() || field_match(t.name, pattern) || field_match(t.command, pattern) || field_match(t.user, pattern) {
+            out.push(t.clone())
+        }
+    }
+    if ui.grouped { out = screen_programs(out) }
+    sort_tasks(mut out, ui.order)
+    out
+}
+
+priv fn combined_rate(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) { if b is .Some(y) { return .Some(x + y) } }
+    .None
+}
+
+priv fn screen_programs(rows: Vec<Task>) -> Vec<Task> {
+    let index: Map<str, u64> = Map.new()
+    let out: Vec<Task> = []
+    for t in rows {
+        if index.lookup(t.name) is .Some(i) {
+            let row = out[i].clone()
+            row.pid += 1
+            row.threads += t.threads
+            row.cpu += t.cpu
+            row.seconds += t.seconds
+            row.memory += t.memory
+            row.virtual_memory += t.virtual_memory
+            row.read = combined_rate(row.read, t.read)
+            row.write = combined_rate(row.write, t.write)
+            if row.user != t.user { row.user = "multiple" }
+            out[i] = move row
+        } else {
+            index.insert(t.name.clone(), out.len())
+            let row = t.clone()
+            row.pid = 1
+            row.command = ""
+            row.state = "-"
+            out.push(move row)
+        }
+    }
+    out
+}
+
+const SECTION_KEYS: str = "abcdefghijklmnopqrstuvwx"
+
+priv fn keypress(mut ui: Screen, k: str, count: u64) {
+    if k.is_empty() { return }
+    ui.note = ""
+    if k == "quit" {
+        ui.quit = true
+        return
+    }
+    if k == "escape" {
+        if !ui.panel.is_empty() { ui.panel = "" }
+        else if !ui.filter.is_empty() {
+            ui.filter = ""
+            ui.rebuild = true
+            ui.cursor = 0
+        }
+        else { ui.quit = true }
+        return
+    }
+    if ui.panel == "filter" {
+        if k == "enter" {
+            ui.filter = ui.draft.clone()
+            ui.panel = ""
+            ui.rebuild = true
+            ui.cursor = 0
+        } else if k == "clear" { ui.draft = "" }
+        else if k == "backspace" && !ui.draft.is_empty() { ui.draft = ui.draft[0..std.text.floor_char_boundary(ui.draft, ui.draft.len() - 1)].clone() }
+        else if char_count(k) == 1 && ui.draft.len() < 128 { ui.draft.push(k) }
+        return
+    }
+    if ui.panel == "sections" && k.len() == 1 && SECTION_KEYS.contains(k) {
+        if ui.hidden.contains(k) { ui.hidden = ui.hidden.replace(k, "") } else { ui.hidden.push(k) }
+        ui.offset = 0
+        return
+    }
+    if !ui.panel.is_empty() {
+        if k == "down" || k == "next" { ui.panel_offset += 1 }
+        else if k == "up" || k == "prev" { ui.panel_offset = growth(1, ui.panel_offset) }
+        else { ui.panel = "" }
+        return
+    }
+    if k == "q" { ui.quit = true }
+    if k == " " { ui.paused = !ui.paused }
+    if k == "h" {
+        ui.panel = "help"
+        ui.panel_offset = 0
+    }
+    if k == "v" {
+        ui.panel = "sections"
+        ui.panel_offset = 0
+    }
+    if k == "/" {
+        ui.panel = "filter"
+        ui.draft = ui.filter.clone()
+    }
+    if k == "1" {
+        ui.cores = !ui.cores
+        ui.offset = 0
+    }
+    if k == "r" { ui.totals = !ui.totals }
+    if k == "b" { ui.bits = !ui.bits }
+    if k == "d" { ui.disk = (ui.disk + 1) % 3 }
+    if k == "f" { ui.free = !ui.free }
+    if k == "a" { ui.commands = !ui.commands }
+    if k == "g" {
+        ui.grouped = !ui.grouped
+        ui.rebuild = true
+    }
+    if k == "left" || k == "[" { ui.offset = growth(1, ui.offset) }
+    if k == "right" || k == "]" { ui.offset = std.num.min(ui.offset + 1, ui.section_end) }
+    if k == "up" { ui.cursor = growth(1, ui.cursor) }
+    if k == "down" { ui.cursor += 1 }
+    if k == "prev" { ui.cursor = growth(ui.page, ui.cursor) }
+    if k == "next" { ui.cursor += ui.page }
+    if k == "home" { ui.cursor = 0 }
+    if k == "end" { ui.cursor = count }
+    ui.cursor = std.num.min(ui.cursor, growth(1, count))
+    if k == "enter" && count > 0 && !ui.hidden.contains("x") {
+        ui.panel = "details"
+        ui.panel_offset = 0
+    }
+    let old = ui.order
+    if k == "c" { ui.order = .Cpu }
+    if k == "m" { ui.order = .Memory }
+    if k == "p" { ui.order = .Pid }
+    if k == "n" { ui.order = .Name }
+    if k == "u" { ui.order = .User }
+    if k == "t" { ui.order = .Time }
+    if k == "i" { ui.order = .Io }
+    if old != ui.order { ui.rebuild = true }
+    if ui.rebuild { ui.cursor = 0 }
+}

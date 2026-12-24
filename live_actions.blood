@@ -1,0 +1,92 @@
+/// Local actions are bound to the selected snapshot, not the cursor position.
+namespace hemovane
+
+priv fn action_error(code: i32) -> str {
+    if code == 1 || code == 13 { return "Permission denied (errno $code)" }
+    if code == 3 { return "Process exited" }
+    if code == 38 { return "Kernel lacks pidfd support" }
+    "System refused (errno $code)"
+}
+
+priv fn action_fields(text: str, pid: u64, started: u64) -> Vec<str> {
+    let end = std.text.rfind(text, ")") ?? 0
+    if end == 0 || !text.starts_with("$pid (") { return [] }
+    let fields = words(text[end + 1..].trim())
+    if fields.len() < 20 || (std.num.parse_u64(fields[19]) ?? 0) != started || started == 0 { return [] }
+    if fields[0] == "Z" || fields[0] == "X" { return [] }
+    fields
+}
+
+priv fn act(mut ui: Screen, action: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, Native } {
+    let pid = ui.target
+    if !ui.remote.is_empty() || ui.grouped { return "Read only" }
+    if pid <= 1 || pid == std.sys.Process.pid().to_u64() { return "Protected process" }
+    let fd = Native.pin(pid)
+    if fd < 0 { return action_error(-fd) }
+    defer Native.release(fd)
+    let f = action_fields(slurp("/proc/$pid/stat"), pid, ui.started)
+    if f.is_empty() { return "Process exited or identity changed" }
+    // Field 9 has PF_KTHREAD (0x00200000); fail closed if flags cannot be parsed.
+    let flags = std.num.parse_u64(f[6]) ?? 2097152
+    if flags / 2097152 % 2 != 0 { return "Protected kernel thread" }
+    if action == "+" || action == "-" {
+        let nice = std.num.parse_i64(f[16]) ?? 100
+        let next = if action == "+" { nice - 1 } else { nice + 1 }
+        if next < -20 || next > 19 { return "Priority limit reached" }
+        let code = Native.priority(pid, next)
+        if code != 0 { return action_error(code) }
+        return "PID $pid nice $next"
+    }
+    if action == "check" { return "" }
+    let code = Native.signal(fd, if action == "KILL" { 9 } else { 15 })
+    if code != 0 { return action_error(code) }
+    if action == "TERM" {
+        ui.sent_at = std.sys.Clock.now()
+        return "TERM sent to $pid; k again if still running"
+    }
+    ui.sent_at = 0
+    "KILL sent to $pid"
+}
+
+priv fn action_user(t: Task) -> str needs { std.sys.Fs } {
+    if !t.user.is_empty() { return t.user.clone() }
+    for line in std.text.split(slurp("/proc/${t.pid}/status"), "\n") {
+        if line.starts_with("Uid:") {
+            let fields = words(line)
+            if fields.len() > 1 { return "uid ${fields[1]}" }
+        }
+    }
+    "unknown user"
+}
+
+priv fn handle_key(mut ui: Screen, k: str, rows: Vec<Task>, starts: Map<u64, u64>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, Native } {
+    if k == "y" && (ui.panel == "TERM" || ui.panel == "KILL") {
+        let action = ui.panel.clone()
+        ui.panel = ""
+        let result = act(mut ui, action)
+        ui.note = result
+        return
+    }
+    if (k == "k" || k == "+" || k == "-") && ui.panel.is_empty() && ui.remote.is_empty() && !ui.grouped && !ui.hidden.contains("x") && ui.cursor < rows.len() && ui.top > 0 {
+        let t = rows[ui.cursor].clone()
+        let started = starts.lookup(t.pid) ?? 0
+        if ui.target != t.pid || ui.started != started { ui.sent_at = 0 }
+        ui.target = t.pid
+        ui.started = started
+        ui.owner = action_user(t)
+        ui.identity = "${t.pid}  ${t.name}"
+        let result = act(mut ui, if k == "k" { "check" } else { k.clone() })
+        ui.note = result
+        if ui.note.is_empty() {
+            if ui.sent_at == 0 { ui.panel = "TERM" }
+            else if std.sys.Clock.now() >= ui.sent_at + 1000000000 { ui.panel = "KILL" }
+            else { ui.note = "Waiting for TERM" }
+        }
+        return
+    }
+    keypress(mut ui, k, rows.len())
+    // A new sort on the next sample must not switch the open detail panel to another task.
+    if k == "enter" && ui.panel == "details" && ui.cursor < rows.len() {
+        ui.detail = .Some(rows[ui.cursor].clone())
+    } else if ui.panel != "details" { ui.detail = .None }
+}

@@ -1,7 +1,7 @@
-/// Command line and live screen.
+/// Command line and single-reading output.
 namespace hemovane
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.2.0"
 
 /// An argument hemovane does not understand.
 pub struct Usage { pub message: str }
@@ -16,7 +16,12 @@ priv fn help_text() -> str {
       --json            print one report as JSON and exit
       --interval SECS   seconds between readings, 1 to 3600 (default 2)
       --top N           process rows to show (default 15)
-      --sort KEY        cpu, memory or pid (default cpu)
+      --sort KEY        cpu, memory, pid, name, user, time or io (default cpu)
+      --config FILE     read settings from FILE
+      --password-file FILE  read name:password from FILE (never from the command line)
+      --show-commands   allow full command lines in public reports
+      --connect ADDRESS watch another hemovane (read only)
+      --export FILE     append readings as CSV (.csv) or JSON lines
       --serve           run the web page and API
       --bind ADDRESS    address to serve on (default 127.0.0.1)
       --port N          port to serve on (default 61209)
@@ -24,7 +29,7 @@ priv fn help_text() -> str {
       --version         print the version
       --help            print this help
 
-    live keys: c cpu, m memory, p pid, space pause, q quit
+    live keys: h help, v sections, / filter, arrows select, Enter details, space pause, q quit
 
     """
 }
@@ -38,7 +43,7 @@ priv fn count_arg(args: Vec<str>, i: u64, low: u64, high: u64) -> u64 fails { Us
 }
 
 priv fn text_arg(args: Vec<str>, i: u64) -> str fails { Usage } {
-    if i >= args.len() { fail Usage { message: "${args[i - 1]} needs a value" } }
+    if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { fail Usage { message: "${args[i - 1]} needs a value" } }
     args[i].clone()
 }
 
@@ -57,6 +62,21 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
             s.version = true
         } else if a == "--serve" {
             s.serve = true
+        } else if a == "--show-commands" {
+            s.show_commands = true
+        } else if a == "--config" {
+            i += 1
+            s.config = text_arg(args, i)?
+        } else if a == "--password-file" {
+            i += 1
+            s.password_file = text_arg(args, i)?
+        } else if a == "--export" {
+            i += 1
+            s.export = text_arg(args, i)?
+        } else if a == "--connect" {
+            i += 1
+            s.connect = text_arg(args, i)?
+            if s.connect.contains("@") { fail Usage { message: "use --password-file instead of credentials in --connect" } }
         } else if a == "--bind" {
             i += 1
             s.bind = text_arg(args, i)?
@@ -81,23 +101,47 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
                 s.order = .Memory
             } else if key == "pid" {
                 s.order = .Pid
+            } else if key == "name" {
+                s.order = .Name
+            } else if key == "user" {
+                s.order = .User
+            } else if key == "time" {
+                s.order = .Time
+            } else if key == "io" {
+                s.order = .Io
             } else {
-                fail Usage { message: "--sort takes cpu, memory or pid" }
+                fail Usage { message: "--sort takes cpu, memory, pid, name, user, time or io" }
             }
+        } else if a.starts_with("--password") {
+            fail Usage { message: "use --password-file FILE" }
         } else {
             fail Usage { message: "unknown option $a" }
         }
         i += 1
     }
+    if s.serve && !s.connect.is_empty() { fail Usage { message: "--serve and --connect cannot be combined" } }
     s
 }
 
 /// One report over a one-second window, printed and done.
-priv fn run_once(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, Native } fails { std.sys.IoError } {
+priv fn run_once(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, Native } fails { std.sys.IoError, Usage } {
+    if !s.connect.is_empty() {
+        let .Some(remote) = fetch_report(s) else { fail Usage { message: "remote not answering" } }
+        let copy = remote.clone()
+        sort_tasks(mut copy.tasks, s.order)
+        print_report(s, copy)?
+        return
+    }
+    let w = new_watcher(s)?
     let before = take_snapshot()
     std.sys.Clock.sleep(std.time.seconds(1))
     let after = take_snapshot()
     let r = compare(before, after, Native.page_size(), Native.clock_ticks(), s.order)
+    observe(mut w, mut r, wall_seconds())
+    print_report(s, r)?
+}
+
+priv fn print_report(s: Settings, r: Report) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     if s.json {
         let text = to_json(r, s.top)
         text.push("\n")
@@ -106,100 +150,9 @@ priv fn run_once(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, 
     }
     let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
     let p = new_page(100, color, false)
-    draw(mut p, r, s.top, "")
+    let ui = Screen { order: s.order, top: s.top, remote: s.connect.clone() }
+    draw(mut p, r, r.tasks, mut ui)
     let _ = std.sys.Stdio.write_out_or_broken_pipe(p.out.view_of())?
-}
-
-priv fn control(codes: str) needs { std.sys.Stdio } {
-    let b = std.bytes.Bytes.new()
-    b.push_byte(ESC)
-    b.push_str(codes)
-    let _ = try std.sys.Stdio.write_out(b.view_of())
-}
-
-/// Leaves the alternate screen, shows the cursor and restores the line discipline.
-priv fn leave_screen(tty: std.os.Fd, mode: std.sys.TtyMode) needs { std.sys.Tty, std.sys.Stdio } {
-    control("[?25h")
-    control("[?1049l")
-    let _ = try std.sys.Tty.restore(tty, mode)
-}
-
-priv fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } {
-    let _ = try std.sys.Poll.close(mut poll)
-}
-
-priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
-    let _ = try std.sys.Signals.close(move w)
-}
-
-priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError } {
-    let page = Native.page_size()
-    let hz = Native.clock_ticks()
-    let color = (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
-    let tty = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
-    defer std.sys.Fs.close_quiet(move tty)
-    // a kill or closed window must still put the terminal back
-    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
-    defer close_signals(move watcher)
-    let poll = std.sys.Poll.open()?
-    defer close_poll(mut poll)
-    std.sys.Poll.register(mut poll, tty.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
-        std.sys.Poll.register(mut poll, fd.raw_fd(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
-    }
-    let mode = std.sys.Tty.raw_mode(tty)?
-    defer leave_screen(tty, mode)
-    control("[?1049h")
-    control("[?25l")
-
-    let order = s.order
-    let paused = false
-    let events: Vec<std.sys.PollEvent> = []
-    let keys = std.bytes.Bytes.new()
-    let before = take_snapshot()
-    std.sys.Clock.sleep(std.time.millis(300))
-    let after = take_snapshot()
-    let due = std.sys.Clock.now() + s.interval * 1000000000
-    while true {
-        let r = compare(before, after, page, hz, order)
-        let window = std.sys.Tty.winsize(tty)?
-        let p = new_page(std.num.max(window.cols.to_u64(), 20), color, true)
-        p.max_rows = std.num.max(window.rows.to_u64(), 1)
-        draw(mut p, r, s.top, if paused { "paused" } else { "" })
-        // home, page, then clear whatever an earlier taller page left below
-        let frame = std.bytes.Bytes.new()
-        frame.push_byte(ESC)
-        frame.push_str("[H")
-        frame.push_bytes(p.out.view_of())
-        frame.push_byte(ESC)
-        frame.push_str("[J")
-        std.sys.Stdio.write_out(frame.view_of())?
-
-        let now = std.sys.Clock.now()
-        let left_ns = if due > now { due - now } else { 0 }
-        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(left_ns))?
-        for e in events {
-            if e.token.raw == 2 { return }
-            keys.clear()
-            if std.sys.Fs.read_some(tty, mut keys)? == 0 { return }
-            for i in 0..keys.len() {
-                let k = keys.view_of()[i]
-                // raw mode delivers ctrl-c as byte 3
-                if k == 'q' || k == 3 { return }
-                if k == 'c' { order = .Cpu }
-                if k == 'm' { order = .Memory }
-                if k == 'p' { order = .Pid }
-                if k == ' ' { paused = !paused }
-            }
-        }
-        if std.sys.Clock.now() >= due {
-            if !paused {
-                before = after.clone()
-                after = take_snapshot()
-            }
-            due = std.sys.Clock.now() + s.interval * 1000000000
-        }
-    }
 }
 
 /// Runs the command line and answers the exit status.
