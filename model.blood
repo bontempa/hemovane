@@ -67,6 +67,34 @@ pub struct Settings {
     pub completion: str = ""
     pub self_test: bool = false
     pub hash_password: bool = false
+    /// Run checks, alerts and exports without a screen.
+    pub quiet: bool = false
+    /// Open the page in the default browser once the server listens.
+    pub open_page: bool = false
+    pub no_docs: bool = false
+    pub no_history: bool = false
+    /// Name for `--connect`; its password is asked for on the terminal.
+    pub user: str = ""
+    /// Start the export file afresh instead of adding to it.
+    pub overwrite: bool = false
+    /// Programs that stay on top of the list, separated by commas.
+    pub focus: str = ""
+    pub hide_kernel: bool = false
+    pub commands: bool = false
+    /// What disk rows show: bytes, operations or latency.
+    pub disk_unit: str = "bytes"
+    pub free_space: bool = false
+    /// Processor use and load as a share of the whole machine rather than of one core.
+    pub whole: bool = false
+    pub mean_gpu: bool = false
+    /// Date and time pattern with `%` letters, or empty.
+    pub clock: str = ""
+    pub ascii: bool = false
+    pub no_bold: bool = false
+    pub no_cursor: bool = false
+    pub arrow_sort: bool = false
+    /// Measure how much hemovane's own memory grows, then exit.
+    pub memory_test: bool = false
 }
 
 /// Memory figures in bytes.
