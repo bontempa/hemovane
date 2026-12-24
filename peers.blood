@@ -1,16 +1,132 @@
-/// Other machines that run hemovane: listed in the settings file or found on the local network.
+/// Peer scheduling. Indices stay stable while an exchange is in flight.
 namespace hemovane
+
+pub struct PeerTarget {
+    pub row: Peer
+    pub host: str
+    pub port: u16
+    pub authority: str
+    pub path: str
+    pub token: str = ""
+    pub due: u64 = 0
+    pub delay: u64 = 1
+    pub busy: bool = false
+    pub expires: u64 = std.u64.MAX
+    pub glances: bool = false
+}
 
 pub struct PeersState {
     pub on: bool = false
+    pub interval: u64 = 10
+    pub targets: Vec<PeerTarget> = []
+    pub sockets: Vec<PeerSocket> = []
+    pub jobs: Vec<PeerJob> = []
+    pub cursor: u64 = 0
+    pub dns: Discovery = Discovery {}
 }
 
-priv fn open_peers(_c: Rules, _s: Settings) -> PeersState needs { std.sys.Fs, std.sys.Env } fails { Usage } { PeersState {} }
+priv fn peer_target(name: str, url: str, token: str, line: u64) -> PeerTarget fails { Usage } {
+    let .Some((host, port, authority, path)) = link_target(url) else { fail invalid_line(line, "expected a peer url starting with http:// or https://") }
+    if name.is_empty() || name.len() > 128 || name != link_plain(name, 128) || url.contains("?") { fail invalid_line(line, "bad peer name or url") }
+    let base = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
+    let prefix = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    PeerTarget { row: Peer { name: name.clone(), address: move base }, host: host.clone(), port: port, authority: authority.clone(), path: "$prefix/api/report", token: token.clone() }
+}
 
-priv fn step_peers(mut _x: PeersState, _tick: u64, _now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {}
+priv fn open_peers(c: Rules, s: Settings) -> PeersState needs { std.sys.Fs, std.sys.Env } fails { Usage } {
+    let targets: Vec<PeerTarget> = []
+    let interval: u64 = 10
+    let announce = false
+    let discover = false
+    for e in c.entries {
+        if e.section == "peers" && !e.key.is_empty() {
+            if e.key == "interval" { interval = link_number(e, 86400)? }
+            else if e.key == "discover" { discover = link_flag(e)? }
+            else if e.key == "announce" { announce = link_flag(e)? }
+            else { fail invalid_line(e.line, "unknown peers setting") }
+        }
+        if e.section != "peer" || !e.key.is_empty() { continue }
+        if targets.len() >= 64 { fail invalid_line(e.line, "at most 64 peers") }
+        let token = ""
+        let url = ""
+        let line = e.line
+        for item in entries_of(c, "peer", e.name) {
+            if item.key == "password_file" {
+                token = credentials(item.value) ?? fail invalid_line(item.line, "expected a private file with name:password")
+            } else if item.key == "url" { url = item.value.clone(); line = item.line }
+            else { fail invalid_line(item.line, "unknown peer setting") }
+        }
+        targets.push(peer_target(e.name, url, token, line)?)
+    }
+    announce = announce && s.serve && !s.bind.starts_with("127.") && !s.bind.contains(":")
+    let label = if announce { std.sys.Env.hostname() ?? "hemovane" } else { "" }
+    PeersState { on: announce || discover || !targets.is_empty(), interval: interval, targets: move targets, dns: Discovery { label: move label, announce: announce, discover: discover, bind: s.bind.clone(), port: s.port } }
+}
 
-priv fn fill_peers(_x: PeersState, mut _r: Report) {}
+priv fn peer_done(mut x: PeerTarget, tick: u64, interval: u64, result: Option<Peer>) {
+    x.busy = false
+    let row = Peer { name: x.row.name.clone(), address: x.row.address.clone(), state: "offline", found: x.row.found }
+    if result is .Some(data) {
+        if row.found && !data.name.is_empty() { row.name = data.name.clone() }
+        row.state = data.state.clone()
+        row.cpu = data.cpu
+        row.memory = data.memory
+        row.load = data.load.clone()
+        row.alerts = data.alerts
+        row.version = data.version.clone()
+    }
+    if row.state == "online" { x.delay = 1 }
+    x.due = tick + interval * x.delay * 1000000000
+    if row.state != "online" { x.delay = std.num.min(32, x.delay * 2) }
+    x.row = move row
+}
 
-priv fn wait_peers(_x: PeersState, _tick: u64) -> u64 { std.u64.MAX }
+priv fn step_peers(mut x: PeersState, tick: u64, _now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {
+    if !x.on { return }
+    let until = std.sys.Clock.now() + 3500000
+    discovery_step(mut x.dns, mut x.targets, tick)
+    poll_peer_jobs(mut x, tick)
+    let i: u64 = 0
+    while i < x.sockets.len() && std.sys.Clock.now() < until {
+        let index = x.sockets[i].index
+        if !peer_io(mut x.sockets[i], tick) { i += 1; continue }
+        let socket = x.sockets.remove(i) ?? break
+        let result: Option<Peer> = if socket.complete { peer_http(socket.raw.view_of()) } else { .None }
+        std.sys.Net.close_quiet(move socket.fd)
+        peer_done(mut x.targets[index], tick, x.interval, result)
+    }
+    let count = x.targets.len()
+    for _ in 0..count {
+        if x.sockets.len() + x.jobs.len() >= 4 || std.sys.Clock.now() >= until { break }
+        let index = x.cursor % count
+        x.cursor = (index + 1) % count
+        if x.targets[index].busy || x.targets[index].due > tick || x.targets[index].expires <= tick || x.targets[index].glances { continue }
+        x.targets[index].busy = true
+        if !peer_start(mut x, index, tick) { peer_done(mut x.targets[index], tick, x.interval, .None) }
+    }
+}
 
-pub fn close_peers(move _x: PeersState) needs { std.sys.Process, std.sys.Net } {}
+priv fn fill_peers(x: PeersState, mut r: Report) {
+    r.extras.peers.clear()
+    for p in x.targets { r.extras.peers.push(p.row.clone()) }
+}
+
+priv fn wait_peers(x: PeersState, tick: u64) -> u64 {
+    if !x.on { return std.u64.MAX }
+    let delay = discovery_wait(x.dns, tick)
+    let active = x.sockets.len() + x.jobs.len()
+    if active > 0 { delay = std.num.min(delay, 5000000) }
+    if active < 4 {
+        for p in x.targets {
+            if !p.busy && !p.glances && p.expires > tick { delay = std.num.min(delay, growth(tick, p.due)) }
+        }
+    }
+    delay
+}
+
+pub fn close_peers(move x: PeersState) needs { std.sys.Process, std.sys.Net } {
+    let PeersState { sockets, jobs, dns, .. } = move x
+    sockets.drain_with { move s => std.sys.Net.close_quiet(move s.fd) }
+    jobs.drain_with { move job => end_errand(move job.errand) }
+    discovery_close(move dns)
+}

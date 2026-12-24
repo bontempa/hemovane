@@ -1,20 +1,176 @@
 /// A short health report from a language model, only when asked for.
 namespace hemovane
 
-pub struct InsightState {
-    pub on: bool = false
+struct InsightOptions {
+    on: bool = false
+    report: Insight = Insight {}
+    provider: str = ""
+    url: str = ""
+    key: str = ""
+    interval: u64 = 60
+    tokens: u64 = 500
 }
 
-priv fn open_insight(_c: Rules, _s: Settings) -> InsightState needs { std.sys.Fs, std.sys.Env } fails { Usage } { InsightState {} }
+pub struct InsightState {
+    pub on: bool = false
+    pub report: Insight = Insight {}
+    pub provider: str = ""
+    pub url: str = ""
+    pub key: str = ""
+    pub interval: u64 = 60
+    pub tokens: u64 = 500
+    pub due: u64 = 0
+    pub jobs: Vec<Errand> = []
+    pub points: Vec<str> = []
+    pub facts: InsightFacts = InsightFacts {}
+}
 
-/// Asks for a report. False when one is being written or it is too soon.
-priv fn ask_insight(mut _x: InsightState, _tick: u64, _now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } { false }
+priv fn link_flag(e: Entry) -> bool fails { Usage } {
+    if e.value == "yes" { return true }
+    if e.value == "no" { return false }
+    fail invalid_line(e.line, "expected yes or no")
+}
 
-priv fn step_insight(mut _x: InsightState, _tick: u64, _now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {}
+priv fn link_number(e: Entry, cap: u64) -> u64 fails { Usage } {
+    let n = setting_num(e.value, e.line, cap)?
+    if n == 0 { fail invalid_line(e.line, "expected a positive number") }
+    n
+}
 
-/// Remembers what the next report needs and copies the latest one into the reading, after alerts.
-priv fn fill_insight(mut _x: InsightState, mut _r: Report, _now: u64) {}
+/// Use the same strict authority grammar for both clients. Never let curl interpret
+/// user information, multiple URLs, backslashes or an ambiguous port.
+priv fn link_target(url: str) -> Option<(str, u16, str, str)> {
+    if !url.starts_with("http://") && !url.starts_with("https://") { return .None }
+    if url.len() > 4096 { return .None }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b >= 127 || b == 34 || b == 92 || b == 35 { return .None }
+    }
+    let secure = url.starts_with("https://")
+    let rest = url[if secure { 8 } else { 7 }..].clone()
+    let cut = rest.find("/") ?? rest.len()
+    let authority = rest[0..cut].clone()
+    let .Some((host, port)) = remote_target("http://$authority") else { return .None }
+    if host.starts_with("-") { return .None }
+    let explicit = if authority.starts_with("[") { authority.contains("]:") } else { authority.contains(":") }
+    let actual: u16 = if explicit { port } else if secure { 443 } else { 80 }
+    .Some((host, actual, authority, rest[cut..].clone()))
+}
 
-priv fn wait_insight(_x: InsightState, _tick: u64) -> u64 { std.u64.MAX }
+priv fn open_insight(c: Rules, _s: Settings) -> InsightState needs { std.sys.Fs, std.sys.Env } fails { Usage } {
+    let x = InsightOptions {}
+    let section: u64 = 0
+    let url_line: u64 = 0
+    let interval_line: u64 = 0
+    for e in c.entries {
+        if e.section != "ai" { continue }
+        let v = e.value
+        if e.key.is_empty() { section = e.line; x.on = true }
+        else if e.key == "provider" {
+            if v != "ollama" && v != "openai" && v != "anthropic" { fail invalid_line(e.line, "expected openai, anthropic or ollama") }
+            x.provider = v.clone()
+        } else if e.key == "model" {
+            if v.len() > 256 || link_plain(v, 256) != v { fail invalid_line(e.line, "bad model name") }
+            x.report.model = v.clone()
+        } else if e.key == "url" { x.url = v.clone(); url_line = e.line }
+        else if e.key == "open" { x.report.open = link_flag(e)? }
+        else if e.key == "key_file" { x.key = secret_file(v) ?? fail invalid_line(e.line, "cannot read a private key file") }
+        else if e.key == "min_interval" { x.interval = setting_num(v, e.line, 86400)?; interval_line = e.line }
+        else if e.key == "max_tokens" { x.tokens = link_number(e, 65536)? }
+        else { fail invalid_line(e.line, "unknown ai setting") }
+    }
+    if !x.on { return InsightState {} }
+    if x.report.open && x.interval < 10 { fail invalid_line(interval_line, "min_interval must be at least 10 when open = yes") }
+    if x.provider.is_empty() || x.report.model.is_empty() { fail invalid_line(section, "ai needs provider and model") }
+    if x.provider == "ollama" && !x.key.is_empty() { fail invalid_line(section, "ollama needs no key") }
+    if x.url.is_empty() {
+        if x.provider != "ollama" && x.key.is_empty() { fail invalid_line(section, "this provider needs key_file") }
+        x.url = if x.provider == "ollama" { "http://127.0.0.1:11434" } else if x.provider == "openai" { "https://api.openai.com" } else { "https://api.anthropic.com" }
+    }
+    let .Some((host, _, _, path)) = link_target(x.url) else { fail invalid_line(url_line, "bad ai url") }
+    if !x.key.is_empty() && x.url.starts_with("http://") && host != "127.0.0.1" && host != "::1" && host != "localhost" {
+        fail invalid_line(url_line, "use https to send a key outside this machine")
+    }
+    if x.url.ends_with("/") { x.url = x.url[0..x.url.len() - 1].clone() }
+    if path == "" || path == "/" || path == "/v1" || path == "/v1/" {
+        if x.provider == "ollama" { x.url.push("/api/chat") }
+        else {
+            if !x.url.ends_with("/v1") { x.url.push("/v1") }
+            x.url.push(if x.provider == "openai" { "/chat/completions" } else { "/messages" })
+        }
+    }
+    InsightState { on: true, report: move x.report, provider: move x.provider, url: move x.url, key: move x.key, interval: x.interval, tokens: x.tokens }
+}
 
-pub fn close_insight(move _x: InsightState) needs { std.sys.Process } {}
+priv fn curl_line(key: str, value: str) -> str {
+    let escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
+    "$key = \"$escaped\"\n"
+}
+
+priv fn link_curl(url: str, lines: str, cap: u64, tick: u64, seconds: u64) -> Option<Errand> needs { std.sys.Process } {
+    let args: Vec<str> = ["curl", "-q", "-gs", "--noproxy", "*", "--proto", "=http,https", "--max-time", "$seconds", "--max-filesize", "$cap", "--write-out", "%{http_code}", "--config", "-"]
+    send_errand(args, "${curl_line("url", url)}$lines", cap + 3, tick, seconds)
+}
+
+priv fn insight_error(code: str) -> str {
+    if code == "401" || code == "403" { return "bad key" }
+    if code == "404" { return "unknown model or address" }
+    if code == "429" { return "too many requests" }
+    if code.starts_with("4") { return "request refused" }
+    if code.starts_with("5") { return "the service has a problem" }
+    "answer not understood"
+}
+
+priv fn ask_insight(mut x: InsightState, tick: u64, now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {
+    if !x.on || x.points.is_empty() || tick < x.due || !x.jobs.is_empty() { return false }
+    x.due = tick + x.interval * 1000000000
+    x.report = Insight { state: "writing", model: x.report.model.clone(), open: x.report.open, next_at: now + x.interval }
+    let lines = curl_line("header", "Content-Type: application/json")
+    if x.provider == "anthropic" {
+        lines.push(curl_line("header", "anthropic-version: 2026-10-21"))
+        if !x.key.is_empty() { lines.push(curl_line("header", "x-api-key: ${x.key}")) }
+    } else if !x.key.is_empty() { lines.push(curl_line("header", "Authorization: Bearer ${x.key}")) }
+    lines.push(curl_line("data-binary", insight_body(x)))
+    match link_curl(x.url, lines, 262144, tick, 60) {
+        .Some(e) => x.jobs.push_linear(move e)
+        .None => { x.report.state = "failed"; x.report.error = "curl is not installed" }
+    }
+    true
+}
+
+priv fn step_insight(mut x: InsightState, tick: u64, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {
+    if x.jobs.is_empty() { return }
+    let .Some(result) = poll_errand(mut x.jobs[0], tick) else { return }
+    let job = x.jobs.remove(0) ?? return
+    end_errand(move job)
+    x.report.state = "failed"
+    x.report.error = "answer not understood"
+    if result.code == 28 || result.code == 124 { x.report.error = "no answer in time"; return }
+    if result.code == 127 { x.report.error = "curl is not installed"; return }
+    if result.code != 0 || result.text.len() < 3 { return }
+    let end = result.text.len() - 3
+    let code = result.text[end..].clone()
+    if code != "200" { x.report.error = insight_error(code); return }
+    let answer = insight_decode(x.provider, result.text[0..end].clone()) ?? return
+    if answer.trim().is_empty() { x.report.error = "answer cut short; raise max_tokens"; return }
+    if !x.key.is_empty() && answer.contains(x.key) { return }
+    insight_accept(mut x.report, answer, now)
+}
+
+priv fn fill_insight(mut x: InsightState, mut r: Report, now: u64) {
+    if !x.on { return }
+    if x.points.len() == 120 { let _ = x.points.remove(0) ?? "" }
+    x.points.push(insight_point(r, now))
+    x.facts = insight_facts(r)
+    r.extras.insight = .Some(x.report.clone())
+}
+
+priv fn wait_insight(x: InsightState, tick: u64) -> u64 {
+    if x.jobs.is_empty() { return std.u64.MAX }
+    std.num.min(100000000, growth(tick, x.jobs[0].deadline))
+}
+
+pub fn close_insight(move x: InsightState) needs { std.sys.Process } {
+    let InsightState { jobs, .. } = move x
+    jobs.drain_with { move e => end_errand(move e) }
+}
