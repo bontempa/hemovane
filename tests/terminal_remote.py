@@ -20,7 +20,8 @@ def test_clients(tmp):
     config.touch()
     auth = tmp / 'access'
     auth.touch(mode=0o600)
-    auth.write_text('reader:' + secrets.token_hex(16) + '\n')
+    password = secrets.token_hex(16)
+    auth.write_text('reader:' + password + '\n')
     address = 'http://127.0.0.1:61366'
     client = ['--connect', address, '--password-file', str(auth)]
     server = subprocess.Popen([BINARY, '--serve', '--config', config, '--bind', '127.0.0.1',
@@ -39,7 +40,13 @@ def test_clients(tmp):
         assert 'TERM' not in t.frame(b'h', 'help')
         t.frame(b'\x1b')
         t.finish(b'q')
-        print('loopback: password file, JSON lines, read-only live client')
+        prompt = Terminal(120, 40, '--connect', address, '--user', 'reader')
+        assert select.select([prompt.fd], [], [], 6)[0]
+        assert b'Password' in os.read(prompt.fd, 2048)
+        os.write(prompt.fd, password.encode() + b'\r')
+        assert password not in prompt.frame(expect='remote')
+        prompt.finish(b'q')
+        print('loopback: prompted user, password file, JSON lines, read-only live client')
         if '--peers' in sys.argv:
             peers = tmp / 'peers.conf'
             peers.write_text(f'[peer example]\nurl = {address}\npassword_file = {auth}\n')

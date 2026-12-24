@@ -1,5 +1,4 @@
-/// Select data from the same objects the dashboard reads. Keep each list in
-/// a single CSV cell so a new interface cannot change the column count.
+/// A CSV stream remembers the first header even as devices change.
 namespace hemovane
 
 priv fn line_keys(s: Settings) -> Vec<str> fails { Usage } {
@@ -51,12 +50,13 @@ priv fn terminal_reading(src: Served, group: str) -> Option<str> {
     if reading(src, group) is .Some(body) { return .Some(body.clone()) }
     let x = src.report.extras
     let available = (group == "vms" && x.vms is .Some(_)) || (group == "cloud" && x.cloud is .Some(_)) ||
-        (group == "npus" && !x.npus.is_empty()) || (group == "video_engines" && !x.video.is_empty()) ||
+        (group == "npu" && !x.npus.is_empty()) || (group == "mpp" && !x.video.is_empty()) ||
         (group == "public_ip" && x.public_ip is .Some(_)) || (group == "peers" && !x.peers.is_empty()) ||
-        (group == "insight" && x.insight is .Some(_)) || (group == "exports" && !x.outlets.is_empty())
+        (group == "insight" && x.insight is .Some(_)) || (group == "export" && !x.outlets.is_empty())
     if !available { return .None }
     let text = report_json(src.report, 0, false)
-    let row = std.json.Cursor.new(text).field(group) ?? return .None
+    let name = if group == "npu" { "npus" } else if group == "mpp" { "video_engines" } else if group == "export" { "exports" } else { group.clone() }
+    let row = std.json.Cursor.new(text).field(name) ?? return .None
     .Some(std.text.from_utf8_lossy(row.raw() ?? return .None))
 }
 
@@ -79,6 +79,9 @@ priv fn selected_value(src: Served, key: str, strict: bool) -> str fails { Usage
     if group == "fs" && field == "total" { field = "size" }
     if group == "fs" && field == "available" { field = "free" }
     if (try item_value(body, item, field)) is .Ok(value) { return value.clone() }
+    if body.starts_with("[") || (try std.json.Cursor.new(body).field("data")).is_ok() {
+        if (try named_record(body, key[cut + 1..].clone())) is .Ok(value) { return value.clone() }
+    }
     if !strict && !item.is_empty() && (try api_field(body, field)).is_ok() { return "null" }
     fail Usage { message: "unknown field '$key'" }
 }
@@ -98,28 +101,139 @@ priv fn scalar_text(raw: str) -> str {
     out
 }
 
-priv fn line_output(s: Settings, src: Served, first: bool) -> str fails { Usage } {
-    let keys = line_keys(s)?
-    let head = ""
-    let out = ""
-    let json = !s.lines_json.is_empty()
-    let csv = !s.lines_csv.is_empty()
-    if json { out.push("{") }
-    for i in 0..keys.len() {
-        let key = keys[i].clone()
-        let raw = selected_value(src, key, false)?
-        if i > 0 && (json || csv) { out.push(",") }
-        if json { out.push("${std.json.encode(key)}:$raw") }
-        else if csv {
-            if first {
-                if i > 0 { head.push(",") }
-                head.push(csv_value(key))
-            }
-            out.push(csv_value(scalar_text(raw)))
-        } else { out.push("$key  ${scalar_text(raw)}\n") }
+pub struct Values {
+    pub keys: Vec<str> = []
+    pub cells: Map<str, str> = Map.new()
+}
+
+priv fn add_cell(mut data: Values, key: str, raw: str) {
+    if data.cells.lookup(key) is .None { data.keys.push(key.clone()) }
+    data.cells.insert(key.clone(), if raw == "null" { "" } else { scalar_text(raw) })
+}
+
+priv fn flatten(mut data: Values, key: str, c: std.json.Cursor) fails { std.json.Bad } {
+    let row = c
+    if c.kind()? is .Object {
+        while row.next_field()? is .Some(member) {
+            let field = std.text.from_utf8_lossy(member.key_raw)
+            flatten(mut data, "$key.$field", member.value)?
+        }
+    } else if c.kind()? is .Array {
+        let i: u64 = 0
+        while row.next_elem()? is .Some(v) {
+            flatten(mut data, "$key.$i", v)?
+            i += 1
+        }
+    } else { add_cell(mut data, key, std.text.from_utf8_lossy(c.raw()?)) }
+}
+
+priv fn row_name(c: std.json.Cursor, index: u64) -> str fails { std.json.Bad } {
+    for n in ["interface_name", "mnt_point", "pid", "name", "disk_name", "path", "label", "gpu_id", "subject", "cpu_number", "indice", "ssid"] {
+        if c.get_field(n)? is .Some(value) { return scalar_text(std.text.from_utf8_lossy(value.raw()?)) }
     }
-    if json { out.push("}\n") }
-    if csv { out.push("\n") }
-    if !head.is_empty() { return "$head\n$out" }
+    "$index"
+}
+
+priv fn named_record(body: str, item: str) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let rows = if root.kind()? is .Array { root } else { root.field("data")? }
+    let i: u64 = 0
+    while rows.next_elem()? is .Some(row) {
+        if row_name(row, i)? == item { return std.text.from_utf8_lossy(row.raw()?) }
+        i += 1
+    }
+    fail invalid_report()
+}
+
+priv fn expand_rows(mut data: Values, body: str, key: str, csv: bool) fails { std.json.Bad, Usage } {
+    let root = std.json.Cursor.new(body)
+    let cut = key.find(".") ?? key.len()
+    let group = key[0..cut].clone()
+    let item = if cut == key.len() { "" } else { key[cut + 1..].clone() }
+    let rows = if root.kind()? is .Array { root } else { root.field("data")? }
+    let i: u64 = 0
+    while rows.next_elem()? is .Some(row) {
+        let id = row_name(row, i)?
+        if item == id {
+            flatten(mut data, key, row)?
+            return
+        }
+        if item.is_empty() {
+            if csv && i > 0 { fail Usage { message: "$group has several rows; name an item such as $group.$id" } }
+            if csv { flatten(mut data, group, row)? }
+            else { flatten(mut data, "$group.$id", row)? }
+        }
+        i += 1
+    }
+}
+
+priv fn expand_key(mut data: Values, src: Served, key: str, csv: bool, first: bool) fails { Usage } {
+    let cut = key.find(".") ?? key.len()
+    let group = canonical(key[0..cut].clone())
+    if key == "host" { add_cell(mut data, key, std.json.encode(src.host)); return }
+    let .Some(body) = terminal_reading(src, group) else {
+        if first { add_cell(mut data, key, "null") }
+        return
+    }
+    let root = std.json.Cursor.new(body)
+    let collection = body.starts_with("[") || (try root.field("data")).is_ok()
+    if collection {
+        let before = data.keys.len()
+        try { expand_rows(mut data, body, key, csv)? } catch {
+            std.json.Bad { .. } => fail Usage { message: "cannot read $key" }
+            _ => ?
+        }
+        if data.keys.len() > before || cut == key.len() { return }
+        if !first && (std.text.rfind(key, ".") ?? cut) == cut { return }
+    } else if cut == key.len() {
+        flatten(mut data, key, root) ?? fail Usage { message: "cannot read $key" }
+        return
+    }
+    let raw = selected_value(src, key, false) ?? {
+        if !first && collection { return }
+        fail Usage { message: "unknown item or field '$key'" }
+    }
+    if raw.starts_with("[") && csv { fail Usage { message: "name an item in $key, for example network.eth0.in" } }
+    flatten(mut data, key, std.json.Cursor.new(raw)) ?? fail Usage { message: "cannot read $key" }
+}
+
+priv fn line_output(s: Settings, src: Served, mut columns: Vec<str>) -> str fails { Usage } {
+    let keys = line_keys(s)?
+    let out = ""
+    if !s.lines_json.is_empty() {
+        out.push("{")
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            let raw = selected_value(src, key, false)?
+            if i > 0 { out.push(",") }
+            out.push("${std.json.encode(key)}:$raw")
+        }
+        out.push("}\n")
+        return out
+    }
+    let csv = !s.lines_csv.is_empty()
+    let data = Values {}
+    for key in keys { expand_key(mut data, src, key, csv, columns.is_empty())? }
+    if !csv {
+        for key in data.keys {
+            let value = data.cells.lookup(key) ?? ""
+            out.push("$key  $value\n")
+        }
+        return out
+    }
+    if columns.is_empty() {
+        if data.keys.is_empty() { fail Usage { message: "no columns available for CSV" } }
+        columns = data.keys.clone()
+        for i in 0..columns.len() {
+            if i > 0 { out.push(",") }
+            out.push(csv_value(columns[i]))
+        }
+        out.push("\n")
+    }
+    for i in 0..columns.len() {
+        if i > 0 { out.push(",") }
+        out.push(csv_value(data.cells.lookup(columns[i]) ?? ""))
+    }
+    out.push("\n")
     out
 }

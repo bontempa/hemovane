@@ -12,19 +12,22 @@ priv fn help_lines(ui: Screen) -> Vec<str> {
         "d disk bytes/ops/wait   f free/used"
         "a full command   space pause   q quit"
     ]
-    if ui.remote.is_empty() && !ui.grouped {
+    if ui.remote.is_empty() && !ui.grouped && !ui.browse && !ui.no_cursor {
         lines.push("k TERM (confirm), again for KILL")
         lines.push("+ raise priority   - lower priority")
     }
+    lines.push("s next sort   0 whole CPU   N clock")
+    lines.push("/expr/ regex    M reset filter range")
+    lines.push("* pinned program   F4 edit filter")
     lines.push("A automatic sort   o sort by core")
     lines.push("K kernel threads (local)   E clear")
     lines.push("2 top only   6 mean GPU   F °C/°F")
     lines.push("T combine in/out   U totals (or r)")
-    lines.push("Left Right scroll views or command")
+    lines.push(if ui.arrow_sort { "Left Right change sort" } else { "Left Right scroll views or command" })
     lines.push("< > scroll command   F4 filter")
     lines.push("H health report   Ctrl-R/F5 refresh")
     lines.push("h help   Esc back/clear   Ctrl-C quit")
-    lines.push("Panels: Up/Down scroll, Esc close")
+    lines.push("Panels: arrows PgUp PgDn Home End Esc")
     lines.push("Filter: Backspace edit, Enter apply")
     lines.push("Browse: 1 name  2 state  3 online")
     lines.push("Up/Down pick, Enter open, q return")
@@ -84,6 +87,7 @@ priv fn draw_panel(mut p: Page, mut ui: Screen) {
         else if ui.detail is .Some(t) { detail_lines(t, ui.grouped, p.cols) }
         else { ["process exited"] }
     let room = growth(2, p.max_rows)
+    ui.panel_page = std.num.max(1, room)
     ui.panel_offset = std.num.min(ui.panel_offset, growth(room, lines.len()))
     for i in ui.panel_offset..std.num.min(lines.len(), ui.panel_offset + room) { line(mut p, lines[i], .Plain) }
 }

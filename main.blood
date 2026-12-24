@@ -12,15 +12,16 @@ priv fn hash_password() fails { Usage } {
 }
 
 /// Read once unless a line mode asks for a stream.
-priv fn run_once(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, Native } fails { std.sys.IoError, Usage } {
+priv fn run_once(s: Settings, login: str, core: bool) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, Native } fails { std.sys.IoError, Usage } {
     let warned = false
     let beats: u64 = 0
+    let columns: Vec<str> = []
     if !s.connect.is_empty() {
         while true {
-            let .Some(remote) = next_remote(s) else { fail Usage { message: "remote not answering" } }
+            let .Some(remote) = next_remote(s, login) else { fail Usage { message: "remote not answering" } }
             let copy = remote.clone()
             sort_tasks(mut copy.tasks, s.order)
-            if !finish_beat(s, copy, Rules {}, mut warned, beats)? { return }
+            if !finish_beat(s, copy, Rules {}, mut warned, beats, mut columns, core)? { return }
             beats += 1
             std.sys.Clock.sleep(std.time.seconds(s.interval.to_i64()))
         }
@@ -30,6 +31,9 @@ priv fn run_once(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Rand
     let engines = open_engines()
     defer close_engines(move engines)
     let before = take_snapshot(mut engines, s.skip)
+    let phase = if s.stop_after == 0 { 60u64 } else { s.stop_after }
+    let warm = std.sys.Clock.now() + phase * 1000000000
+    let baseline: Option<u64> = .None
     let due = std.sys.Clock.now() + 1000000000
     while true {
         let now = std.sys.Clock.now()
@@ -42,19 +46,43 @@ priv fn run_once(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Rand
         let after = take_snapshot(mut engines, s.skip)
         let r = compare(before, after, Native.page_size(), Native.clock_ticks(), s.order)
         observe(mut w, mut r, wall_seconds())
-        if !finish_beat(s, r, w.rules, mut warned, beats)? { return }
+        if s.hide_kernel {
+            let ids: Map<u64, bool> = Map.new()
+            for task in after.processes { if task.kernel_thread { ids.insert(task.pid, true) } }
+            let visible: Vec<Task> = []
+            for task in r.tasks { if !(ids.lookup(task.pid) ?? false) { visible.push(task.clone()) } }
+            r.tasks = move visible
+        }
+        if s.memory_test {
+            if now >= warm {
+                let rss = own_resident(r, std.sys.Process.pid().to_u64()) ?? fail Usage { message: "cannot measure resident memory on this system" }
+                if baseline is .Some(start) {
+                    if now >= warm + phase * 1000000000 {
+                        let change = rss.to_i64() - start.to_i64()
+                        std.sys.Stdio.write_out("Resident memory: $start to $rss bytes; growth $change bytes in $phase s\n")?
+                        return
+                    }
+                } else { baseline = .Some(rss) }
+            }
+        } else if !finish_beat(s, r, w.rules, mut warned, beats, mut columns, core)? { return }
         beats += 1
         before = move after
-        let step = s.interval * 1000000000
+        let step = if s.memory_test { 1000000000u64 } else { s.interval * 1000000000 }
         due += ((std.sys.Clock.now() - due) / step + 1) * step
     }
 }
 
+priv fn own_resident(r: Report, pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    if resident_bytes(slurp("/proc/self/status")) is .Some(n) { return .Some(n) }
+    for t in r.tasks { if t.pid == pid { return .Some(t.memory) } }
+    .None
+}
+
 /// Only the one-shot child may call the synchronous resolver. A stream uses
 /// the same bounded job as the live screen, even for its first reading.
-priv fn next_remote(s: Settings) -> Option<Report> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
-    if !streaming(s) { return fetch_report(s) }
-    let made = remote_job(s.connect, s.password_file, std.sys.Clock.now())
+priv fn next_remote(s: Settings, login: str) -> Option<Report> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if !streaming(s) && login.is_empty() { return fetch_report(s) }
+    let made = remote_job(s.connect, s.password_file, login, std.sys.Clock.now())
     match move made {
         .None => .None
         .Some(job) => {
@@ -68,28 +96,44 @@ priv fn next_remote(s: Settings) -> Option<Report> needs { std.sys.Process, std.
     }
 }
 
-priv fn finish_beat(s: Settings, r: Report, rules: Rules, mut warned: bool, beats: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage } {
+priv fn finish_beat(s: Settings, r: Report, rules: Rules, mut warned: bool, beats: u64, mut columns: Vec<str>, core: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty } fails { std.sys.IoError, Usage } {
     let now = wall_seconds()
     if s.self_test {
         std.sys.Stdio.write_out(diagnostic(line_source(r, now)))?
         return false
     }
     export_report(s.export, r, now, mut warned)
+    if s.quiet { return beats + 1 != s.stop_after }
     if streaming(s) {
-        let text = line_output(s, line_source(r, now), beats == 0)?
+        let text = line_output(s, line_source(r, now), mut columns)?
         let open = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text))?
         return open && beats + 1 != s.stop_after
     }
     if s.json || !s.template.is_empty() {
-        let text = if s.json { to_json(r, s.top) } else { fill_template(template_text(s.template)?, line_source(r, now), s.skip)? }
+        let text = ""
+        if s.json && core {
+            let ordered = r.clone()
+            ordered.tasks.sort_by { a, b => a.core.cmp(b.core) }
+            text = to_json(ordered, s.top)
+        } else if s.json { text = to_json(r, s.top) }
+        else { text = fill_template(template_text(s.template)?, line_source(r, now), s.skip)? }
         if !text.ends_with("\n") { text.push("\n") }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text))?
         return false
     }
-    let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") is .None)
+    let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
     let p = new_page(100, color, false)
+    p.ascii = s.ascii
+    p.no_bold = s.no_bold
+    if s.fetch && std.sys.Stdio.is_tty(1) {
+        if (try std.sys.Fs.open("/dev/tty", .Read)) is .Ok(tty) {
+            defer std.sys.Fs.close_quiet(move tty)
+            if (try std.sys.Tty.winsize(tty)) is .Ok(win) { p.cols = std.num.max(1, win.cols.to_u64()); p.vane = p.cols >= 80 }
+        }
+    }
     let ui = initial_screen(s)
     ui.now = now
+    ui.by_core = core
     if s.fetch { fetch_page(mut p, r, rules, s) }
     else { draw(mut p, r, screen_rows(r.tasks, ui), mut ui) }
     let _ = std.sys.Stdio.write_out_or_broken_pipe(p.out.view_of())?
@@ -100,9 +144,21 @@ priv fn finish_beat(s: Settings, r: Report, rules: Rules, mut warned: bool, beat
 priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native, Tls } {
     try {
         if check_helper(std.os.args()) is .Some(status) { return status }
-        let s = parse_args(std.os.args())?
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "--terminal-login" { return terminal_login(args[1])? }
+        let s = parse_args(args)?
+        let core = core_sort(args)
+        let login = ""
+        if !s.help && !s.version && !s.user.is_empty() {
+            let password = read_hidden("Password: ")?
+            login = "${s.user}:$password"
+            if basic_token(login) is .None { fail Usage { message: "invalid user or password" } }
+        }
+        if s.overwrite && !s.help && !s.version && !s.list && !s.hash_password && s.completion.is_empty() {
+            std.sys.Fs.write_atomic(s.export, std.bytes.of_str(""))?
+        }
         if s.help {
-            std.sys.Stdio.write_out(help_text())?
+            std.sys.Stdio.write_out(if args.contains("all") { full_help() } else { help_text() })?
         } else if s.version {
             std.sys.Stdio.write_out("hemovane $VERSION\n")?
         } else if s.list {
@@ -113,11 +169,11 @@ priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sy
             hash_password()?
         } else if s.serve {
             run_server(s)?
-        } else if s.once || s.json || s.fetch || s.self_test || streaming(s) || !std.sys.Stdio.is_tty(1) {
+        } else if s.quiet || s.memory_test || s.once || s.json || s.fetch || s.self_test || streaming(s) || !std.sys.Stdio.is_tty(1) {
             std.sys.Process.ignore_sigpipe()
-            run_once(s)?
+            run_once(s, login, core)?
         } else {
-            run_live(s)?
+            run_live(s, login, core)?
         }
         0
     } catch {
@@ -134,4 +190,47 @@ priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sy
 
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals } {
     provide { Native, Tls, std.os.Libc } { run() }
+}
+/// SERVER INTEGRATION: remove this stand-in when auth supplies read_hidden.
+priv fn read_hidden(prompt: str) -> str needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError, Usage } {
+    let tty = std.sys.Fs.open("/dev/tty", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move tty)
+    let mode = std.sys.Tty.raw_mode(tty)?
+    defer { let _ = try std.sys.Tty.restore(tty, mode) }
+    std.sys.Fs.write_all(tty, std.bytes.of_str(prompt))?
+    let bytes = std.bytes.Bytes.new()
+    let password = ""
+    let pending = ""
+    let utf8 = std.bytes.Bytes.new()
+    while true {
+        bytes.clear()
+        if std.sys.Fs.read_some(tty, mut bytes)? == 0 { fail Usage { message: "password cancelled" } }
+        for i in 0..bytes.len() {
+            let key = input_key(mut pending, mut utf8, bytes.view_of()[i])
+            if key == "enter" { std.sys.Fs.write_all(tty, std.bytes.of_str("\r\n"))?; return password }
+            if key == "quit" || password.len() > 1024 { fail Usage { message: "password cancelled" } }
+            if key == "backspace" && !password.is_empty() { password = password[0..std.text.floor_char_boundary(password, password.len() - 1)].clone() }
+            else if char_count(key) == 1 { password.push(key) }
+        }
+    }
+    password
+}
+
+/// The parent sends the login via a pipe, never in argv or the environment.
+priv fn terminal_login(address: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(1024)?
+    let text = bytes.to_str() ?? return 2
+    let .Some(token) = basic_token(text) else { return 2 }
+    let .Some((host, port)) = remote_target(address) else { return 2 }
+    let ips: Vec<str> = [host.clone()]
+    if (try std.sys.SocketAddr.parse_ip(host, port)).is_err() { ips = std.sys.Dns.resolve(host) ?? return 1 }
+    let until = std.sys.Clock.now() + 2000000000
+    for ip in ips {
+        let addr = std.sys.SocketAddr.parse_ip(ip, port) ?? continue
+        if remote_exchange(addr, token, until)? is .Some(report) {
+            std.sys.Stdio.write_out(to_json(report, 100000))?
+            return 0
+        }
+    }
+    1
 }

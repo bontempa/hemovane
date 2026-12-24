@@ -38,17 +38,86 @@ priv fn fetch_meter(mut p: Page, rules: Rules, key: str, label: str, amount: u64
     line(mut p, detail, .Plain)
 }
 
-priv fn fetch_page(mut p: Page, r: Report, rules: Rules, s: Settings) {
+/// The report carries addresses but not link names. Match against the local
+/// route and IPv6 tables when available. Never consult them for remote hosts.
+priv fn address_link(address: str, routes: str, ipv6: str) -> str {
+    if address.contains(":") {
+        for row in ipv6.lines() {
+            let fields = words(row)
+            if fields.len() != 6 || fields[0].len() != 32 { continue }
+            let hex = fields[0]
+            let expanded = ""
+            for i in 0..8 {
+                if i != 0 { expanded.push(":") }
+                expanded.push(hex[i * 4..i * 4 + 4])
+            }
+            let ip = std.sys.Ipv6Addr.parse(expanded) ?? continue
+            if ip.text() == address { return fields[5].clone() }
+        }
+        return "unknown"
+    }
+    let ip = std.sys.Ipv4Addr.parse(address) ?? return "unknown"
+    let octets = ip.octets()
+    let addr = std.sys.Ipv4Addr.from_octets([octets[3], octets[2], octets[1], octets[0]]).bits().to_u64()
+    for row in routes.lines() {
+        let fields = words(row)
+        if fields.len() < 8 { continue }
+        let mask = std.num.parse_u64_radix(fields[7], 16) ?? continue
+        let dest = std.num.parse_u64_radix(fields[1], 16) ?? continue
+        if mask != 0 && (addr & mask) == dest { return fields[0].clone() }
+    }
+    "unknown"
+}
+
+priv fn fetch_addresses(addresses: Vec<str>, routes: str, ipv6: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    for addr in addresses {
+        let ip = std.text.lower(addr)
+        if ip.starts_with("169.254.") || ip.starts_with("127.") || ip == "::1" { continue }
+        if ip.contains(":") && (ip.starts_with("fe8") || ip.starts_with("fe9") || ip.starts_with("fea") || ip.starts_with("feb")) { continue }
+        let link = address_link(ip, routes, ipv6)
+        if link == "lo" || container_link(link) { continue }
+        let family = if ip.contains(":") { "6" } else { "4" }
+        let id = "$link/$family"
+        if seen.contains(id) { continue }
+        seen.push(id)
+        out.push(addr.clone())
+        if out.len() == 4 { break }
+    }
+    out
+}
+
+priv fn vane(mut p: Page, row: u64) {
+    if !p.vane { return }
+    let art = ["      /|", "  <--+-|>", "     |", "   --+--"]
+    put(mut p, left(if row < art.len() { art[row].clone() } else { "" }, 13), .Good)
+}
+
+priv fn fetch_page(mut p: Page, r: Report, rules: Rules, s: Settings) needs { std.sys.Fs } {
     let x = r.kernel.machine
+    vane(mut p, 0)
     put(mut p, "hemovane  /  ", .Title)
     if !s.skip.contains("system") { put(mut p, x.host, .Good) }
     if !s.skip.contains("uptime") { put(mut p, "    up ${span(r.uptime)}", .Quiet) }
     end_line(mut p)
     if !s.skip.contains("system") {
+        vane(mut p, 1)
         line(mut p, "${x.os}  ${x.kernel}  ${x.arch}", .Plain)
+        vane(mut p, 2)
         line(mut p, x.cpu_name, .Plain)
     }
-    if !s.skip.contains("ip") { for addr in x.addresses { line(mut p, addr, .Quiet) } }
+    let index: u64 = 3
+    if !s.skip.contains("ip") {
+        let routes = if s.connect.is_empty() { slurp("/proc/net/route") } else { "" }
+        let ipv6 = if s.connect.is_empty() { slurp("/proc/net/if_inet6") } else { "" }
+        for addr in fetch_addresses(x.addresses, routes, ipv6) {
+            vane(mut p, index)
+            line(mut p, addr, .Quiet)
+            index += 1
+        }
+    }
+    if p.vane && index == 3 { vane(mut p, index); end_line(mut p) }
     end_line(mut p)
     if !s.skip.contains("cpu") { fetch_meter(mut p, rules, "cpu", "Processor", r.cpu, "${r.cores.len()} cores") }
     let m = r.memory
@@ -65,9 +134,10 @@ priv fn fetch_page(mut p: Page, r: Report, rules: Rules, s: Settings) {
     let rows = screen_rows(r.tasks, ui)
     if rows.is_empty() { return }
     end_line(mut p)
-    line(mut p, "Programs               CPU     Memory   Count", .Title)
+    line(mut p, "${left("Programs", 17)}${left("CPU", 30)}${left("Memory", 12)}Count", .Title)
     for i in 0..std.num.min(5, std.num.min(rows.len(), s.top)) {
         let t = rows[i]
-        line(mut p, "${left(shorten(t.name, 17), 18)}${right(tenths(t.cpu), 7)}%${right(size(t.memory), 11)}${right("${t.pid}", 8)}", .Plain)
+        let cpu = if s.whole { t.cpu / std.num.max(1, r.cores.len()) } else { t.cpu }
+        fetch_meter(mut p, rules, "cpu", t.name, cpu, "${left(size(t.memory), 12)}${t.pid}")
     }
 }

@@ -3,6 +3,51 @@ namespace hemovane
 
 priv fn help_text() -> str {
     """
+    hemovane - watch this machine or another one
+    usage: hemovane [options]     Without a terminal, print one report.
+
+    Reports
+      --once              one report and exit
+      --json              one JSON report
+      --fetch             summary with bars; --template FILE for custom text
+      --lines LIST        print one value per line on each beat
+      --lines-csv LIST    print a table with fixed columns
+      --lines-json LIST   print a JSON object per beat
+                          e.g. cpu.user,memory.percent,network.eth0.in
+      --export FILE       append CSV (.csv) or JSON lines
+      --quiet             run checks and exports without drawing
+
+    Readings
+      --interval SECS     seconds between readings (default 2)
+      --stop-after N      finish after N readings
+      --config FILE       read settings from this file
+      --list              describe readings and exports
+      --enable LIST       include readings by name, separated by commas
+      --disable LIST      leave readings out
+
+    Screen (h for keys, v for sections, q to leave)
+      --top N             number of processes (default 15)
+      --sort KEY          cpu, memory, pid, name, user, time, io or core
+      --filter TEXT       substring, * wildcard or /expression/
+      --programs          group processes by name
+      --light             show just the top bar and gauges
+
+    Connections
+      --serve             run a web page and API on 127.0.0.1:61209
+      --connect ADDRESS   watch another hemovane, read only
+      --browse            choose a machine from the peer list
+      --password-file FILE  read name:password for a connection or server
+
+    More
+      --completion SHELL  bash, zsh, fish, tcsh or powershell
+      --version           print the version
+      --help all          show every option, including display and server settings
+
+    """
+}
+
+priv fn full_help() -> str {
+    """
     hemovane - watch a machine in a terminal or over the web
     usage: hemovane [options]     Without a terminal, print one report.
 
@@ -11,11 +56,16 @@ priv fn help_text() -> str {
       --json               one JSON report
       --fetch              short summary with bars
       --template FILE      with --fetch: replace {host}, {cpu.percent}, etc.
-      --lines LIST         one line per field or group on each beat
+      --lines LIST         one value per line on each beat
       --lines-json LIST    one JSON object per beat
-      --lines-csv LIST     one row per beat, with column names first
+      --lines-csv LIST     fixed columns; name one item, e.g. network.eth0
                            e.g. cpu.user,memory.percent,network.eth0.in,load
       --export FILE        append CSV (.csv) or JSON lines to a file
+
+      --export-overwrite   replace the export file at startup
+      --quiet              run checks and exports without a screen
+      --memory-test        measure resident memory after warming up
+                           use --stop-after for seconds per phase (default 60)
 
     Readings
       --config FILE        use this settings file
@@ -24,23 +74,37 @@ priv fn help_text() -> str {
       --list               describe readings and exports
       --disable LIST       omit readings by name, separated by commas
       --enable LIST        add readings (also use with --disable all)
-      --self-test          check readings and print a private-data-free table
+      --self-test          check every reading and print a report without private details
 
     Screen (h for keys, v for sections, q to leave)
       --top N              process rows (default 15; 0 hides the table)
-      --sort KEY           cpu, memory, pid, name, user, time or io
+      --sort KEY           cpu, memory, pid, name, user, time, io or core
       --programs           group processes by name
-      --filter TEXT        match part of a name, user or command (* wildcard)
+      --filter TEXT        substring, * wildcard or /expression/ in a name, user or command
       --light              show only the top bar and gauges
       --cores              show each core
       --fahrenheit         show temperatures in degrees Fahrenheit
       --bits               show network traffic in bits
 
+      --focus LIST         keep named programs first (comma-separated)
+      --no-kernel-threads  hide local kernel threads
+      --commands           show command lines instead of names
+      --disk UNIT          bytes, operations or latency
+      --free               show free rather than used disk space
+      --whole              divide CPU and load by the number of cores
+      --mean-graphics      show the mean load of graphics cards
+      --clock FORMAT       UTC time: %Y %m %d %H %M %S %F %T %%
+      --ascii              draw with ASCII only
+      --no-bold            avoid bold type
+      --no-cursor          turn off process selection and actions
+      --arrow-sort         use left/right to change sort order
+
     Other machines
       --connect ADDRESS    watch another hemovane, read only
+      --user NAME          ask for a password with --connect
       --browse             choose a machine from the peer list
       --password-file FILE read name:password for a connection or server
-      --hash-password      read a password from standard input and hash it
+      --hash-password      ask twice on the terminal and print a password hash
 
     Server
       --serve              run the web page and API
@@ -49,19 +113,22 @@ priv fn help_text() -> str {
       --mount-prefix P     put P before mount paths on /api/5
       --show-commands      allow full command lines in public reports
       --no-page            serve the API without the page
+      --open               open the page in a browser when listening
+      --no-docs            do not serve the API guide
+      --no-history         do not keep past samples
       --mcp                enable the assistant endpoint at /mcp
 
     Shell
-      --completion SHELL   print a script for bash, zsh or fish
+      --completion SHELL   print a script for bash, zsh, fish, tcsh or powershell
       --version            print the version
-      --help, -h           print this help
+      --help, -h           common options; --help all shows this list
 
     """
 }
 
 priv fn reading_names() -> Vec<str> {
     let names = words(READINGS)
-    for n in words("vms cloud npus video_engines public_ip peers insight exports") {
+    for n in words("vms cloud npu mpp public_ip peers insight export") {
         if !names.contains(n) { names.push(n.clone()) }
     }
     names
@@ -71,8 +138,9 @@ priv fn canonical(n: str) -> str {
     if n == "memory" { return "mem" }
     if n == "swap" { return "memswap" }
     if n == "host" { return "system" }
-    if n == "npu" { return "npus" }
-    if n == "video" || n == "mpp" { return "video_engines" }
+    if n == "npus" { return "npu" }
+    if n == "exports" { return "export" }
+    if n == "video" || n == "video_engines" { return "mpp" }
     n.clone()
 }
 
@@ -91,25 +159,33 @@ priv fn streaming(s: Settings) -> bool {
 
 priv fn check_options(mut s: Settings) fails { Usage } {
     let modes: u64 = 0
-    for mode in [s.once || s.json, s.fetch, !s.lines.is_empty(), !s.lines_csv.is_empty(), !s.lines_json.is_empty(), s.browse, s.serve, s.self_test, s.hash_password, s.list, !s.completion.is_empty()] {
+    for mode in [s.quiet, s.memory_test, s.once || s.json, s.fetch, !s.lines.is_empty(), !s.lines_csv.is_empty(), !s.lines_json.is_empty(), s.browse, s.serve, s.self_test, s.hash_password, s.list, !s.completion.is_empty()] {
         if mode { modes += 1 }
     }
     if modes > 1 { fail Usage { message: "choose one output mode at a time" } }
     if !s.template.is_empty() && !s.fetch { fail Usage { message: "--template needs --fetch" } }
     if (s.no_page || s.mcp) && !s.serve { fail Usage { message: "--no-page and --mcp need --serve" } }
-    if !s.completion.is_empty() && s.completion != "bash" && s.completion != "zsh" && s.completion != "fish" {
-        fail Usage { message: "--completion takes bash, zsh or fish" }
+    if !s.completion.is_empty() && s.completion != "bash" && s.completion != "zsh" && s.completion != "fish" && s.completion != "tcsh" && s.completion != "powershell" {
+        fail Usage { message: "--completion takes bash, zsh, fish, tcsh or powershell" }
     }
     if !s.connect.is_empty() && (s.browse || s.self_test || s.hash_password || s.list || !s.completion.is_empty()) { fail Usage { message: "--connect needs a report, lines or the live screen" } }
-    if s.stop_after > 0 && modes > 0 && !s.serve && !streaming(s) && !s.browse { fail Usage { message: "--stop-after needs lines, a live screen or --serve" } }
-    if s.per_core && s.skip.contains("percpu") { fail Usage { message: "--cores needs percpu" } }
-    if s.grouped && s.skip.contains("programlist") { fail Usage { message: "--programs needs programlist" } }
+    if s.stop_after > 0 && modes > 0 && !s.serve && !streaming(s) && !s.browse && !s.quiet && !s.memory_test { fail Usage { message: "--stop-after needs lines, a live screen or --serve" } }
+    if s.open_page && s.no_page { fail Usage { message: "--open needs a web page" } }
+    if !s.user.is_empty() && (s.connect.is_empty() || !s.password_file.is_empty() || s.user.contains(":")) { fail Usage { message: "--user needs --connect, a name without a colon and no --password-file" } }
+    if s.overwrite && (s.export.is_empty() || s.export == s.config || s.export == s.password_file || s.export == s.template || s.self_test || s.memory_test) { fail Usage { message: "--export-overwrite needs a separate --export FILE" } }
+    if s.memory_test && !s.connect.is_empty() { fail Usage { message: "--memory-test measures this program, not a remote machine" } }
+    if s.disk_unit != "bytes" && s.disk_unit != "operations" && s.disk_unit != "latency" { fail Usage { message: "--disk takes bytes, operations or latency" } }
+    if !s.focus.is_empty() { for name in s.focus.split(",") { if name.trim().is_empty() { fail Usage { message: "--focus needs program names separated by commas" } } } }
+    let _ = compile_filter(s.filter)?
+    let _ = clock_text(s.clock, 0)?
     if s.want.contains("all") { fail Usage { message: "--enable needs individual reading names" } }
     if s.skip.contains("all") {
         if s.want.is_empty() || s.skip.len() != 1 { fail Usage { message: "use --disable all with --enable LIST" } }
         s.skip = []
         for name in reading_names() { if !s.want.contains(name) { s.skip.push(name.clone()) } }
     }
+    if s.per_core && s.skip.contains("percpu") { fail Usage { message: "--cores needs percpu" } }
+    if s.grouped && s.skip.contains("programlist") { fail Usage { message: "--programs needs programlist" } }
     for n in s.want { if s.skip.contains(n) { fail Usage { message: "$n is both enabled and disabled" } } }
     if s.browse && s.skip.contains("peers") { fail Usage { message: "--browse needs peers" } }
     if streaming(s) { let _ = line_keys(s)? }
@@ -134,13 +210,14 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
-        if a == "--port" || a == "--bind" || a == "--mount-prefix" { server_flag = a.clone() }
+        if a == "--open" || a == "--no-docs" || a == "--no-history" || a == "--port" || a == "--bind" || a == "--mount-prefix" { server_flag = a.clone() }
         if a == "--once" {
             s.once = true
         } else if a == "--json" {
             s.json = true
         } else if a == "--help" || a == "-h" {
             s.help = true
+            if i + 1 < args.len() && args[i + 1] == "all" { i += 1 }
         } else if a == "--version" {
             s.version = true
         } else if a == "--serve" {
@@ -180,6 +257,8 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
             let key = if i < args.len() { args[i].clone() } else { "" }
             if key == "cpu" {
                 s.order = .Cpu
+            } else if key == "core" {
+                s.order = .Cpu
             } else if key == "memory" {
                 s.order = .Memory
             } else if key == "pid" {
@@ -193,7 +272,7 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
             } else if key == "io" {
                 s.order = .Io
             } else {
-                fail Usage { message: "--sort takes cpu, memory, pid, name, user, time or io" }
+                fail Usage { message: "--sort takes cpu, memory, pid, name, user, time, io or core" }
             }
         } else if a == "--fetch" {
             s.fetch = true
@@ -246,6 +325,48 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
         } else if a == "--completion" {
             i += 1
             s.completion = text_arg(args, i)?
+        } else if a == "--quiet" {
+            s.quiet = true
+        } else if a == "--open" {
+            s.open_page = true
+        } else if a == "--no-docs" {
+            s.no_docs = true
+        } else if a == "--no-history" {
+            s.no_history = true
+        } else if a == "--user" {
+            i += 1
+            s.user = text_arg(args, i)?
+        } else if a == "--export-overwrite" {
+            s.overwrite = true
+        } else if a == "--focus" {
+            i += 1
+            s.focus = text_arg(args, i)?
+        } else if a == "--no-kernel-threads" {
+            s.hide_kernel = true
+        } else if a == "--commands" {
+            s.commands = true
+        } else if a == "--disk" {
+            i += 1
+            s.disk_unit = text_arg(args, i)?
+        } else if a == "--free" {
+            s.free_space = true
+        } else if a == "--whole" {
+            s.whole = true
+        } else if a == "--mean-graphics" {
+            s.mean_gpu = true
+        } else if a == "--clock" {
+            i += 1
+            s.clock = text_arg(args, i)?
+        } else if a == "--ascii" {
+            s.ascii = true
+        } else if a == "--no-bold" {
+            s.no_bold = true
+        } else if a == "--no-cursor" {
+            s.no_cursor = true
+        } else if a == "--arrow-sort" {
+            s.arrow_sort = true
+        } else if a == "--memory-test" {
+            s.memory_test = true
         } else if a.starts_with("--password") {
             fail Usage { message: "use --password-file FILE" }
         } else {
@@ -257,4 +378,38 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
     if !s.serve && !server_flag.is_empty() { fail Usage { message: "$server_flag needs --serve" } }
     check_options(mut s)?
     s
+}
+/// Core order is a screen choice, not a member of the shared Order enum.
+priv fn core_sort(args: Vec<str>) -> bool {
+    let core = false
+    for i in 0..args.len() { if args[i] == "--sort" && i + 1 < args.len() { core = args[i + 1] == "core" } }
+    core
+}
+
+priv fn clock_text(format: str, now: u64) -> str fails { Usage } {
+    if format.is_empty() { return "" }
+    if format.len() > 128 { fail Usage { message: "--clock takes at most 128 bytes" } }
+    let date = std.time.format_rfc3339(std.time.Timestamp { ns: now.to_i64() * 1000000000 })
+    let out = ""
+    let directive = false
+    for c in format.chars() {
+        let ch = std.text.from_scalar(c)
+        if !directive {
+            if ch == "%" { directive = true } else { out.push(ch) }
+            continue
+        }
+        directive = false
+        if ch == "%" { out.push("%") }
+        else if ch == "Y" { out.push(date[0..4]) }
+        else if ch == "m" { out.push(date[5..7]) }
+        else if ch == "d" { out.push(date[8..10]) }
+        else if ch == "H" { out.push(date[11..13]) }
+        else if ch == "M" { out.push(date[14..16]) }
+        else if ch == "S" { out.push(date[17..19]) }
+        else if ch == "F" { out.push(date[0..10]) }
+        else if ch == "T" { out.push(date[11..19]) }
+        else { fail Usage { message: "unknown --clock code %$ch; see --help all" } }
+    }
+    if directive { fail Usage { message: "missing letter after % in --clock" } }
+    out
 }

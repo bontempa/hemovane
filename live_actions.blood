@@ -67,7 +67,7 @@ priv fn handle_key(mut ui: Screen, k: str, rows: Vec<Task>, starts: Map<u64, u64
         ui.note = result
         return
     }
-    if (k == "k" || k == "+" || k == "-") && ui.panel.is_empty() && !ui.light && !ui.browse && ui.remote.is_empty() && !ui.grouped && !ui.hidden.contains("x") && ui.cursor < rows.len() && ui.top > 0 {
+    if (k == "k" || k == "+" || k == "-") && ui.panel.is_empty() && !ui.no_cursor && !ui.light && !ui.browse && ui.remote.is_empty() && !ui.grouped && !ui.hidden.contains("x") && ui.cursor < rows.len() && ui.top > 0 {
         let t = rows[ui.cursor].clone()
         let started = starts.lookup(t.pid) ?? 0
         if ui.target != t.pid || ui.started != started { ui.sent_at = 0 }

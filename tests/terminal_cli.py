@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Exercise terminal output without reading the user's settings."""
 import csv
+import fcntl
+import termios
+import struct
 import getpass
 import io
 import json
@@ -26,12 +29,17 @@ def fetch_tty(config, no_color):
     master, slave = pty.openpty()
     env = os.environ.copy()
     env.pop('NO_COLOR', None)
-    if no_color:
-        env['NO_COLOR'] = ''
+    env['NO_COLOR'] = '1' if no_color else ''
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 80, 0, 0))
+    def setup():
+        os.setsid()
+        fcntl.ioctl(1, termios.TIOCSCTTY, 0)
     try:
-        proc = sp.Popen([exe, '--config', config, '--fetch'], stdout=slave, env=env)
+        proc = sp.Popen([exe, '--config', config, '--fetch'], stdout=slave, env=env, preexec_fn=setup)
         assert proc.wait(timeout=6) == 0
-        assert (b'\x1b[' in os.read(master, 8192)) != no_color
+        data = os.read(master, 8192)
+        assert (b'\x1b[' in data) != no_color
+        assert b'<--+-|>' in data
     finally:
         os.close(slave)
         os.close(master)
@@ -41,7 +49,27 @@ def checks(tmp):
     config = tmp / 'empty.conf'
     config.touch()
     base = ['--config', config]
-    for shell, probe in [('bash', 'complete -p hemovane'),
+    short = run('--help')
+    assert len(short.splitlines()) <= 45 and '--help all' in short
+    assert '--memory-test' in run('--help', 'all')
+    for kind in ('tcsh', 'powershell'):
+        script = run('--completion', kind)
+        for option in ('--disk', '--sort', '--enable', '--disable', '--config', '--completion'):
+            assert option in script
+    bash_probe = """
+    set -e
+    complete -p hemovane
+    for pair in '--disk operations' '--completion powershell' '--sort core' '--enable npu' '--disable export'; do
+        set -- $pair
+        COMP_WORDS=(hemovane "$1" "${2:0:2}"); COMP_CWORD=2
+        _hemovane
+        [[ " ${COMPREPLY[*]} " == *" $2 "* ]]
+    done
+    COMP_WORDS=(hemovane --template 'tests/terminal_c'); COMP_CWORD=2
+    _hemovane
+    [[ " ${COMPREPLY[*]} " == *' tests/terminal_cli.py '* ]]
+    """
+    for shell, probe in [('bash', bash_probe),
                          ('zsh', 'whence -w _hemovane'),
                          ('fish', 'complete -C "hemovane --li"')]:
         script = run('--completion', shell)
@@ -53,13 +81,20 @@ def checks(tmp):
             print('loaded', shell)
     keys = 'cpu.user,memory.percent,network,load'
     common = [*base, '--interval', '1', '--stop-after', '2']
-    data = run(*common, '--lines-csv', keys)
+    sample = json.loads(run(*base, '--lines-json', 'network', '--stop-after', '1'))['network']['data']
+    assert sample
+    if len(sample) > 1:
+        assert 'name an item' in run(*common, '--lines-csv', 'network', status=2)
+    device = sample[0]['interface_name']
+    data = run(*common, '--lines-csv', f'cpu.user,memory.percent,network.{device},load')
     table = list(csv.reader(io.StringIO(data)))
-    assert table[0] == keys.split(',') and len(table) == 3
+    assert len(table) == 3 and 'load.min1' in table[0] and 'load.min15' in table[0]
+    assert f'network.{device}.bytes_recv' in table[0]
     for row in table[1:]:
-        assert len(row) == 4 and 0 <= float(row[1]) <= 100
-        json.loads(row[2])
-        json.loads(row[3])
+        assert len(row) == len(table[0]) and 0 <= float(row[1]) <= 100
+        assert row[table[0].index(f'network.{device}.interface_name')] == device
+        assert float(row[table[0].index('load.min1')]) >= 0
+    assert 'load.min5  ' in run(*common, '--lines', 'load')
     records = [json.loads(row) for row in run(*common, '--lines-json', keys).splitlines()]
     assert len(records) == 2 and list(records[0]) == keys.split(',')
     assert len(run(*common, '--lines', 'cpu.user,memory.percent').splitlines()) == 4
@@ -68,7 +103,15 @@ def checks(tmp):
             proc.stdout.close()
             assert proc.wait(timeout=6) == 0
     print('CSV, JSON and text: two beats each; three closed pipes')
+    path = tmp / 'out.csv'
+    path.write_text('old row\n')
+    assert not run(*common, '--quiet', '--export', path, '--export-overwrite')
+    assert len(path.read_text().splitlines()) == 3 and 'old row' not in path.read_text()
+    assert 'growth' in run(*base, '--memory-test', '--stop-after', '1')
+    print('quiet, overwrite, memory test')
+    assert 'missing ]' in run(*base, '--filter', '/[/', status=2)
     fetched = run(*base, '--fetch')
+    assert '<--+-|>' not in fetched and 'fe80:' not in fetched.lower()
     assert '\x1b' not in fetched and 'Memory' in fetched and 'Programs' in fetched
     fetch_tty(config, True)
     fetch_tty(config, False)

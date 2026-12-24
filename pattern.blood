@@ -1,0 +1,182 @@
+/// Thompson machine: visit a state at most once per character, even for
+/// repetitions of empty groups. No backtracking or recursive matching.
+namespace hemovane
+
+pub struct MatchRange { pub lo: u32, pub hi: u32 }
+pub struct MatchNode {
+    pub op: str = "pass"
+    pub value: u32 = 0
+    pub ranges: Vec<MatchRange> = []
+    pub inverse: bool = false
+    pub next: u64 = 0
+    pub other: u64 = 0
+}
+
+pub struct Pattern {
+    pub nodes: Vec<MatchNode> = []
+    pub source: Vec<u32> = []
+    pub pos: u64 = 0
+    pub required: str = ""
+    pub alternative: bool = false
+}
+
+priv fn peek_char(p: Pattern) -> u32 {
+    if p.pos >= p.source.len() { return 0 }
+    p.source[p.pos]
+}
+
+priv fn literal_char(mut p: Pattern) -> u32 fails { Usage } {
+    let c = peek_char(p)
+    p.pos += 1
+    if c != 92 { return c }
+    let escaped = peek_char(p)
+    if escaped == 0 || !"\\.^$[]*+?()|/{}-".contains(std.text.from_scalar(escaped)) {
+        fail Usage { message: "escape only punctuation in a filter" }
+    }
+    p.pos += 1
+    escaped
+}
+
+priv fn parse_atom(mut p: Pattern) -> MatchNode fails { Usage } {
+    let c = peek_char(p)
+    if c == 91 {
+        p.pos += 1
+        let node = MatchNode { op: "class", inverse: peek_char(p) == 94 }
+        if node.inverse { p.pos += 1 }
+        while peek_char(p) != 93 {
+            if peek_char(p) == 0 { fail Usage { message: "missing ] in filter" } }
+            let lo = literal_char(mut p)?
+            let hi = lo
+            if peek_char(p) == 45 && p.pos + 1 < p.source.len() && p.source[p.pos + 1] != 93 {
+                p.pos += 1
+                hi = literal_char(mut p)?
+                if hi < lo { fail Usage { message: "backwards range in filter" } }
+            }
+            node.ranges.push(MatchRange { lo: lo, hi: hi })
+        }
+        if node.ranges.is_empty() { fail Usage { message: "empty class in filter" } }
+        p.pos += 1
+        return node
+    }
+    let op = std.text.from_scalar(c)
+    if "*+?{}]".contains(op) { fail Usage { message: "unexpected $op in filter" } }
+    if ".^$".contains(op) { p.pos += 1; return MatchNode { op: op } }
+    let value = literal_char(mut p)?
+    MatchNode { op: "literal", value: value }
+}
+
+/// A branch starts with a split and ends at the group's shared exit.
+priv fn pattern_group(mut p: Pattern, start: u64, end: u64, nested: bool) fails { Usage } {
+    let branch = start
+    let tail = start
+    while true {
+        let c = peek_char(p)
+        if c == 0 || c == 41 || c == 124 {
+            if tail == branch { fail Usage { message: "empty branch in filter" } }
+            p.nodes[tail].next = end
+            if c != 124 { break }
+            if !nested { p.alternative = true }
+            let split = p.nodes.len()
+            p.nodes[branch].other = split
+            p.nodes.push(MatchNode {})
+            branch = split
+            tail = split
+            p.pos += 1
+            continue
+        }
+        let entry = p.nodes.len()
+        p.nodes[tail].next = entry
+        p.nodes.push(MatchNode {})
+        let atom = entry + 1
+        p.nodes[entry].next = atom
+        if c == 40 {
+            p.pos += 1
+            p.nodes.push(MatchNode {})
+            p.nodes.push(MatchNode {})
+            pattern_group(mut p, atom, atom + 1, true)?
+            if peek_char(p) != 41 { fail Usage { message: "missing ) in filter" } }
+            p.pos += 1
+        } else {
+            let node = parse_atom(mut p)?
+            p.nodes.push(move node)
+            p.nodes[atom].next = atom + 1
+            p.nodes.push(MatchNode {})
+        }
+        let q = peek_char(p)
+        if q == 42 || q == 43 || q == 63 {
+            if c == 94 || c == 36 { fail Usage { message: "cannot repeat an anchor" } }
+            p.pos += 1
+            if q != 43 { p.nodes[entry].other = atom + 1 }
+            if q != 63 { p.nodes[atom + 1].other = atom }
+        }
+        if !nested && q != 42 && q != 63 && p.nodes[atom].op == "literal" {
+            p.required = std.text.from_scalar(p.nodes[atom].value)
+        }
+        tail = atom + 1
+    }
+}
+
+priv fn is_expression(text: str) -> bool { text.len() >= 2 && text.starts_with("/") && text.ends_with("/") }
+
+priv fn compile_filter(text: str) -> Pattern fails { Usage } {
+    let p = Pattern {}
+    if !is_expression(text) { return p }
+    for c in text[1..text.len() - 1].clone().chars() {
+        if p.source.len() == 200 { fail Usage { message: "filter expressions take at most 200 characters" } }
+        if c < 32 { fail Usage { message: "control character in filter" } }
+        let value: u32 = c
+        p.source.push(value)
+    }
+    p.nodes.push(MatchNode { op: "end" })
+    p.nodes.push(MatchNode {})
+    pattern_group(mut p, 1, 0, false)?
+    if p.pos != p.source.len() { fail Usage { message: "unexpected ) in filter" } }
+    if p.alternative { p.required = "" }
+    p
+}
+
+priv fn accepts_char(node: MatchNode, c: u32) -> bool {
+    if node.op == "." { return true }
+    if node.op == "literal" { return node.value == c }
+    for pair in node.ranges { if c >= pair.lo && c <= pair.hi { return !node.inverse } }
+    node.inverse
+}
+
+priv fn matches_pattern(p: Pattern, text: str) -> bool {
+    // A required literal is a cheap rejection for most process names.
+    if !p.required.is_empty() && !text.contains(p.required) { return false }
+    let seen: Vec<u64> = []
+    for _ in p.nodes { seen.push(0) }
+    let current: Vec<u64> = Vec.with_capacity(p.nodes.len())
+    let next: Vec<u64> = Vec.with_capacity(p.nodes.len())
+    let step: u64 = 0
+    for c in text.chars() {
+        step += 1
+        if match_step(p, mut seen, mut current, mut next, step, c, false) { return true }
+        current.clear()
+        let tmp = move current
+        current = move next
+        next = move tmp
+    }
+    match_step(p, mut seen, mut current, mut next, step + 1, 0, true)
+}
+
+priv fn match_step(p: Pattern, mut seen: Vec<u64>, mut current: Vec<u64>, mut next: Vec<u64>, step: u64, c: u32, last: bool) -> bool {
+    current.push(1)
+    let i: u64 = 0
+    while i < current.len() {
+        let at = current[i]
+        i += 1
+        if at == 0 { return true }
+        if seen[at] == step { continue }
+        seen[at] = step
+        let node = p.nodes[at]
+        if node.op == "pass" {
+            current.push(node.next)
+            if node.other != 0 { current.push(node.other) }
+        } else if node.op == "^" || node.op == "$" {
+            if (node.op == "^" && step == 1) || (node.op == "$" && last) { current.push(node.next) }
+        } else if !last && accepts_char(node, c) { next.push(node.next) }
+    }
+    false
+}

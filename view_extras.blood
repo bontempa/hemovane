@@ -90,6 +90,7 @@ priv fn browse_page(mut p: Page, peers: Vec<Peer>, mut ui: Screen) {
     if rows.is_empty() { line(mut p, "No peers yet. Check [peers] or [peer].", .Warn) }
     ui.peer_cursor = std.num.min(ui.peer_cursor, growth(1, rows.len()))
     let room = if p.live { std.num.max(1, growth(3, p.max_rows)) } else { rows.len() + 1 }
+    ui.page = room
     let start = ui.peer_cursor / room * room
     for i in start..std.num.min(rows.len(), start + room) {
         let selected = ui.peer_cursor == i && p.live

@@ -1,0 +1,32 @@
+namespace hemovane
+
+test "filter syntax includes Unicode, nested repetition, ranges, groups and anchors" {
+    let p = compile_filter("/^(a+|[b-d]*)é.?$/")?
+    assert matches_pattern(p, "aaaaé") && matches_pattern(p, "bcé!")
+    assert !matches_pattern(p, "ae") && !matches_pattern(p, "abé")
+    assert matches_pattern(compile_filter("/[^0-9]+$/")?, "12ok")
+    assert matches_pattern(compile_filter("/(a*)*b/")?, "aaab")
+    assert matches_pattern(compile_filter("/a|b/")?, "a")
+    assert !matches_pattern(compile_filter("/^xyz$/")?, "xyz!")
+    assert matches_pattern(compile_filter("/a\\.b/")?, "_a.b_")
+    for bad in ["/[/", "/(x/", "/.*+/", "/x{2}/", "/a|/", "/[z-a]/", "/a\\1/", "/(?=x)/"] {
+        assert (try compile_filter(bad)).is_err()
+    }
+    assert (try compile_filter("/${std.text.repeat("a", 201)}/")).is_err()
+}
+
+test "filter a five thousand process table without backtracking" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let rows: Vec<Task> = []
+        let name = std.text.repeat("a", 80)
+        for i in 0..5000 {
+            rows.push(Task { pid: i, name: name.clone(), user: "runner", command: "$name $i", cpu: 1, memory: 8, state: "S", threads: 1 })
+        }
+        let ui = Screen { filter: "/(a*)*b/" }
+        let start = std.sys.Clock.now()
+        let found = screen_rows(rows, ui)
+        let elapsed = std.sys.Clock.now() - start
+        assert found.is_empty()
+        std.sys.Stdio.eprintln("5000 tasks, /(a*)*b/: $elapsed ns")
+    }
+}

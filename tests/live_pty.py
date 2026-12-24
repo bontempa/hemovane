@@ -111,6 +111,23 @@ def exercise(t):
 
 
 def new_keys(t):
+    t.frame(b'0', 'Whole machine')
+    t.frame(b'0', 'Per core')
+    assert re.search(r'hemovane  \d\d:\d\d:\d\d', t.frame(b'N'))
+    t.frame(b'N')
+    t.frame(b's', '[memory]')
+    t.frame(b'c', '[cpu]')
+    t.frame(b'//(a*)*b/\r', 'CPU ')
+    t.frame(b'M', 'Filter range reset')
+    t.frame(b'E')
+    t.frame(b'//[/\r', 'missing ]')
+    t.frame(b'\x1b')
+    t.frame(b'h', 'help')
+    t.frame(b'\x1b[6~')
+    t.frame(b'\x1b[5~', 'c cpu')
+    t.frame(b'\x1b[F', 'Enter open')
+    t.frame(b'\x1b[H', 'c cpu')
+    t.frame(b'\x1b')
     t.frame(b'A', '[auto:')
     t.frame(b'o', '[core]')
     t.frame(b'c', '[cpu]')
@@ -196,6 +213,14 @@ if __name__ == '__main__':
                 term.resize(width,height)
                 term.frame(expect='cpu%')
         term.finish(stop)
+        style = Terminal(w, h, '--sort', 'core', '--no-cursor', '--arrow-sort', '--ascii',
+                         '--no-bold', '--whole', '--focus', 'sleep', '--disk', 'latency', '--clock', '%T')
+        snapshot = style.frame(expect='[core]')
+        assert snapshot.isascii() and not re.search(r'^>\s*\d+', snapshot, re.M)
+        style.frame(b'\x1b[C', '[cpu]')
+        style.frame(b'\x1b[D', '[core]')
+        assert 'details' not in style.frame(b'\r').splitlines()[0]
+        style.finish(b'q')
         for other in (b'q', b'\x03', signal.SIGTERM, signal.SIGHUP):
             if other != stop:
                 extra = Terminal(w, h)

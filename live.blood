@@ -31,14 +31,14 @@ priv fn save_reading(path: str, r: Report, mut ui: Screen, mut failed: bool) nee
     failed = true
 }
 
-priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
+priv fn run_live(s: Settings, login: str, core: bool) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
     let local = s.connect.is_empty()
     let watchers: Vec<Watcher> = []
     defer stop_watchers(move watchers)
     if local { watchers.push(new_watcher(s)?) }
     let page = Native.page_size()
     let hz = Native.clock_ticks()
-    let color = std.sys.Env.var("NO_COLOR") is .None
+    let color = (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
     let tty = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
     defer std.sys.Fs.close_quiet(move tty)
     // a kill or closed window must still put the terminal back
@@ -56,6 +56,7 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Rand
     control("[?25l")
 
     let ui = initial_screen(s)
+    ui.by_core = core
     let beats: u64 = 0
     let jobs: Vec<Errand> = []
     defer jobs.drain_with { move job => end_errand(move job) }
@@ -126,7 +127,7 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Rand
         }
         if ticks >= due && (!ui.paused || due == 0) && jobs.is_empty() && (s.stop_after == 0 || beats < s.stop_after) {
             if !ui.remote.is_empty() {
-                let made = remote_job(ui.remote, password, ticks)
+                let made = remote_job(ui.remote, password, login, ticks)
                 match move made {
                     .Some(job) => jobs.push_linear(move job)
                     .None => { ui.stale = true; beats += 1; dirty = true }
@@ -157,6 +158,8 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Rand
             height = window.rows.to_u64()
             // Leave the final cell clear: EL on a pending wrap erases it on some terminals.
             let p = new_page(std.num.max(2, width) - 1, color, true)
+            p.ascii = s.ascii
+            p.no_bold = s.no_bold
             p.max_rows = std.num.max(height, 1)
             if last is .Some(r) {
                 if ui.rebuild {
@@ -237,7 +240,8 @@ priv fn peer_password(rules: Rules, peer: Peer) -> str {
 }
 
 /// Keep the resolver and the remote HTTP deadline outside the screen loop.
-priv fn remote_job(address: str, password: str, now: u64) -> Option<Errand> needs { std.sys.Process } {
+priv fn remote_job(address: str, password: str, login: str, now: u64) -> Option<Errand> needs { std.sys.Process } {
+    if !login.is_empty() { return send_errand([self_program(), "--terminal-login", address.clone()], login, REPORT_MAX, now, 4) }
     let args: Vec<str> = [self_program(), "--connect", address.clone(), "--json", "--top", "100000"]
     if !password.is_empty() { args.push("--password-file"); args.push(password.clone()) }
     send_errand(args, "", REPORT_MAX, now, 4)
