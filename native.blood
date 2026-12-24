@@ -3,6 +3,10 @@ namespace hemovane
 
 /// Facts only libc can answer; see `native/host.c`.
 pub extern service Native {
+    fn platform_read(group: u64, mut buf: [u8]) -> u64 = "hemovane_platform_read";
+    fn mac_process(pid: u64, mut info: [u64], mut text: [u8]) -> u64 = "hemovane_mac_process";
+    fn mac_action(pid: u64, start: u64, op: i32, mut result: [i64]) -> i32 = "hemovane_mac_action";
+    fn mac_folder(path: [u8]) -> i64 = "hemovane_mac_folder";
     fn page_size() -> u64 = "hemovane_page_size";
     fn clock_ticks() -> u64 = "hemovane_clock_ticks";
     fn fs_usage(path: [u8], mut out: [u64]) -> i32 = "hemovane_fs_usage";

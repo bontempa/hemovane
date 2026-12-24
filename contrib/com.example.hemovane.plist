@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- User LaunchAgent. Replace the executable path with its absolute path. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.example.hemovane</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/hemovane</string>
+        <string>--serve</string>
+        <string>--bind</string><string>127.0.0.1</string>
+        <string>--port</string><string>61209</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+    <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>

@@ -5,6 +5,12 @@ Package {
     entry: "hemovane.main"
     ffi: Ffi {
         symbols: ["hemovane_*"]
+        macos: Link {
+            c_sources: ["native/host.c", "native/mac.c", "native/tls.c"]
+            frameworks: ["CoreFoundation", "IOKit", "Foundation"]
+            libs: ["objc"]
+        }
+        windows: Link { c_sources: ["native/host.c", "native/tls.c"] }
         linux: Link { c_sources: ["native/host.c", "native/tls.c"] }
     }
 }

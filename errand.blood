@@ -1,8 +1,11 @@
 /// A command that runs beside the main loop. Nothing here ever waits for it.
 namespace hemovane
 
-/// This very program, even after an update replaced or removed its file. Helpers run through it.
-priv fn self_program() -> str { "/proc/self/exe" }
+/// Prefer the running inode on Linux. Elsewhere ask the OS for a canonical path.
+priv fn self_program() -> str needs { std.sys.Process } {
+    if std.os.target() is .Linux { return "/proc/self/exe" }
+    std.sys.Process.self_path() ?? ""
+}
 
 pub struct Errand {
     pub child: std.sys.IoChild

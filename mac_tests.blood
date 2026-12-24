@@ -1,0 +1,46 @@
+namespace hemovane
+
+test "Darwin reader: total and core times share a denominator" {
+    let a = empty_sample(1)
+    let b = empty_sample(1000000001)
+    mac_rows(mut a, "core\t10\t5\t3\t22\ncore\t12\t2\t1\t25\n")
+    mac_rows(mut b, "core\t14\t7\t4\t25\ncore\t13\t3\t1\t33\n")
+    let r = compare(a, b, 16384, 1000000, .Cpu)
+    assert r.cpu == 450 && r.cores.len() == 2
+    assert r.cores[0] == 700 && r.cores[1] == 200
+    assert r.kernel.parts.user == 250 && r.kernel.parts.system == 150 && r.kernel.parts.nice == 50
+}
+
+test "Darwin reader: pressure is not a percentage; GPU and battery fields stay optional" {
+    let s = empty_sample(1)
+    mac_rows(mut s, "ram\t1000\t600\t100\t80\t25\t145\t510\t340\npressure\twarning\nthermal\tfair\nswap\t100\t70\npaging\t19\t20\ngpu\tchip\t23\t-1\nbattery\tInternal\t4\t5\t1\n")
+    assert s.memory.available == 220 && s.memory.swap_free == 70
+    assert s.kernel.conditions.thermal == "fair" && s.kernel.conditions.pressure == "warning"
+    assert s.hardware.now.gpus[0].busy == .Some(230) && s.hardware.now.gpus[0].memory_used is .None
+    assert s.hardware.now.batteries[0].charge == 800 && s.hardware.now.batteries[0].charging
+    let j = std.json.Writer.new()
+    j.begin_object()
+    mac_conditions_json(mut j, s.kernel.conditions)
+    j.end_object()
+    let text = j.finish()
+    assert text.contains("thermal_state") && text.contains("memory_pressure") && text.contains("compressed_memory")
+    assert s.sensors.is_empty() && s.hardware.now.fans.is_empty()
+}
+
+test "Darwin reader: long link counters, disk nanoseconds, mounts with spaces" {
+    let s = empty_sample(0)
+    mac_rows(mut s, "net\ten0\t5000000000\t123\t1\t10000000000\t11\t5\ndisk\tdisk0\t300\t500\t30\t10\t41000000\t5000000\nfs\t/Volumes/My Files\tapfs\t2048\t1000\t1048\t0\t/dev/disk2\nfs\t/Volumes/Other\tapfs\t2048\t1000\t1048\t1\t/dev/disk2\n")
+    assert s.network[0].speed == 10000000000 && s.network[0].input == 5000000000
+    assert s.disks[0].read_ms == 41 && s.disks[0].writes == 10
+    assert s.filesystems[0].path == "/Volumes/My Files" && s.filesystems[0].first
+    assert !s.filesystems[1].first && s.filesystems[1].read_only
+}
+
+test "Darwin reader: a disabled source never reaches the native reader" {
+    assert mac_mask(["cpu", "mem", "memswap", "load", "uptime", "system", "ip", "network", "diskio", "fs", "sensors", "gpu"]) == 0
+    assert mac_mask(["percpu"]) + 2 == mac_mask([])
+    assert mac_mask(["network", "diskio"]) + 768 == mac_mask([])
+    assert cpu_lines("cpu 1 2 3 4\ncpu0 1 2 3 4\n", false).len() == 1
+    assert unix_endpoint("unix:///example/socket", "") == "/example/socket"
+    assert unix_endpoint("tcp://example.com:123", "/fallback").is_empty()
+}

@@ -84,7 +84,7 @@ priv fn compare(before: Snapshot, after: Snapshot, page: u64, hz: u64, order: Or
         task_count: rows.len()
         tasks: rows
         containers: now_running
-        counts: count_tasks(after.processes)
+        counts: if after.count_processes { count_tasks(after.processes) } else { TaskCounts {} }
         kernel: kernel_report(before.kernel, after.kernel, elapsed)
         hardware: hardware_report(before.hardware, after.hardware, elapsed)
     }

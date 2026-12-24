@@ -213,7 +213,7 @@ priv fn crates(before: Vec<Container>, after: Vec<Container>, elapsed_ns: u64, u
             // microseconds of work per second, in tenths of a percent
             cpu: per_second(growth(old.0, a.cpu_usec), elapsed_ns) / 1000
             memory: a.memory
-            age: growth(a.started, uptime)
+            age: if a.started == 0 && std.os.target() is .MacOs { 0 } else { growth(a.started, uptime) }
         })
     }
     out.sort_by { a, b =>

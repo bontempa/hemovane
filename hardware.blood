@@ -29,7 +29,7 @@ priv fn read_batteries() -> Vec<Battery> needs { std.sys.Fs } {
     out
 }
 
-priv fn read_graphics(mut raw: HardwareRaw) needs { std.sys.Fs } {
+priv fn read_graphics(mut raw: HardwareRaw, temperatures: bool) needs { std.sys.Fs } {
     for card in names_in("/sys/class/drm") {
         if !card.starts_with("card") || !is_number(card[4..]) { continue }
         let base = "/sys/class/drm/$card"
@@ -54,10 +54,12 @@ priv fn read_graphics(mut raw: HardwareRaw) needs { std.sys.Fs } {
             gpu.busy = percent_tenths(slurp("$dev/gpu_busy_percent").trim())
             gpu.memory_used = read_number("$dev/mem_info_vram_used")
             gpu.memory_total = read_number("$dev/mem_info_vram_total")
-            for chip in names_in("$dev/hwmon") {
-                if read_number("$dev/hwmon/$chip/temp1_input") is .Some(temp) {
-                    gpu.milli = .Some(temp)
-                    break
+            if temperatures {
+                for chip in names_in("$dev/hwmon") {
+                    if read_number("$dev/hwmon/$chip/temp1_input") is .Some(temp) {
+                        gpu.milli = .Some(temp)
+                        break
+                    }
                 }
             }
         } else { continue }
@@ -73,12 +75,12 @@ priv fn read_graphics(mut raw: HardwareRaw) needs { std.sys.Fs } {
     }
 }
 
-priv fn read_hardware(move fans: Vec<Fan>) -> HardwareRaw needs { std.sys.Fs } {
+priv fn read_hardware(move fans: Vec<Fan>, skip: Vec<str>) -> HardwareRaw needs { std.sys.Fs } {
     let raw = HardwareRaw { now: Hardware { fans: fans } }
-    read_graphics(mut raw)
-    raw.now.batteries = read_batteries()
-    raw.now.raids = parse_mdstat(slurp("/proc/mdstat"))
-    raw.now.drives = read_drives()
+    if !skip.contains("gpu") { read_graphics(mut raw, !skip.contains("sensors")) }
+    if !skip.contains("sensors") { raw.now.batteries = read_batteries() }
+    if !skip.contains("raid") { raw.now.raids = parse_mdstat(slurp("/proc/mdstat")) }
+    if !skip.contains("smart") { raw.now.drives = read_drives() }
     raw
 }
 

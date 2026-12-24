@@ -8,12 +8,12 @@ pub struct CheckJob {
     pub deadline: u64
 }
 
-/// /proc/self/exe names the running inode even after an upgrade or unlink.
-/// Never execute a replacement at the string returned by Process.self_path().
-priv fn check_args(s: CheckSpec, seconds: u64) -> Vec<str> {
+/// Helpers use our own executable, never a name from PATH.
+priv fn check_args(s: CheckSpec, seconds: u64) -> Vec<str> needs { std.sys.Process } {
     if s.kind == "watch" { return s.args.clone() }
-    if s.kind == "folder" { return ["/proc/self/exe", "--helper", "folder", s.name.clone(), "$seconds"] }
-    if s.target.starts_with("tcp://") { return ["/proc/self/exe", "--helper", "tcp", s.target[6..].clone(), "$seconds"] }
+    if s.kind == "folder" { return [self_program(), "--helper", "folder", s.name.clone(), "$seconds"] }
+    if s.target.starts_with("tcp://") { return [self_program(), "--helper", "tcp", s.target[6..].clone(), "$seconds"] }
+    if std.os.target() is .MacOs && s.target.starts_with("ping:") { return ["/sbin/ping", "-n", "-c", "1", "-t", "$seconds", "--", s.target[5..].clone()] }
     if s.target.starts_with("ping:") { return ["ping", "-n", "-c", "1", "-w", "$seconds", "--", s.target[5..].clone()] }
     ["curl", "-q", "-gs", "--noproxy", "*", "--proto", "=http,https", "--max-time", "$seconds", "-o", "/dev/null", "-w", "%{http_code} %{time_total}", "--", s.target.clone()]
 }
@@ -24,7 +24,7 @@ priv fn spawn_check(args: Vec<str>, index: u64, time: u64, seconds: u64, timed: 
     options.stderr = .Null
     if index == std.u64.MAX { options.stdout = .Null }
     let argv: Vec<str> = []
-    if timed { argv.push("/usr/bin/timeout"); argv.push("--foreground"); argv.push("-k"); argv.push("1"); argv.push("--"); argv.push("$seconds") }
+    if timed && std.os.target() is .Linux { argv.push("/usr/bin/timeout"); argv.push("--foreground"); argv.push("-k"); argv.push("1"); argv.push("--"); argv.push("$seconds") }
     for a in args { argv.push(a.clone()) }
     let child = std.sys.spawn_io(std.sys.argv_command(argv), options) ?? return .None
     .Some(CheckJob { child: move child, index: index, deadline: time + (seconds + 1) * 1000000000 })

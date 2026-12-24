@@ -21,16 +21,46 @@ struct Engines {
     first: bool = true
 }
 
-priv fn open_engines() -> Engines needs { std.sys.Fs, std.sys.Env } {
-    let uid = effective_uid(slurp("/proc/self/status"))
-    let runtime = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
-    let local = podman_socket(runtime, uid)
-    let root = "/run/podman/podman.sock"
+priv fn open_engines() -> Engines {
+    // Do not even look up socket paths when containers were disabled.
     Engines {
-        docker: Engine { path: DOCKER_SOCKET, kind: "docker" }
-        root: Engine { path: root.clone(), kind: "podman" }
-        local: Engine { path: if local == root { "" } else { local }, kind: "podman" }
-        uid: uid
+        docker: Engine { path: "", kind: "docker" }
+        root: Engine { path: "", kind: "podman" }
+        local: Engine { path: "", kind: "podman" }
+        uid: ""
+    }
+}
+
+priv fn unix_endpoint(value: str, fallback: str) -> str {
+    if value.starts_with("unix:///") { return value[7..].clone() }
+    if value.is_empty() { return fallback.clone() }
+    ""
+}
+
+priv fn locate_engines(mut e: Engines) needs { std.sys.Fs, std.sys.Env } {
+    if std.os.target() is .MacOs {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let tmp = std.sys.Env.var("TMPDIR") ?? ""
+        let docker = DOCKER_SOCKET
+        let podman = ""
+        if home.starts_with("/") {
+            let desktop = "$home/.docker/run/docker.sock"
+            if std.sys.Fs.exists(desktop) ?? false { docker = desktop }
+            podman = "$home/.local/share/containers/podman/machine/podman.sock"
+        }
+        if tmp.starts_with("/") && !(std.sys.Fs.exists(podman) ?? false) {
+            podman = "$tmp/podman/podman-machine-default-api.sock"
+        }
+        e.docker.path = unix_endpoint(std.sys.Env.var("DOCKER_HOST") ?? "", docker)
+        e.local.path = unix_endpoint(std.sys.Env.var("CONTAINER_HOST") ?? "", podman)
+        if e.docker.path == e.local.path { e.docker.path = "" }
+    } else if std.os.target() is .Linux {
+        e.uid = effective_uid(slurp("/proc/self/status"))
+        e.docker.path = DOCKER_SOCKET
+        e.root.path = "/run/podman/podman.sock"
+        let runtime = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
+        let local = podman_socket(runtime, e.uid)
+        if local != e.root.path { e.local.path = local }
     }
 }
 
@@ -48,6 +78,7 @@ priv fn close_engines(move engines: Engines) needs { std.sys.Net } {
 }
 
 priv fn engine_start(mut e: Engine) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if e.path.is_empty() { return }
     // A full Unix listen queue can block even connect itself.
     let fd = std.os.unix_connect_nonblocking(e.path) ?? return
     let ask = std.bytes.Bytes.new()
@@ -172,13 +203,15 @@ priv fn sample_engine(mut e: Engine, uid: str, hz: u64, wait_until: u64, mut out
     let .Some(list) = e.list else { return false }
     for item in list {
         let c = item.clone()
-        if read_group(mut c, uid, hz) { out.push(move c) }
+        if std.os.target() is .MacOs || read_group(mut c, uid, hz) { out.push(move c) }
     }
     true
 }
 
-priv fn read_containers(mut engines: Engines, hz: u64) -> Option<Vec<Container>> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc } {
-    let until = if engines.first { std.sys.Clock.now() + 2000000000 } else { 0 }
+priv fn read_containers(mut engines: Engines, hz: u64) -> Option<Vec<Container>> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc } {
+    if std.os.target() is .Windows { return .None }
+    if engines.first { locate_engines(mut engines) }
+    let until = if engines.first && std.os.target() is .Linux { std.sys.Clock.now() + 2000000000 } else { 0 }
     // Start together so an unresponsive engine cannot consume the others' entire startup window.
     if engines.first {
         engine_start(mut engines.docker)
