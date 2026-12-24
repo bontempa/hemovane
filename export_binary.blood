@@ -18,6 +18,8 @@ priv fn binary_check(t: ExportTarget) -> str {
     for e in t.options {
         if e.key == "allow_plain" && (pg || t.kind == "kafka" || t.kind == "rabbitmq" || t.kind == "cassandra") {
             if e.value != "yes" && e.value != "no" { return "allow_plain needs yes or no" }
+        } else if t.kind == "zeromq" && e.key == "listen" {
+            if e.value != "yes" && e.value != "no" { return "listen needs yes or no" }
         } else if (t.kind == "rabbitmq" && e.key == "exchange") || (t.kind == "mongodb" && e.key == "auth_source") {
             if e.value.len() > 255 || e.value.contains("\0") { return "bad export option" }
         } else { return "unknown export option" }

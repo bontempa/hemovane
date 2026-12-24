@@ -107,15 +107,15 @@ priv fn pg_query(mut k: Talk, sql: str, params: Vec<str>) {
 
 priv fn pg_send(t: ExportTarget, mut k: Talk, b: Batch) {
     k.step = 6
-    let known: Vec<str> = []
+    // Changing a table locks out its readers: prepare each one once per connection.
     for s in b.samples {
         let table = wire_quote(s.table)
-        if !known.contains(table) {
+        if !k.known.contains(table) {
             pg_query(mut k, "CREATE TABLE IF NOT EXISTS $table (time timestamptz, host text, item text)", [])
             if t.kind == "timescaledb" {
                 pg_query(mut k, "SELECT create_hypertable($$1::regclass, 'time', if_not_exists => true)", [table.clone()])
             }
-            known.push(table.clone())
+            k.known.push(table.clone())
         }
         let columns: Vec<str> = ["time", "host", "item"]
         let slots: Vec<str> = ["to_timestamp($$1)", "$$2", "$$3"]
@@ -124,10 +124,10 @@ priv fn pg_send(t: ExportTarget, mut k: Talk, b: Batch) {
         for f in s.fields {
             let field = wire_quote(f.name)
             let id = "$table.$field"
-            if !known.contains(id) {
+            if !k.known.contains(id) {
                 let ty = if f.number is .Some(_) { "double precision" } else { "text" }
                 add.push("ADD COLUMN IF NOT EXISTS $field $ty")
-                known.push(id)
+                k.known.push(id)
             }
             columns.push(field)
             values.push(if f.number is .Some(n) { "$n" } else { f.text.clone() })

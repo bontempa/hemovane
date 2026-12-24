@@ -360,7 +360,11 @@ priv fn outlet_io(t: ExportTarget, mut p: Delivery, tick: u64) needs { std.sys.N
     if !p.talk.outbox.is_empty() { return }
     if p.talk.ready && p.sending != 0 { return }
     match try std.sys.Net.recv_upto(p.fd, mut p.talk.inbox, 16384) {
-        .Err(err) => { if err.kind != .WouldBlock { fail err.clone() } }
+        .Err(err) => {
+            if err.kind != .WouldBlock { fail err.clone() }
+            // A password proof takes several passes over the same message.
+            if binary_port(t.kind) != 0 && !p.talk.inbox.is_empty() { outlet_input(t, mut p.talk) }
+        }
         .Ok(n) => {
             if n == 0 {
                 if outlet_http(t.kind) && p.sending != 0 { post_answer(mut p.talk, true) }
@@ -461,7 +465,8 @@ priv fn outlet_step(mut d: Destination, queue: Vec<Batch>, ring: HistoryRing, ti
         d.peers.push(move p)
         i += 1
     }
-    if dispatched { d.pending = 0 }
+    // A publisher nobody listens to has not lost anything.
+    if dispatched || (d.listen && d.peers.is_empty()) { d.pending = 0 }
 }
 
 priv fn step_exports(mut x: ExportState, tick: u64, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {
@@ -477,7 +482,10 @@ priv fn wait_exports(x: ExportState, tick: u64) -> u64 {
     let ns = std.u64.MAX
     for d in x.routes {
         if d.retry > tick { ns = std.num.min(ns, d.retry - tick); continue }
-        if d.listen || !d.peers.is_empty() || d.pending != 0 || d.job is .Some(_) || d.writing != 0 { return 50000000 }
+        if d.pending != 0 || d.job is .Some(_) || d.writing != 0 { return 50000000 }
+        for p in d.peers { if p.dialing || !p.talk.ready || !p.talk.outbox.is_empty() { return 50000000 } }
+        // An idle connection only needs a look now and then, for heartbeats and new subscribers.
+        if d.listen || !d.peers.is_empty() { ns = std.num.min(ns, 1000000000) }
     }
     ns
 }

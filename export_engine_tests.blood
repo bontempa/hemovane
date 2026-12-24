@@ -107,3 +107,27 @@ test "exports: disabled sections never open" {
         assert x.routes.is_empty()
     }
 }
+
+test "a system's missing readings are left out, not sent as zero" {
+    let b = Batch { at: 1, host: "h", samples: [
+        Sample { table: "cpu", fields: [Field { name: "total", number: .Some(1.0) }, Field { name: "iowait", number: .Some(0.0) }] },
+        Sample { table: "raid", key: "md0", fields: [Field { name: "present", number: .Some(0.0) }] } ] }
+    let out = offered(move b, ["raid", "cpu.iowait"])
+    assert out.samples.len() == 1 && out.samples[0].fields.len() == 1 && out.samples[0].fields[0].name == "total"
+}
+
+test "a ZeroMQ publisher may listen and PostgreSQL tables are prepared once" {
+    let t = ExportTarget { name: "z", kind: "zeromq", host: "127.0.0.1", options: [Entry { section: "export", name: "z", key: "listen", value: "yes", line: 1 }] }
+    assert binary_check(t) == ""
+    let p = ExportTarget { name: "p", kind: "postgres", user: "u" }
+    let k = Talk { kind: "postgres", step: 5, ready: true, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() }
+    let b = Batch { at: 1, host: "h", samples: [Sample { table: "cpu", fields: [Field { name: "total", number: .Some(1.0) }] }] }
+    binary_send(p, mut k, b)
+    let first = std.text.from_utf8_lossy(k.outbox.view_of())
+    assert first.contains("CREATE TABLE") && first.contains("ADD COLUMN")
+    k.outbox.clear()
+    k.ready = true
+    binary_send(p, mut k, b)
+    let second = std.text.from_utf8_lossy(k.outbox.view_of())
+    assert second.contains("INSERT INTO") && !second.contains("CREATE TABLE") && !second.contains("ADD COLUMN")
+}

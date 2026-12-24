@@ -54,6 +54,8 @@ pub struct Talk {
     /// Whatever the protocol must remember between messages.
     pub memo: Vec<u8> = []
     pub count: u64 = 0
+    /// Tables and columns already prepared over this connection.
+    pub known: Vec<str> = []
     /// Set once the peer accepts data, and cleared while an answer to a batch is awaited.
     pub ready: bool = false
     /// Why the conversation cannot go on. Never holds a secret.

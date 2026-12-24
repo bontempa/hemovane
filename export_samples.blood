@@ -255,7 +255,20 @@ priv fn samples_at(r: Report, at: u64) -> Batch {
             if !s.fields.is_empty() { b.samples.push(move s) }
         }
     }
-    b
+    offered(move b, r.missing)
+}
+
+/// Leave out what this system does not offer: an absent reading is not a zero.
+priv fn offered(move b: Batch, missing: Vec<str>) -> Batch {
+    if missing.is_empty() { return b }
+    let out = Batch { at: b.at, host: b.host.clone() }
+    for s in b.samples {
+        if missing.contains(s.table) { continue }
+        let row = Sample { table: s.table.clone(), key: s.key.clone() }
+        for f in s.fields { if !missing.contains("${s.table}.${f.name}") { row.fields.push(f.clone()) } }
+        if !row.fields.is_empty() { out.samples.push(move row) }
+    }
+    out
 }
 
 /// Sum only the fields we publish. An unreadable counter makes the group total unknown.
