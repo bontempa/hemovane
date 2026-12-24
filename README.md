@@ -4,7 +4,10 @@
 
 A small system monitor written in [Blood](https://github.com/anomalyco/blood), for Linux and macOS. It shows processors, memory, temperatures, network, disks, storage, containers and processes, in a browser, live in the terminal, or as plain text and JSON. It keeps a day of history, raises alerts and can send its readings to 22 other systems.
 
-<img src="docs/web-dark.png" width="820" alt="The web page: open alerts, processor, memory, disk and temperature with small charts, and the busiest programs">
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/web-light.png">
+  <img src="docs/web-dark.png" width="820" alt="The web page with invented data: system status, processor, memory, disk and temperature with small charts, then network, storage, programs and containers">
+</picture>
 
 One program of about 3.5 MB, one thread, and about 7 MB of memory while it serves the page.
 
@@ -86,7 +89,7 @@ The `/api/5` routes let a dashboard made for Glances read either program. Histor
 
 ### Who can see it
 
-The server only reads: it cannot end a process or change a setting. Without a password it shows process and container names to anyone who can reach it, so keep it on loopback or a network you trust. Command lines often hold secrets and stay hidden unless you set a password or pass `--show-commands`.
+The server only reads: it cannot end a process or change a setting. Without a password it shows process, user and container names, and the addresses of other machines you list, to anyone who can reach it. Keep it on loopback or a network you trust. Command lines often hold secrets and stay hidden unless you set a password or pass `--show-commands`.
 
 ```sh
 umask 077

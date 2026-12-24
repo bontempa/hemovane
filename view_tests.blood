@@ -92,8 +92,7 @@ test "macOS pressure replaces unavailable counters in live and plain reports" {
 
 test "a missing container CPU column is omitted from the header and raw groups" {
     let r = crowded_report()
-    r.missing = words(MAC_MISSING)
-    r.missing.push("containers.cpu_percent")
+    r.missing = ["containers.cpu_percent"]
     let ui = Screen { top: 0 }
     let p = new_page(120, false, false)
     draw(mut p, r, r.tasks, mut ui)
@@ -101,4 +100,13 @@ test "a missing container CPU column is omitted from the header and raw groups" 
     assert text.contains("containers") && text.contains("mem/lim") && !text.contains("cpu%")
     let body = selected_value(line_source(r, 1), "containers", true)?
     assert body.contains("memory_usage") && !body.contains("cpu_percent")
+    // macOS names its containers but knows neither figure.
+    r.missing = words(MAC_MISSING)
+    let plain = new_page(120, false, false)
+    let again = Screen { top: 0 }
+    draw(mut plain, r, r.tasks, mut again)
+    let shown = plain.out.to_str()?
+    let list = r.containers ?? []
+    assert shown.contains("containers") && shown.contains(list[0].name)
+    for title in ["cpu%", "mem/lim", "net i/o", "disk r/w"] { assert !shown.contains(title) }
 }

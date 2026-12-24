@@ -478,6 +478,16 @@ priv fn step_exports(mut x: ExportState, tick: u64, now: u64) needs { std.sys.Fs
     }
 }
 
+/// Whether a batch is still on its way. A destination that is waiting to try again does not count.
+priv fn exports_busy(x: ExportState, tick: u64) -> bool {
+    for d in x.routes {
+        if d.retry > tick { continue }
+        if d.pending != 0 || d.writing != 0 || d.job is .Some(_) { return true }
+        for p in d.peers { if p.sending != 0 || !p.talk.outbox.is_empty() { return true } }
+    }
+    false
+}
+
 priv fn wait_exports(x: ExportState, tick: u64) -> u64 {
     let ns = std.u64.MAX
     for d in x.routes {

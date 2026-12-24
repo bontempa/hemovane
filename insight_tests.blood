@@ -22,12 +22,12 @@ test "model input uses only measurements and program labels" {
 test "status and provider errors have a closed vocabulary" {
     let out = Insight { state: "failed" }
     insight_accept(mut out, "STATUS: broken\nsecret", 2)
-    assert out.state == "ready" && out.status.is_empty() && out.text == "STATUS: broken secret"
+    assert out.state == "ready" && out.status.is_empty() && out.text == "STATUS: broken\nsecret"
     insight_accept(mut out, " ## **StAtUs:** `CRITICAL` \nHigh load.", 3)
     assert out.status == "critical" && out.text == "High load."
     insight_accept(mut out, "STATUS: degraded\r\n\u{1b}Hi\u{85}\n${std.text.repeat("λ", 3000)}", 3)
     assert out.state == "ready" && out.at == 3 && out.status == "degraded"
-    assert out.text.starts_with("Hi λ") && std.text.char_count(out.text) == 2000
+    assert out.text.starts_with("Hi\nλ") && std.text.char_count(out.text) == 2000
     assert insight_error("403") == "bad key" && insight_error("429") == "too many requests"
     assert insight_error("404") == "unknown model or address" && insight_error("500") == "the service has a problem"
 }
@@ -53,4 +53,12 @@ test "reject user information and ambiguous curl addresses" {
     assert link_target("file:///data") is .None
     assert link_target("https://example.com/v1") is .Some(_)
     assert link_target("http://[::1]:11434") is .Some(_)
+}
+
+test "a health report keeps its lines but no control characters" {
+    let x = Insight {}
+    insight_accept(mut x, "Status: ok\r\nAll is well.\r\n- Disk: fine\n\u{1b}[31m- Memory:\tfine", 5)
+    assert x.status == "ok" && x.state == "ready"
+    assert x.text == "All is well.\n- Disk: fine\n[31m- Memory: fine"
+    assert link_plain("one\ntwo", 20) == "one two"
 }

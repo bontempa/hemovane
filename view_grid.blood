@@ -14,7 +14,7 @@ pub struct Section {
     pub shown: u64 = 0
     pub column: u64 = 0
     pub heading: bool = false
-    pub hide_cpu: bool = false
+    pub absent: Vec<str> = []
 }
 
 pub struct Grid {
@@ -173,11 +173,23 @@ priv fn container_columns(width: u64, c: ContainerLine) -> str {
     let label = std.num.min(26, std.num.max(10, growth(pair * 3 + 20, width)))
     let text = left(shorten(c.name, label), label)
     if !c.cpu.is_empty() { text.push(" ${right(c.cpu, 6)}") }
-    for field in [right(c.mem, pair), right(c.net, pair), right(c.disk, pair), c.status.clone()] {
+    let fields: Vec<str> = []
+    for cell in [c.mem.clone(), c.net.clone(), c.disk.clone()] { if !cell.is_empty() { fields.push(right(cell, pair)) } }
+    fields.push(c.status.clone())
+    for field in fields {
         if char_count(text) + 1 + char_count(field) > width { break }
         text.push(" $field")
     }
     text
+}
+
+/// Leaves out the columns this system has nothing for, in the heading and in every row alike.
+priv fn known_columns(move c: ContainerLine, missing: Vec<str>) -> ContainerLine {
+    if missing.contains("containers.cpu_percent") { c.cpu = "" }
+    if missing.contains("containers.memory_usage") { c.mem = "" }
+    if missing.contains("containers.received") { c.net = "" }
+    if missing.contains("containers.read") { c.disk = "" }
+    c
 }
 
 priv fn container_tiles(mut g: Grid, list: Vec<Crate>, ui: Screen) {
@@ -189,16 +201,16 @@ priv fn container_tiles(mut g: Grid, list: Vec<Crate>, ui: Screen) {
     let wide = g.width >= 76
     for c in rows {
         let mem = if c.memory_limit > 0 { pair_size(c.memory, c.memory_limit, wide) } else { size(c.memory) }
-        let text = container_columns(g.width, ContainerLine {
+        let text = container_columns(g.width, known_columns(ContainerLine {
             name: c.name.clone()
-            cpu: if ui.absent.contains("containers.cpu_percent") { "" } else { tenths(c.cpu) }
-            mem: if ui.absent.contains("containers.memory_usage") { "-" } else { mem }
-            net: if ui.absent.contains("containers.network") { "-" } else { pair_size(c.received, c.sent, wide) }
-            disk: if ui.absent.contains("containers.diskio") { "-" } else { pair_size(c.read, c.written, wide) }
+            cpu: tenths(c.cpu)
+            mem: mem
+            net: pair_size(c.received, c.sent, wide)
+            disk: pair_size(c.read, c.written, wide)
             status: c.status.clone()
-        })
+        }, ui.absent))
         if ui.commands && !c.command.is_empty() { text.push("  ${c.command}") }
-        else { text.push("  ${c.engine}  ${c.image}  ${c.ports}  ${span(c.age)}") }
+        else { text.push("  ${c.engine}  ${c.image}  ${c.ports}${if ui.absent.contains("containers.started_at") { "" } else { "  ${span(c.age)}" }}") }
         tile(mut g, "p", text, if c.status == "unhealthy" { .Hot } else { .Plain })
     }
 }

@@ -166,6 +166,7 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
     defer Tls.stop()
     policy.docs = policy.docs && !s.no_docs
     policy.history = policy.history && !s.no_history && !s.quiet
+    if !s.mcp_path.is_empty() { policy.mcp_path = s.mcp_path.clone() }
     if !s.quiet { encrypt_web(policy)? }
     let secure = !policy.cert.is_empty()
     let engines = open_engines()
@@ -268,6 +269,14 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
                 }
             } else { client_event(state, mut watcher_state, mut gate, mut poll, mut clients, e, at) }
         }
+    }
+    // The last reading was only just handed over: give it a moment to arrive.
+    let limit = std.sys.Clock.now() + 3000000000
+    while std.sys.Clock.now() < limit {
+        let now = std.sys.Clock.now()
+        step_exports(mut watcher_state.exports, now, wall_seconds())
+        if !exports_busy(watcher_state.exports, now) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
     }
 }
 
