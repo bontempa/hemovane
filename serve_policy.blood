@@ -1,0 +1,149 @@
+/// Server settings and address limits. Never trust a forwarded address.
+namespace hemovane
+
+pub struct WebPolicy {
+    pub prefix: str = ""
+    pub docs: bool = true
+    pub history: bool = true
+    pub mcp_path: str = "/mcp"
+    pub hosts: Vec<str> = []
+    pub frames: str = ""
+    pub origins: Vec<str> = []
+    pub cert: str = ""
+    pub key_file: str = ""
+    pub cert_line: u64 = 0
+    pub key_line: u64 = 0
+    pub rate: u64 = 0
+    pub failures: u64 = 10
+}
+
+priv fn web_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn valid_prefix(v: str) -> bool {
+    if !v.starts_with("/") || v.contains("//") || v.len() > 256 { return false }
+    for part in v.split("/") {
+        if part == "." || part == ".." { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !web_letter(c) && c != '-' && c != '_' && c != '.' && c != '~' { return false }
+        }
+    }
+    true
+}
+
+priv fn web_host(v: str) -> str {
+    if v.is_empty() || v.len() > 300 { return "" }
+    if v.starts_with("[") {
+        let end = v.find("]") ?? return ""
+        if !v.contains(":") || !host_allowed(v, "") { return "" }
+        return std.text.lower(v[0..end + 1].clone())
+    }
+    let cut = v.find(":") ?? v.len()
+    if cut < v.len() {
+        let port = v[cut + 1..].clone()
+        if !is_number(port) || (std.num.parse_u64(port) ?? 65536) > 65535 { return "" }
+    }
+    for part in v[0..cut].clone().split(".") {
+        if part.is_empty() || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return "" }
+        for i in 0..part.len() { if !web_letter(part.byte(i)) && part.byte(i) != '-' && part.byte(i) != '_' { return "" } }
+    }
+    std.text.lower(v[0..cut].clone())
+}
+
+priv fn web_origin(v: str) -> bool {
+    if v.starts_with("https://") { return !web_host(v[8..].clone()).is_empty() }
+    if v.starts_with("http://") { return !web_host(v[7..].clone()).is_empty() }
+    false
+}
+
+priv fn open_web(c: Rules) -> WebPolicy fails { Usage } {
+    let p = WebPolicy {}
+    let seen: Vec<str> = []
+    for e in entries_of(c, "server", "") {
+        let k = e.key.clone()
+        let v = e.value.clone()
+        let bad = Usage { message: "line ${e.line}: check $k in [server]" }
+        for key in seen { if k == key { fail bad } }
+        seen.push(k.clone())
+        if v.is_empty() || v.len() > 4095 { fail bad }
+        if k == "url_prefix" {
+            if !valid_prefix(v) { fail bad }
+            p.prefix = if v.ends_with("/") { v[0..v.len() - 1].clone() } else { v.clone() }
+        } else if k == "docs" || k == "history" {
+            if v != "yes" && v != "no" { fail bad }
+            if k == "docs" { p.docs = v == "yes" } else { p.history = v == "yes" }
+        } else if k == "mcp_path" {
+            if !valid_prefix(v) || v == "/" || v == "/health" || v == "/metrics" || v == "/docs" || v == "/api" || v.starts_with("/api/") { fail bad }
+            p.mcp_path = v.clone()
+        } else if k == "certificate" { p.cert = v.clone(); p.cert_line = e.line }
+        else if k == "key_file" { p.key_file = v.clone(); p.key_line = e.line }
+        else if k == "rate_limit" || k == "failed_logins" {
+            let n = std.num.parse_u64(v) ?? fail bad
+            if !is_number(v) || n > 1000000 || (k == "failed_logins" && n == 0) { fail bad }
+            if k == "rate_limit" { p.rate = n } else { p.failures = n }
+        } else if k == "allowed_hosts" || k == "frame_origins" || k == "cors_origins" {
+            for group in v.split(",") {
+                let items = words(group)
+                if items.len() == 0 { fail bad }
+                for item in items {
+                    if k == "allowed_hosts" {
+                        if web_host(item).is_empty() { fail bad }
+                        p.hosts.push(std.text.lower(item))
+                    } else if k == "frame_origins" {
+                        if !web_origin(item) && item != "'self'" { fail bad }
+                        p.frames.push(" $item")
+                    } else {
+                        if item != "*" && !web_origin(item) { fail bad }
+                        p.origins.push(item.clone())
+                    }
+                }
+            }
+        } else { fail bad }
+    }
+    if p.cert.is_empty() != p.key_file.is_empty() {
+        fail Usage { message: "line ${p.cert_line + p.key_line}: give both certificate and key_file" }
+    }
+    p
+}
+
+priv fn encrypt_web(p: WebPolicy) needs { Tls } fails { Usage } {
+    if p.cert.is_empty() { return }
+    let status = Tls.start(p.cert, p.key_file)
+    if status == 1 { fail Usage { message: "line ${p.cert_line}: encryption needs OpenSSL 3" } }
+    if status == 2 { fail Usage { message: "line ${p.cert_line}: cannot read the certificate chain" } }
+    if status == 3 { fail Usage { message: "line ${p.key_line}: give a private key file only its owner can read" } }
+    if status != 0 { fail Usage { message: "line ${p.key_line}: give an unencrypted key matching the certificate" } }
+}
+
+const WEB_MINUTE: u64 = 60000000000
+pub struct Visitor {
+    pub address: str
+    pub seen: u64
+    pub credit: u64
+    pub since: u64 = 0
+    pub failures: u64 = 0
+}
+
+priv fn visitor(mut rows: Vec<Visitor>, address: str, now: u64, rate: u64) -> u64 {
+    let oldest: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].address == address { return i }
+        if rows[i].seen < rows[oldest].seen { oldest = i }
+    }
+    let fresh = Visitor { address: address.clone(), seen: now, credit: rate * WEB_MINUTE }
+    if rows.len() == 1024 { rows[oldest] = move fresh; return oldest }
+    rows.push(move fresh)
+    rows.len() - 1
+}
+
+priv fn take_credit(mut row: Visitor, now: u64, rate: u64) -> bool {
+    let elapsed = std.num.min(WEB_MINUTE, growth(row.seen, now))
+    row.seen = now
+    if rate == 0 { return true }
+    row.credit = std.num.min(rate * WEB_MINUTE, row.credit + elapsed * rate)
+    if row.credit < WEB_MINUTE { return false }
+    row.credit -= WEB_MINUTE
+    true
+}

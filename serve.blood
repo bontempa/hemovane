@@ -11,6 +11,7 @@ pub struct Served {
     pub prefix: str
     pub now: u64
     pub history: History = History {}
+    pub policy: WebPolicy = WebPolicy {}
     pub token: Vec<u8> = []
     pub reveal: bool = false
     /// The settings in force. Never show `hooks` or the values of `entries` to a visitor.
@@ -28,6 +29,10 @@ pub struct Request {
     /// Request line and headers, as received.
     pub head: str = ""
     pub body: str = ""
+    pub length: u64 = 0
+    pub cors: str = ""
+    pub gzip: bool = false
+    pub auth: str = ""
 }
 
 /// A reply before it becomes bytes.
@@ -58,26 +63,6 @@ priv fn host_allowed(header: str, own: str) -> bool {
     (try std.sys.SocketAddr.parse_ip(name, 1)).is_ok()
 }
 
-/// The path of an acceptable request, or the refusal to send.
-priv fn request_path(head: str, own: str) -> Result<str, Reply> {
-    let lines = head.split("\r\n")
-    let first = lines[0].split(" ")
-    if first.len() != 3 || !first[1].starts_with("/") || (first[2] != "HTTP/1.0" && first[2] != "HTTP/1.1") { return .Err(refuse("400 Bad Request")) }
-    if first[0] != "GET" && first[0] != "HEAD" { return .Err(refuse("405 Method Not Allowed")) }
-    let hosts: u64 = 0
-    let good = false
-    for i in 1..lines.len() {
-        if lines[i].is_empty() { break }
-        let colon = lines[i].find(":") ?? 0
-        if colon > 0 && std.text.lower(lines[i][0..colon].clone()) == "host" {
-            hosts += 1
-            good = host_allowed(lines[i][colon + 1..].clone(), own)
-        }
-    }
-    if hosts != 1 || !good { return .Err(refuse("403 Forbidden")) }
-    .Ok(first[1].clone())
-}
-
 priv fn new_request(method: str, target: str, head: str, body: str) -> Request {
     let cut = target.find("?") ?? target.len()
     let query = if cut < target.len() { target[cut + 1..].clone() } else { "" }
@@ -87,7 +72,9 @@ priv fn new_request(method: str, target: str, head: str, body: str) -> Request {
 priv fn route(s: Served, q: Request) -> Reply {
     let path = q.path.clone()
     let query = q.query.clone()
-    if path != "/health" && !authorized(q.head, s.token) { return refuse("401 Unauthorized") }
+    if !s.page && (path == "/" || path == "/docs") { return refuse("404 Not Found") }
+    if !s.policy.docs && (path == "/docs" || path == "/api/openapi.json") { return refuse("404 Not Found") }
+    if q.method == "POST" && path != s.policy.mcp_path { return refuse("405 Method Not Allowed") }
     if path == "/metrics" { return Reply { status: "200 OK", kind: "text/plain; version=0.0.4; charset=utf-8", body: metrics(s.report) } }
     if path == "/api/history" {
         if query == "span=day" { return json_reply(history_json(s.history.day, s.now, 86400, 60)) }
@@ -107,18 +94,42 @@ priv fn route(s: Served, q: Request) -> Reply {
         return api_route(s, q)
     }
     if path == "/docs" || path == "/api/openapi.json" { return docs_route(s, path) }
-    if s.mcp && path == "/mcp" { return mcp_route(s, q) }
+    if s.mcp && path == s.policy.mcp_path { return mcp_route(s, q) }
     refuse("404 Not Found")
 }
 
-priv fn reply_bytes(r: Reply, with_body: bool) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(if with_body { r.body.len() + 512 } else { 512 })
-    b.push_str("HTTP/1.1 ${r.status}\r\nContent-Type: ${r.kind}\r\nContent-Length: ${r.body.len()}\r\n")
+priv fn reply_bytes(r: Reply, q: Request, p: WebPolicy) -> std.bytes.Bytes {
+    let zipped: Vec<u8> = []
+    // Bound per-pass CPU and compressor scratch space, even for a large history.
+    if q.gzip && r.body.len() > 4096 && r.body.len() <= 131072 {
+        zipped = std.compress.gzip.compress_level(r.body, 1)
+    }
+    let gzip = zipped.len() > 0 && zipped.len() < r.body.len()
+    let size = if gzip { zipped.len() } else { r.body.len() }
+    let with_body = q.method != "HEAD"
+    let b = std.bytes.Bytes.with_capacity((if with_body { size } else { 0 }) + 640 + p.frames.len() + q.cors.len())
+    b.push_str("HTTP/1.1 ${r.status}\r\nContent-Type: ${r.kind}\r\nContent-Length: $size\r\n")
+    if gzip { b.push_str("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n") }
     if r.status == "401 Unauthorized" { b.push_str("WWW-Authenticate: Basic realm=\"hemovane\", charset=\"UTF-8\"\r\n") }
-    if r.status == "405 Method Not Allowed" { b.push_str("Allow: GET, HEAD\r\n") }
-    b.push_str("Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n")
-    b.push_str("Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'\r\n\r\n")
-    if with_body { b.push_str(r.body) }
+    if r.status == "405 Method Not Allowed" {
+        if q.path == "/api/5/token" || q.path == "/api/insight" { b.push_str("Allow: POST\r\n") }
+        else { b.push_str("Allow: GET, HEAD\r\n") }
+    }
+    if r.status == "429 Too Many Requests" { b.push_str("Retry-After: 60\r\n") }
+    if r.status == "308 Permanent Redirect" { b.push_str("Location: ${p.prefix}/\r\n") }
+    if !q.cors.is_empty() {
+        b.push_str("Access-Control-Allow-Origin: ${q.cors}\r\nVary: Origin\r\n")
+        if q.cors != "*" { b.push_str("Access-Control-Allow-Credentials: true\r\n") }
+        if q.method == "OPTIONS" { b.push_str("Access-Control-Allow-Methods: GET, HEAD\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\n") }
+    }
+    b.push_str("Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n")
+    if p.frames.is_empty() { b.push_str("X-Frame-Options: DENY\r\n") }
+    b.push_str("Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'")
+    if !p.frames.is_empty() { b.push_str("; frame-ancestors${p.frames}") }
+    b.push_str("\r\n\r\n")
+    if with_body {
+        if gzip { b.push_bytes(zipped) } else { b.push_str(r.body) }
+    }
     b
 }
 
@@ -126,30 +137,45 @@ priv fn wall_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns
 
 /// Samples on a steady beat and answers requests in between, until told to stop.
 priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Signals, Native, Tls } fails { std.sys.IoError, Usage } {
-    let .Some(secret) = credentials(s.password_file) else { fail Usage { message: "password file must be private and contain one name:password line" } }
+    let .Some(line) = password_line(s.password_file) else { fail Usage { message: "password file must be private and contain one name:password line" } }
+    let hashed = hashed_line(line)?
+    let secret = basic_token(line) ?? ""
+    let key = std.sys.Random.bytes(32) ?? fail Usage { message: "cannot get a random signing key" }
+    let gate = Gate { key: move key, record: if hashed { line.clone() } else { "" } }
+    defer stop_gate(move gate)
     let warned = false
     let addr = std.sys.SocketAddr.parse_ip(s.bind, s.port.to_u16()) ?? fail Usage { message: "--bind needs an IP address" }
     let page = Native.page_size()
     let hz = Native.clock_ticks()
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer close_signals(move watcher)
-    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
-    defer std.sys.Net.close_quiet(move listener)
-    std.sys.Net.set_nonblocking(listener, true)?
     let poll = std.sys.Poll.open()?
     defer close_poll(mut poll)
-    std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let sockets: Vec<std.os.Fd> = []
+    defer close_web_sockets(move sockets)
+    if !s.quiet {
+        sockets.push(std.sys.Net.listen(addr, std.sys.ListenOptions {})?)
+        std.sys.Net.set_nonblocking(sockets[0], true)?
+        std.sys.Poll.register(mut poll, sockets[0].borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    }
     if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
         std.sys.Poll.register(mut poll, fd.raw_fd(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
     }
     let watcher_state = new_watcher(s)?
     defer stop_watcher(move watcher_state)
+    let policy = open_web(watcher_state.rules)?
+    defer Tls.stop()
+    policy.docs = policy.docs && !s.no_docs
+    policy.history = policy.history && !s.no_history && !s.quiet
+    if !s.quiet { encrypt_web(policy)? }
+    let secure = !policy.cert.is_empty()
     let engines = open_engines()
     defer close_engines(move engines)
     let before = take_snapshot(mut engines, s.skip)
     std.sys.Clock.sleep(std.time.millis(500))
     let after_first = take_snapshot(mut engines, s.skip)
     let state = Served {
+        policy: move policy
         token: padded_token(secret)
         reveal: s.show_commands || !secret.is_empty()
         report: compare(before, after_first, page, hz, .Cpu)
@@ -164,10 +190,16 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
         mcp: s.mcp
     }
     observe(mut watcher_state, mut state.report, state.now)
-    remember(mut state.history, point_at(state.report, state.now))
+    if state.policy.history { remember(mut state.history, point_at(state.report, state.now)) }
     export_report(s.export, state.report, state.now, mut warned)
     before = move after_first
-    std.sys.Stdio.eprintln("hemovane: listening on ${addr.text()}")
+    let browser: Vec<Errand> = []
+    defer stop_browser(move browser)
+    if !s.quiet {
+        std.sys.Stdio.eprintln("hemovane: listening on ${addr.text()}")
+        if s.open_page && state.page { launch_browser(s, state.policy, mut browser, std.sys.Clock.now()) }
+    }
+    let readings: u64 = 1
     let step = s.interval * 1000000000
     let due = std.sys.Clock.now() + step
     let events: Vec<std.sys.PollEvent> = []
@@ -175,15 +207,16 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
     defer close_clients(mut poll, move clients)
     let next_token: u64 = 3
     let resume: u64 = 0
-    while true {
+    while s.stop_after == 0 || readings < s.stop_after {
         let now = std.sys.Clock.now()
         if now >= due {
             let after = take_snapshot(mut engines, s.skip)
             state.report = compare(before, after, page, hz, .Cpu)
             state.now = wall_seconds()
             observe(mut watcher_state, mut state.report, state.now)
-            remember(mut state.history, point_at(state.report, state.now))
+            if state.policy.history { remember(mut state.history, point_at(state.report, state.now)) }
             export_report(s.export, state.report, state.now, mut warned)
+            readings += 1
             before = move after
             // Skip missed beats, but never add collection time to the interval.
             due += ((std.sys.Clock.now() - due) / step + 1) * step
@@ -192,11 +225,20 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
         step_watcher(mut watcher_state, now, wall_seconds())
         let idle = wait_watcher(watcher_state, now)
         let wake = if idle < growth(now, due) { now + idle } else { due }
+        if browser.len() != 0 {
+            if poll_errand(mut browser[0], now).is_some() {
+                if browser.try_remove(0) is .Some(done) { end_errand(move done) }
+            } else { wake = std.num.min(wake, now + 50000000) }
+        }
         if resume != 0 {
             if now >= resume {
-                std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+                std.sys.Poll.register(mut poll, sockets[0].borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
                 resume = 0
             } else { wake = std.num.min(wake, resume) }
+        }
+        if gate.checks.len() > 0 {
+            finish_checks(state, mut watcher_state, mut gate, mut poll, mut clients, now)
+            wake = std.num.min(wake, now + 10000000)
         }
         let i: u64 = 0
         while i < clients.len() {
@@ -211,14 +253,30 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
             if at >= due { break }
             if e.token.raw == 1 {
                 next_token += 1
-                if (try accept_client(mut poll, listener, mut clients, next_token, at)) is .Err(err) {
+                if (try accept_client(mut poll, sockets[0], mut clients, next_token, at, secure)) is .Err(err) {
                     // An exhausted descriptor table leaves the listener continuously readable.
                     if err.kind != .WouldBlock {
-                        std.sys.Poll.deregister(mut poll, listener.borrow().raw_fd())?
+                        std.sys.Poll.deregister(mut poll, sockets[0].borrow().raw_fd())?
                         resume = at + ACCEPT_BACKOFF
                     }
                 }
-            } else { client_event(state, mut poll, mut clients, e, at) }
+            } else { client_event(state, mut watcher_state, mut gate, mut poll, mut clients, e, at) }
         }
     }
+}
+
+priv fn close_web_sockets(move sockets: Vec<std.os.Fd>) needs { std.sys.Net } {
+    for fd in move sockets { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn launch_browser(s: Settings, p: WebPolicy, mut browser: Vec<Errand>, now: u64) needs { Tls, std.sys.Process } {
+    let scheme = if p.cert.is_empty() { "http" } else { "https" }
+    let host = if s.bind.contains(":") { "[::1]" } else { "127.0.0.1" }
+    let command = if Tls.macos() == 1 { "open" } else { "xdg-open" }
+    let args: Vec<str> = [command, "$scheme://$host:${s.port}${p.prefix}/"]
+    if send_errand(args, "", 4096, now, 10) is .Some(job) { browser.push(move job) }
+}
+
+priv fn stop_browser(move browser: Vec<Errand>) needs { std.sys.Process } {
+    for job in move browser { end_errand(move job) }
 }

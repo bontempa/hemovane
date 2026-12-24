@@ -1,6 +1,15 @@
-/// Encryption for the web server through the system's own OpenSSL, loaded only when asked for.
+/// The only native operations needed by the HTTP server and password prompt.
 namespace hemovane
 
 pub extern service Tls {
-    fn available() -> i32 = "hemovane_tls_available";
+    fn start(cert: [u8], key: [u8]) -> i32 = "hemovane_tls_start";
+    fn stop() = "hemovane_tls_stop";
+    fn attach(fd: i32) -> u64 = "hemovane_tls_attach";
+    fn receive(id: u64, mut data: [u8]) -> i32 = "hemovane_tls_read";
+    fn send(id: u64, data: [u8]) -> i32 = "hemovane_tls_write";
+    fn finish(id: u64) -> i32 = "hemovane_tls_finish";
+    fn release(id: u64) = "hemovane_tls_release";
+    fn address(fd: i32, mut data: [u8]) -> u64 = "hemovane_address";
+    fn macos() -> i32 = "hemovane_macos";
+    fn prompt(label: [u8], mut data: [u8]) -> u64 = "hemovane_prompt";
 }

@@ -9,7 +9,7 @@ priv fn basic_token(line: str) -> Option<str> {
 }
 
 /// Check the actual open descriptor, not a path that could be swapped before reading.
-priv fn credentials(path: str) -> Option<str> needs { std.sys.Fs } {
+priv fn password_line(path: str) -> Option<str> needs { std.sys.Fs } {
     if path.is_empty() { return .Some("") }
     let result: Option<str> = try {
         let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
@@ -24,7 +24,15 @@ priv fn credentials(path: str) -> Option<str> needs { std.sys.Fs } {
     let end = text.len()
     if text.ends_with("\n") { end -= 1 }
     if text.ends_with("\r\n") { end -= 1 }
-    basic_token(text[0..end])
+    let line = text[0..end].clone()
+    if basic_token(line).is_none() { return .None }
+    .Some(line)
+}
+
+priv fn credentials(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return .Some("") }
+    let .Some(line) = password_line(path) else { return .None }
+    basic_token(line)
 }
 
 /// Pad once at startup. Comparison visits every byte even for a short token.
@@ -57,4 +65,91 @@ priv fn authorized(head: str, expected: Vec<u8>) -> bool {
         diff = diff | (b ^ expected[i])
     }
     diff == 0
+}
+
+const HASH_MARK: str = "pbkdf2_sha256"
+const PASSWORD_ROUNDS: u64 = 600000
+
+priv fn hash_parts(record: str) -> Option<Vec<str>> {
+    let parts = record.split("$")
+    if parts.len() != 4 || parts[0] != HASH_MARK || parts[2].is_empty() || parts[2].len() > 128 { return .None }
+    let rounds = std.num.parse_u64(parts[1]) ?? 0
+    if !is_number(parts[1]) || rounds == 0 || rounds > 2000000 { return .None }
+    let bytes = std.enc.base64_decode_vec(parts[3], .Standard) ?? return .None
+    if bytes.len() != 32 { return .None }
+    .Some(parts)
+}
+
+priv fn check_hash(record: str, basic: str) -> bool {
+    let colon = record.find(":") ?? return false
+    let .Some(p) = hash_parts(record[colon + 1..].clone()) else { return false }
+    let data = std.enc.base64_decode_vec(basic, .Standard) ?? return false
+    let line = std.text.from_utf8(data) ?? return false
+    let pos = line.find(":") ?? return false
+    if pos + 1 >= line.len() || line.len() > 1024 { return false }
+    let rounds = std.num.parse_u64(p[1]) ?? return false
+    let hash = std.crypto.pbkdf2_hmac_sha256(line[pos + 1..], p[2], rounds.to_u32(), 32) ?? return false
+    let expected = std.enc.base64_decode_vec(p[3], .Standard) ?? return false
+    let diff: u8 = 0
+    for i in 0..32 { diff = diff | (hash[i] ^ expected[i]) }
+    diff == 0 && record[0..colon] == line[0..pos]
+}
+
+priv fn password_helper(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio } {
+    if args.len() != 1 || args[0] != "--check-password-internal" { return .None }
+    let input = std.bytes.Bytes.new()
+    while input.len() <= 2400 {
+        let n = std.sys.Stdio.read_in_max(mut input, 2401 - input.len()) ?? return .Some(2)
+        if n == 0 { break }
+    }
+    let text = input.to_str() ?? return .Some(2)
+    let parts = text.split("\n")
+    if parts.len() != 2 || !check_hash(parts[0], parts[1]) { return .Some(1) }
+    std.sys.Stdio.write_out("ok") ?? return .Some(2)
+    .Some(0)
+}
+
+priv fn read_hidden(prompt: str) -> Option<str> needs { Tls } {
+    let buf: [u8; 1025] = [0; 1025]
+    let n = Tls.prompt(prompt, mut buf)
+    if n == 0 { return .None }
+    let text = std.text.from_utf8_slice(buf[0..n]) ?? return .None
+    .Some(text)
+}
+
+priv fn hash_password() needs { Tls, std.sys.Random, std.sys.Stdio } fails { Usage, std.sys.IoError } {
+    let bad = Usage { message: "enter a name and password at the terminal" }
+    let .Some(name) = read_hidden("Name: ") else { fail bad }
+    let .Some(password) = read_hidden("Password: ") else { fail bad }
+    let .Some(again) = read_hidden("Repeat password: ") else { fail bad }
+    if name.contains(":") || basic_token("$name:$password").is_none() { fail bad }
+    if password != again { fail Usage { message: "the passwords do not match" } }
+    let salt = std.enc.base64_str(std.sys.Random.bytes(18) ?? fail Usage { message: "could not make a random salt" }, .UrlNoPad)
+    let hash = std.crypto.pbkdf2_hmac_sha256(password, salt, PASSWORD_ROUNDS.to_u32(), 32) ?? fail Usage { message: "could not hash the password" }
+    let sep = "$"
+    std.sys.Stdio.write_out("$name:$HASH_MARK$sep$PASSWORD_ROUNDS$sep$salt$sep${std.enc.base64_str(hash, .Standard)}\n")?
+}
+
+priv fn jwt_header() -> str {
+    std.enc.base64_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}", .UrlNoPad)
+}
+
+priv fn issue_token(key: [u8], now: u64) -> Reply {
+    let claims = std.enc.base64_str("{\"iat\":$now,\"exp\":${now + 3600}}", .UrlNoPad)
+    let message = "${jwt_header()}.$claims"
+    let tag = std.enc.base64_str(std.crypto.hmac_sha256(key, message), .UrlNoPad)
+    json_reply("{\"access_token\":\"$message.$tag\",\"token_type\":\"bearer\",\"expires_in\":3600}")
+}
+
+priv fn bearer_ok(key: [u8], token: str, now: u64) -> bool {
+    let p = token.split(".")
+    if p.len() != 3 || p[0] != jwt_header() { return false }
+    let tag = std.enc.base64_decode_vec(p[2], .UrlNoPad) ?? return false
+    if !std.crypto.hmac_sha256_verify(key, "${jwt_header()}.${p[1]}", tag) { return false }
+    let bytes = std.enc.base64_decode_vec(p[1], .UrlNoPad) ?? return false
+    let text = std.text.from_utf8(bytes) ?? return false
+    let claims = std.json.Cursor.new(text)
+    let value = claims.field("exp") ?? return false
+    let exp = value.as_u64() ?? return false
+    now < exp && exp - now <= 3600
 }

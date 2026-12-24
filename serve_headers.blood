@@ -1,0 +1,100 @@
+namespace hemovane
+
+const BODY_LIMIT: u64 = 65536
+
+priv fn accepts_gzip(v: str) -> bool {
+    for item in std.text.lower(v).split(",") {
+        let parts = item.split(";")
+        if parts[0].trim() != "gzip" { continue }
+        if parts.len() == 1 { return true }
+        let quality = parts[1].trim().clone()
+        if !quality.starts_with("q=") { return false }
+        for i in 2..quality.len() { if quality.byte(i) >= '1' && quality.byte(i) <= '9' { return true } }
+    }
+    false
+}
+
+priv fn valid_header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !web_letter(c) && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn accepts_host(p: WebPolicy, host: str, own: str) -> bool {
+    let name = web_host(host)
+    if name.is_empty() { return false }
+    if p.hosts.len() == 0 { return host_allowed(host, own) }
+    for allowed in p.hosts { if allowed == host || allowed == name { return true } }
+    false
+}
+
+priv fn parse_head(head: str, own: str, p: WebPolicy) -> Result<Request, Reply> {
+    let bad = refuse("400 Bad Request")
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[1].starts_with("/") || (first[2] != "HTTP/1.0" && first[2] != "HTTP/1.1") { return .Err(bad) }
+    let q = new_request(first[0], first[1], head, "")
+    let method = q.method.clone()
+    if method != "GET" && method != "HEAD" && method != "POST" && method != "OPTIONS" { return .Err(refuse("405 Method Not Allowed")) }
+    let host = ""
+    let origin = ""
+    let content = ""
+    let length = ""
+    let transfer = false
+    let preflight = ""
+    let seen: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if line.is_empty() { break }
+        for j in 0..line.len() {
+            let c = line.byte(j)
+            if (c < 32 && (c != 9 || i == 0)) || c == 127 { return .Err(bad) }
+        }
+        if i == 0 { continue }
+        let colon = line.find(":") ?? 0
+        let name = std.text.lower(line[0..colon].clone())
+        if !valid_header_name(name) { return .Err(bad) }
+        let v = line[colon + 1..].trim().clone()
+        if name == "host" { host = std.text.lower(v) }
+        else if name == "origin" { origin = v.clone() }
+        else if name == "content-length" { length = v.clone() }
+        else if name == "content-type" { content = std.text.lower(v) }
+        else if name == "transfer-encoding" { transfer = true }
+        else if name == "authorization" { q.auth = v.clone() }
+        else if name == "access-control-request-method" { preflight = v.clone() }
+        else if name == "accept-encoding" { q.gzip = accepts_gzip(v) }
+        else if name == "expect" { return .Err(refuse("417 Expectation Failed")) }
+        else { continue }
+        if v.is_empty() { return .Err(bad) }
+        for key in seen { if name == key { return .Err(bad) } }
+        seen.push(name)
+    }
+    if !accepts_host(p, host, own) { return .Err(refuse("403 Forbidden")) }
+    if transfer && !length.is_empty() { return .Err(bad) }
+    if transfer || (method == "POST" && length.is_empty()) { return .Err(refuse("411 Length Required")) }
+    if !length.is_empty() {
+        if !is_number(length) { return .Err(bad) }
+        q.length = std.num.parse_u64(length) ?? std.u64.MAX
+        if q.length > BODY_LIMIT { return .Err(refuse("413 Content Too Large")) }
+        if q.length != 0 && method != "POST" { return .Err(bad) }
+    }
+    if method == "POST" {
+        let scheme = if p.cert.is_empty() { "http" } else { "https" }
+        if !origin.is_empty() && origin != "$scheme://$host" { return .Err(refuse("403 Forbidden")) }
+        if q.length > 0 && content.split(";")[0].trim() != "application/json" { return .Err(refuse("415 Unsupported Media Type")) }
+    } else if web_origin(origin) {
+        for allowed in p.origins {
+            if allowed == origin || allowed == "*" { q.cors = allowed.clone(); break }
+        }
+    }
+    if !p.prefix.is_empty() {
+        if q.path == p.prefix && (method == "GET" || method == "HEAD") { q.path = "" }
+        else if q.path.starts_with("${p.prefix}/") { q.path = q.path[p.prefix.len()..].clone() }
+        else { return .Err(refuse("404 Not Found")) }
+    }
+    if method == "OPTIONS" && (q.cors.is_empty() || (preflight != "GET" && preflight != "HEAD")) { return .Err(refuse("403 Forbidden")) }
+    .Ok(q)
+}

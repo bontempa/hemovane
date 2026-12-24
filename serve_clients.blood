@@ -15,6 +15,12 @@ pub struct Exchange {
     pub bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     pub sending: bool = false
     pub sent: u64 = 0
+    pub address: str = ""
+    pub q: Request = Request { path: "" }
+    pub offset: u64 = 0
+    pub waiting: bool = false
+    pub tls: u64 = 0
+    pub writable: bool = false
 }
 
 pub linear struct WebClient {
@@ -31,63 +37,118 @@ priv fn header_end(data: [u8], previous: u64) -> Option<u64> {
     .None
 }
 
-priv fn prepare_reply(s: Served, mut io: Exchange, previous: u64, now: u64, room: u64) -> bool {
-    let end = header_end(io.bytes.view_of(), previous) ?? 0
-    if end == 0 && io.bytes.len() < HEADER_LIMIT { return true }
-    // Ignore any pipelined bytes: the connection closes after the first response.
-    let head = std.text.from_utf8_lossy(io.bytes.view_of()[0..end])
-    let r = if end == 0 { refuse("431 Request Header Fields Too Large") } else {
-        match request_path(head, s.host) {
-            .Ok(target) => route(s, new_request(if head.starts_with("HEAD ") { "HEAD" } else { "GET" }, target, head, ""))
-            .Err(no) => no.clone()
+/// Wait for exactly the declared bytes. Never restart the five-second clock.
+priv fn receive_request(s: Served, mut io: Exchange, previous: u64) -> Option<Reply> {
+    if io.offset == 0 {
+        let end = header_end(io.bytes.view_of(), previous) ?? 0
+        let stop = if end == 0 { io.bytes.len() } else { end }
+        for i in previous..stop {
+            if io.bytes.view_of()[i] == 10 && (i == 0 || io.bytes.view_of()[i - 1] != 13) { return .Some(refuse("400 Bad Request")) }
         }
+        if end > HEADER_LIMIT || (end == 0 && stop >= HEADER_LIMIT) { return .Some(refuse("431 Request Header Fields Too Large")) }
+        if end == 0 { return .None }
+        let head = std.text.from_utf8_slice(io.bytes.view_of()[0..end]) ?? return .Some(refuse("400 Bad Request"))
+        if head.starts_with("HEAD ") { io.q.method = "HEAD" }
+        match parse_head(head, s.host, s.policy) {
+            .Err(no) => return .Some(no.clone())
+            .Ok(q) => io.q = q.clone()
+        }
+        io.offset = end
     }
-    let body = !head.starts_with("HEAD ")
-    // Charge allocated capacity, not just the unsent bytes.
-    if body && r.body.len() > room { r = refuse("503 Service Unavailable") }
-    io.bytes = reply_bytes(r, body)
-    if io.bytes.cap() > room { io.bytes = reply_bytes(refuse("503 Service Unavailable"), body) }
-    if io.bytes.cap() > room { return false }
+    let limit = io.offset + io.q.length
+    if io.bytes.len() >= limit {
+        io.q.body = std.text.from_utf8_slice(io.bytes.view_of()[io.offset..limit]) ?? return .Some(refuse("400 Bad Request"))
+        io.bytes = std.bytes.Bytes.new()
+    }
+    .None
+}
+
+priv fn queue_reply(p: WebPolicy, mut io: Exchange, r: Reply, now: u64, room: u64) -> bool {
+    if io.q.method == "HEAD" || r.body.len() <= room { io.bytes = reply_bytes(r, io.q, p) }
+    else { io.bytes = std.bytes.Bytes.new() }
+    if io.bytes.len() == 0 || io.bytes.cap() > room {
+        io.bytes = reply_bytes(refuse("503 Service Unavailable"), Request { method: io.q.method.clone(), path: "" }, WebPolicy {})
+    }
+    io.q = Request { path: "" }
     io.sending = true
     io.until = now + REPLY_NS
+    io.bytes.cap() <= room
+}
+
+priv fn interest(mut c: WebClient, mut poll: std.sys.Poller, writing: bool) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    if writing != c.io.writable {
+        let flag = if writing { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable }
+        std.sys.Poll.modify(mut poll, c.fd.borrow().raw_fd(), std.sys.Token { raw: c.token }, std.sys.Interest.of(flag))?
+        c.io.writable = writing
+    }
     true
 }
 
-/// At most one socket read or write per ready socket per pass. Level-triggered readiness does the rest.
-priv fn advance_client(s: Served, mut c: WebClient, mut poll: std.sys.Poller, now: u64, room: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+/// One application read or write per ready socket. TLS may need the opposite poll interest.
+priv fn advance_client(s: Served, mut w: Watcher, mut g: Gate, mut c: WebClient, mut poll: std.sys.Poller, now: u64, room: u64) -> bool needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Poll, Native, Tls } fails { std.sys.IoError } {
     if now >= c.io.until { return false }
+    if c.io.waiting { return true }
+    let tls = c.io.tls
     if c.io.sending {
-        let count = std.sys.Net.send_from(c.fd, c.io.bytes, c.io.sent)?
-        c.io.sent += count
-        return count > 0 && c.io.sent < c.io.bytes.len()
+        if tls == 0 {
+            let count = std.sys.Net.send_from(c.fd, c.io.bytes, c.io.sent)?
+            c.io.sent += count
+            return count > 0 && c.io.sent < c.io.bytes.len()
+        }
+        let n = if c.io.sent == c.io.bytes.len() { Tls.finish(tls) } else { Tls.send(tls, c.io.bytes.view_of()[c.io.sent..]) }
+        if n == 0 { return false }
+        if n > 0 { c.io.sent += n.to_u64() }
+        return interest(mut c, mut poll, n != -1)?
     }
     let previous = c.io.bytes.len()
-    if std.sys.Net.recv_upto(c.fd, mut c.io.bytes, HEADER_LIMIT - previous)? == 0 { return false }
-    if !prepare_reply(s, mut c.io, previous, now, room) { return false }
-    if c.io.sending {
-        std.sys.Poll.modify(mut poll, c.fd.borrow().raw_fd(), std.sys.Token { raw: c.token }, std.sys.Interest.of(.Writable))?
+    if tls == 0 {
+        let limit = if c.io.offset == 0 { HEADER_LIMIT } else { c.io.offset + c.io.q.length }
+        if std.sys.Net.recv_upto(c.fd, mut c.io.bytes, std.num.min(16384, limit - previous))? == 0 { return false }
+    } else {
+        // Read a whole TLS record so decrypted bytes never wait behind an idle descriptor.
+        let buf: [u8; 16384] = [0; 16384]
+        let n = Tls.receive(tls, mut buf)
+        if n == 0 { return false }
+        if n < 0 { return interest(mut c, mut poll, n == -2)? }
+        c.io.bytes.push_bytes(buf[0..n.to_u64()])
     }
-    true
+    if c.io.bytes.cap() > room {
+        if !queue_reply(s.policy, mut c.io, refuse("503 Service Unavailable"), now, room) { return false }
+        return interest(mut c, mut poll, true)?
+    }
+    let reply = receive_request(s, mut c.io, previous)
+    if reply.is_none() {
+        if c.io.bytes.len() > 0 { return interest(mut c, mut poll, false)? }
+        reply = admit(s, mut g, mut c.io, c.token, now)
+        if c.io.waiting {
+            std.sys.Poll.deregister(mut poll, c.fd.borrow().raw_fd())?
+            return true
+        }
+    }
+    let answer = reply ?? dispatch_web(s, mut w, c.io.q, g.key, now)
+    if !queue_reply(s.policy, mut c.io, answer, now, room) { return false }
+    interest(mut c, mut poll, true)?
 }
 
-priv fn close_client(mut poll: std.sys.Poller, move c: WebClient) needs { std.sys.Poll, std.sys.Net } {
+priv fn close_client(mut poll: std.sys.Poller, move c: WebClient) needs { std.sys.Poll, std.sys.Net, Tls } {
+    Tls.release(c.io.tls)
     let WebClient { fd, .. } = move c
     defer std.sys.Net.close_quiet(move fd)
     // Closing the descriptor also removes it from epoll if deregistration fails.
     if (try std.sys.Poll.deregister(mut poll, fd.borrow().raw_fd())).is_err() { return }
 }
 
-priv fn close_clients(mut poll: std.sys.Poller, move clients: Vec<WebClient>) needs { std.sys.Poll, std.sys.Net } {
+priv fn close_clients(mut poll: std.sys.Poller, move clients: Vec<WebClient>) needs { std.sys.Poll, std.sys.Net, Tls } {
     for c in move clients { close_client(mut poll, move c) }
 }
 
-priv fn drop_client(mut poll: std.sys.Poller, mut clients: Vec<WebClient>, i: u64) needs { std.sys.Poll, std.sys.Net } {
+priv fn drop_client(mut poll: std.sys.Poller, mut clients: Vec<WebClient>, i: u64) needs { std.sys.Poll, std.sys.Net, Tls } {
     if clients.try_remove(i) is .Some(c) { close_client(mut poll, move c) }
 }
 
-priv fn silent(io: Exchange) -> bool { !io.sending && io.bytes.len() == 0 }
+priv fn silent(io: Exchange) -> bool { !io.sending && !io.waiting && io.bytes.len() == 0 }
 
-priv fn accept_client(mut poll: std.sys.Poller, listener: std.os.Fd, mut clients: Vec<WebClient>, token: u64, now: u64) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+priv fn accept_client(mut poll: std.sys.Poller, listener: std.os.Fd, mut clients: Vec<WebClient>, token: u64, now: u64, secure: bool) needs { std.sys.Poll, std.sys.Net, Tls } fails { std.sys.IoError } {
     // Clients stay in arrival order. Protect partial requests and responses from eviction.
     if clients.len() == CLIENT_LIMIT {
         for i in 0..clients.len() {
@@ -101,27 +162,64 @@ priv fn accept_client(mut poll: std.sys.Poller, listener: std.os.Fd, mut clients
         std.sys.Net.close_quiet(move fd)
         fail err.clone()
     }
-    clients.push(WebClient { fd: move fd, token: token, io: Exchange { until: now + REQUEST_NS } })
+    let buf: [u8; 64] = [0; 64]
+    let n = Tls.address(raw, mut buf)
+    let address = std.text.from_utf8_lossy(buf[0..n])
+    let id = if secure { Tls.attach(raw) } else { 0 }
+    if secure && id == 0 { std.sys.Net.close_quiet(move fd); return }
+    clients.push(WebClient { fd: move fd, token: token, io: Exchange { until: now + REQUEST_NS, tls: id, address: address } })
 }
 
-priv fn reply_room(clients: Vec<WebClient>) -> u64 {
+priv fn reply_room(clients: Vec<WebClient>, current: u64) -> u64 {
+    // Leave headroom for the shared library, handshakes and per-socket record buffers.
+    let budget = if clients[current].io.tls == 0 { REPLY_BUDGET } else { REPLY_BUDGET / 3 }
     let used: u64 = 0
-    for c in clients { if c.io.sending { used += c.io.bytes.cap() } }
-    std.num.max(SMALL_REPLY, growth(used, REPLY_BUDGET - CLIENT_LIMIT * SMALL_REPLY))
+    for i in 0..clients.len() {
+        if i != current { used += clients[i].io.bytes.cap() + clients[i].io.q.head.len() + clients[i].io.q.body.len() }
+    }
+    std.num.max(SMALL_REPLY, growth(used, budget - CLIENT_LIMIT * SMALL_REPLY))
 }
 
-priv fn client_event(s: Served, mut poll: std.sys.Poller, mut clients: Vec<WebClient>, e: std.sys.PollEvent, now: u64) needs { std.sys.Poll, std.sys.Net } {
+priv fn client_event(s: Served, mut w: Watcher, mut g: Gate, mut poll: std.sys.Poller, mut clients: Vec<WebClient>, e: std.sys.PollEvent, now: u64) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Poll, Native, Tls } {
     // Tokens are never reused, even when an eviction reuses a descriptor in this batch.
     for i in 0..clients.len() {
         if clients[i].token != e.token.raw { continue }
-        let room = if clients[i].io.sending { 0 } else { reply_room(clients) }
+        let room = if clients[i].io.sending { 0 } else { reply_room(clients, i) }
         let keep = if e.error { false } else {
-            match try advance_client(s, mut clients[i], mut poll, now, room) {
+            match try advance_client(s, mut w, mut g, mut clients[i], mut poll, now, room) {
                 .Ok(open) => open
                 .Err(err) => err.kind == .WouldBlock && !e.hangup
             }
         }
         if !keep { drop_client(mut poll, mut clients, i) }
         return
+    }
+}
+
+priv fn finish_checks(s: Served, mut w: Watcher, mut g: Gate, mut poll: std.sys.Poller, mut clients: Vec<WebClient>, now: u64) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Poll, Native, Tls } {
+    let j: u64 = 0
+    while j < g.checks.len() {
+        let .Some(out) = poll_errand(mut g.checks[j].task, now) else { j += 1; continue }
+        let .Some(job) = g.checks.try_remove(j) else { break }
+        let LoginJob { task, tag, token } = move job
+        end_errand(move task)
+        for i in 0..clients.len() {
+            if clients[i].token != token || now >= clients[i].io.until { continue }
+            let reply = if out.code == 0 && out.text == "ok" {
+                g.cache = move tag
+                dispatch_web(s, mut w, clients[i].io.q, g.key, now)
+            } else if out.code == 1 {
+                let k = visitor(mut g.visitors, clients[i].io.address, now, s.policy.rate)
+                failed_login(mut g.visitors[k], now)
+            } else { refuse("503 Service Unavailable") }
+            let room = reply_room(clients, i)
+            clients[i].io.waiting = false
+            clients[i].io.writable = true
+            let raw = clients[i].fd.borrow().raw_fd()
+            if !queue_reply(s.policy, mut clients[i].io, reply, now, room) || (try std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: token }, std.sys.Interest.of(.Writable))).is_err() {
+                drop_client(mut poll, mut clients, i)
+            }
+            break
+        }
     }
 }
