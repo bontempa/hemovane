@@ -54,13 +54,19 @@ priv fn read_rules(s: Settings) -> Rules needs { std.sys.Fs, std.sys.Env, Native
     c
 }
 
-priv fn new_watcher(s: Settings) -> Watcher needs { std.sys.Fs, std.sys.Env, Native } fails { Usage } {
+priv fn new_watcher(s: Settings) -> Watcher needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, Native } fails { Usage } {
     let c = read_rules(s)?
-    // These check their settings and start nothing, so a refusal leaves nothing behind.
+    // These check their settings and start nothing; what is already open is closed when a later one refuses.
     let extras = open_extras(c, s)?
-    let insight = open_insight(c, s)?
-    let peers = open_peers(c, s)?
-    let exports = open_exports(c, s)?
+    let insight = try { open_insight(c, s)? } catch {
+        Usage { message } => { close_extras(move extras); fail Usage { message: message } }
+    }
+    let peers = try { open_peers(c, s)? } catch {
+        Usage { message } => { close_extras(move extras); close_insight(move insight); fail Usage { message: message } }
+    }
+    let exports = try { open_exports(c, s)? } catch {
+        Usage { message } => { close_extras(move extras); close_insight(move insight); close_peers(move peers); fail Usage { message: message } }
+    }
     Watcher { rules: move c, extras: move extras, insight: move insight, peers: move peers, exports: move exports }
 }
 
