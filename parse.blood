@@ -29,6 +29,8 @@ pub struct Mount {
     pub device: str
     pub path: str
     pub kind: str
+    /// False when an earlier line already mounted the same device somewhere else.
+    pub first: bool
 }
 
 /// What `/proc/PID/stat` says about a process.
@@ -127,15 +129,16 @@ priv fn unescape_mount(path: str) -> str {
     path.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
 }
 
-/// Mounts backed by a block device, one per device: the first mount of a device wins.
+/// Mounts backed by a block device. Later mounts of the same device are kept but marked.
 priv fn parse_mounts(text: str) -> Vec<Mount> {
     let out: Vec<Mount> = []
     let seen: Vec<str> = []
     for line in text.lines() {
         let f = words(line)
-        if f.len() >= 3 && f[0].starts_with("/dev/") && !seen.contains(f[0]) {
-            seen.push(f[0].clone())
-            out.push(Mount { device: f[0].clone(), path: unescape_mount(f[1]), kind: f[2].clone() })
+        if f.len() >= 3 && f[0].starts_with("/dev/") {
+            let first = !seen.contains(f[0])
+            if first { seen.push(f[0].clone()) }
+            out.push(Mount { device: f[0].clone(), path: unescape_mount(f[1]), kind: f[2].clone(), first: first })
         }
     }
     out
@@ -159,6 +162,26 @@ priv fn parse_process(text: str) -> Option<ProcStat> {
         started: number_at(f, 19)
         rss_pages: number_at(f, 21)
     })
+}
+
+/// The processor's marketing name from `/proc/cpuinfo`, or an empty string.
+priv fn parse_cpu_name(text: str) -> str {
+    for line in text.lines() {
+        if line.starts_with("model name") {
+            let at = line.find(":") ?? 0
+            if at > 0 { return line[at + 1..].trim().clone() }
+        }
+    }
+    ""
+}
+
+/// The value after `key` in a two-column file such as a cgroup's `cpu.stat`.
+priv fn keyed(text: str, key: str) -> u64 {
+    for line in text.lines() {
+        let f = words(line)
+        if f.len() == 2 && f[0] == key { return number_at(f, 1) }
+    }
+    0
 }
 
 /// The whole seconds in `/proc/uptime`.

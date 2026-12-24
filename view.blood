@@ -171,6 +171,7 @@ priv fn busiest(rows: Vec<Flow>) -> Vec<Flow> {
 }
 
 const FLOW_ROWS: u64 = 4
+const CONTAINER_ROWS: u64 = 5
 
 priv fn flow_rows(mut p: Page, all: Vec<Flow>, into: str, from: str) {
     // container hosts have dozens of virtual interfaces, so only the busiest get a row
@@ -200,8 +201,28 @@ priv fn draw_devices(mut p: Page, r: Report) {
     heading(mut p, "disk activity")
     flow_rows(mut p, r.disks, "read", "write")
 
+    if r.containers is .Some(list) {
+        if !list.is_empty() {
+            heading(mut p, "containers")
+            for i in 0..std.num.min(list.len(), CONTAINER_ROWS) {
+                put(mut p, "  ", .Plain)
+                put(mut p, left(list[i].name, 24), .Plain)
+                put(mut p, right(tenths(list[i].cpu), 8), tone_of(list[i].cpu))
+                put(mut p, "%", .Quiet)
+                put(mut p, right(size(list[i].memory), 9), .Plain)
+                put(mut p, "  ${list[i].status}", if list[i].status == "unhealthy" { .Hot } else { .Quiet })
+                end_line(mut p)
+            }
+            if list.len() > CONTAINER_ROWS {
+                put(mut p, "  and ${list.len() - CONTAINER_ROWS} quieter", .Quiet)
+                end_line(mut p)
+            }
+        }
+    }
+
     heading(mut p, "storage")
     for f in r.filesystems {
+        if !f.first { continue }
         // like df: of the space ordinary users can reach, how much is gone
         let full = share(f.used, f.used + f.available)
         put(mut p, "  ", .Plain)
@@ -216,7 +237,7 @@ priv fn draw_devices(mut p: Page, r: Report) {
 }
 
 /// Below this height the device sections give way to the process table.
-const COMPACT_ROWS: u64 = 30
+const COMPACT_ROWS: u64 = 40
 
 /// Draws the report. `limit` caps process rows.
 priv fn draw(mut p: Page, r: Report, limit: u64, status: str) {
@@ -302,6 +323,7 @@ priv fn to_json(r: Report, limit: u64) -> str {
         j.begin_object()
         j.field_str("path", f.path)
         j.field_str("type", f.kind)
+        j.field_bool("repeat", !f.first)
         j.field_u64("total", f.total)
         j.field_u64("used", f.used)
         j.field_u64("available", f.available)
@@ -317,6 +339,23 @@ priv fn to_json(r: Report, limit: u64) -> str {
         j.end_object()
     }
     j.end_array()
+    j.key("containers")
+    if r.containers is .Some(list) {
+        j.begin_array()
+        for c in list {
+            j.begin_object()
+            j.field_str("name", c.name)
+            j.field_str("image", c.image)
+            j.field_str("status", c.status)
+            j.field_f64("cpu_percent", percent(c.cpu))
+            j.field_u64("memory", c.memory)
+            j.field_u64("age_seconds", c.age)
+            j.end_object()
+        }
+        j.end_array()
+    } else {
+        j.null()
+    }
     j.field_u64("process_count", r.task_count)
     j.key("processes")
     j.begin_array()

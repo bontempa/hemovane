@@ -1,0 +1,62 @@
+/// The browser page: one self-contained document that polls `/api/report`.
+namespace vitals
+
+const PAGE: str = r##"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>vitals</title><style>
+:root{color-scheme:light dark;--bg:#f6f3ee;--ink:#23201c;--dim:#6d665d;--line:#ddd6cb;--card:#fffdf9;--ok:#2f7d6b;--warn:#a86400;--hot:#b8322a}
+@media(prefers-color-scheme:dark){:root{--bg:#171513;--ink:#efe9df;--dim:#a49b8e;--line:#35302a;--card:#1f1c19;--ok:#62c2aa;--warn:#e5a443;--hot:#f0776c}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
+main{max-width:1180px;margin:auto;padding:24px 16px 48px}header{display:flex;flex-wrap:wrap;gap:4px 18px;align-items:baseline;margin-bottom:18px}
+h1{font-size:24px;margin:0}h2{font-size:15px;margin:0 0 10px}.dim{color:var(--dim)}#state{margin-left:auto}
+.top,.two{display:grid;gap:14px;margin-bottom:14px}.top{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}.two{grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))}
+section{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:14px;min-width:0;overflow-x:auto}
+.big{font-size:32px;font-variant-numeric:tabular-nums}svg{display:block;width:100%;height:44px}polyline{fill:none;stroke:var(--ok);stroke-width:2;vector-effect:non-scaling-stroke}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th{font-weight:500;color:var(--dim);text-align:left}td,th{padding:4px 10px 4px 0;border-top:1px solid var(--line)}thead th{border-top:0}
+.n{text-align:right;white-space:nowrap}.warn{color:var(--warn)}.hot{color:var(--hot);font-weight:600}.name{overflow-wrap:anywhere}
+button{font:inherit;color:inherit;background:none;border:0;padding:6px 0;cursor:pointer}button[aria-pressed=true]{text-decoration:underline;color:var(--ink)}button:focus-visible{outline:2px solid var(--ok)}
+</style></head><body><main>
+<header><h1>vitals</h1><span id="host"></span><span id="up" class="dim"></span><span id="state" class="dim" role="status">connecting</span></header>
+<div class="top" id="top"></div>
+<div class="two"><section><h2>Containers</h2><table id="containers"></table></section>
+<section><h2>Processes</h2><table id="processes"></table></section></div>
+<div class="two"><section><h2>Storage</h2><table id="storage"></table></section>
+<section><h2>Network</h2><table id="network"></table></section>
+<section><h2>Disk activity</h2><table id="disks"></table></section>
+<section><h2>Temperatures</h2><table id="sensors"></table></section></div>
+</main><script>
+"use strict";
+const $=id=>document.getElementById(id),past={};let order="cpu_percent",last=null;
+const size=b=>{let i=0;while(b>=1024&&i<5){b/=1024;i++}return (i?b.toFixed(1):Math.round(b))+" "+["B","KB","MB","GB","TB","PB"][i]};
+const span=s=>{const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?d+"d "+h+"h":h?h+"h "+m+"m":m+"m"};
+const tone=p=>p>=90?"hot":p>=70?"warn":"";
+const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e};
+function table(id,heads,rows,none){const t=$(id);const hb=el("thead"),hr=el("tr"),b=el("tbody");
+ heads.forEach(h=>hr.append(el("th",h[0],h[1])));hb.append(hr);
+ rows.forEach(r=>{const tr=el("tr");r.forEach((c,i)=>tr.append(el("td",c[0],[heads[i][1],c[1]].filter(Boolean).join(" "))));b.append(tr)});
+ t.replaceChildren(hb,b);if(!rows.length)t.replaceChildren(el("caption",none,"dim"))}
+function tile(id,label,value,pct,note){let s=$("t-"+id);if(!s){s=el("section");s.id="t-"+id;s.append(el("h2",label),el("div","","big"),el("div","","dim"));
+  const g=document.createElementNS("http://www.w3.org/2000/svg","svg");g.setAttribute("viewBox","0 0 119 40");g.setAttribute("preserveAspectRatio","none");g.setAttribute("aria-hidden","true");
+  g.append(document.createElementNS("http://www.w3.org/2000/svg","polyline"));s.append(g);$("top").append(s)}
+ s.children[1].textContent=value;s.children[1].className="big "+tone(pct);s.children[2].textContent=note;
+ const p=past[id]=(past[id]||[]).concat(pct).slice(-120);s.querySelector("polyline").setAttribute("points",p.map((v,i)=>(120-p.length+i)+","+(39-v*.38)).join(" "))}
+function processes(){const rows=[...last.processes].sort((a,b)=>b[order]-a[order]).slice(0,20);
+ table("processes",[["Name","name"],["PID","n"],["",  "n"],["","n"]],rows.map(p=>[[p.name],[p.pid,"dim"],[p.cpu_percent.toFixed(1)+"%",tone(p.cpu_percent)],[size(p.memory)]]),"No processes");
+ const th=$("processes").querySelectorAll("th");[["cpu_percent","CPU",2],["memory","Memory",3]].forEach(([k,l,i])=>{const b=el("button",l);b.setAttribute("aria-pressed",order===k);b.onclick=()=>{order=k;processes();$("processes").querySelectorAll("button")[i-2].focus()};if(th[i])th[i].append(b)})}
+function show(r){$("host").textContent=r.host;$("up").textContent="up "+span(r.uptime_seconds)+", load "+r.load;
+ const m=r.memory,used=m.total-m.available,mp=m.total?used/m.total*100:0;
+ tile("cpu","CPU",r.cpu_percent.toFixed(1)+"%",r.cpu_percent,r.core_percent.map(c=>Math.round(c)+"%").join("  "));
+ tile("mem","Memory",mp.toFixed(1)+"%",mp,size(used)+" of "+size(m.total));
+ if(m.swap_total){const su=m.swap_total-m.swap_free,sp=su/m.swap_total*100;tile("swap","Swap",sp.toFixed(1)+"%",sp,size(su)+" of "+size(m.swap_total))}
+ if(r.containers)table("containers",[["Name","name"],["Status",""],["CPU","n"],["Memory","n"],["Up","n"]],r.containers.map(c=>[[c.name],[c.status,c.status==="unhealthy"?"hot":"dim"],[c.cpu_percent.toFixed(1)+"%",tone(c.cpu_percent)],[size(c.memory)],[span(c.age_seconds),"dim"]]),"No running containers");
+ else table("containers",[],[],"Docker could not be reached");
+ table("storage",[["Mount","name"],["Used","n"],["Free","n"],["Size","n"]],r.filesystems.filter(f=>!f.repeat).map(f=>{const a=f.used+f.available,p=a?f.used/a*100:0;return[[f.path],[p.toFixed(1)+"%",tone(p)],[size(f.available)],[size(f.total),"dim"]]}),"No disks");
+ const flow=(id,list,a,b,la,lb,none)=>table(id,[["Name","name"],[la,"n"],[lb,"n"]],list.filter(x=>x[a]+x[b]>0).sort((x,y)=>y[a]+y[b]-x[a]-x[b]).slice(0,8).map(x=>[[x.name],[size(x[a])+"/s"],[size(x[b])+"/s"]]),none);
+ flow("network",r.network,"in","out","In","Out","No traffic");flow("disks",r.disks,"read","write","Read","Write","No disk activity");
+ table("sensors",[["Sensor","name"],["","n"]],r.sensors.map(s=>[[s.name],[s.celsius.toFixed(0)+" °C",s.celsius>=90?"hot":s.celsius>=75?"warn":""]]),"No sensors");
+ processes()}
+async function tick(){let wait=5000;try{const c=new AbortController(),t=setTimeout(()=>c.abort(),4000);const q=await fetch("/api/report",{signal:c.signal,cache:"no-store"});clearTimeout(t);if(!q.ok)throw 0;last=await q.json();wait=last.interval_seconds*1000;show(last);$("state").textContent="live";$("state").className="dim"}
+ catch(e){$("state").textContent="no answer, retrying";$("state").className="hot"}setTimeout(tick,wait)}
+tick();
+</script></body></html>
+"##

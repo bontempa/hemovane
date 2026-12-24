@@ -1,0 +1,28 @@
+namespace vitals
+
+priv fn ask(line: str, host: str) -> str {
+    match request_path("$line\r\nHost: $host\r\n\r\n", "box") {
+        .Ok(path) => path.clone()
+        .Err(no) => no.status.clone()
+    }
+}
+
+test "requests are read and the query dropped" {
+    assert ask("GET /api/report?x=1 HTTP/1.1", "127.0.0.1:61209") == "/api/report"
+    assert ask("GET / HTTP/1.1", "localhost") == "/"
+    assert ask("GET / HTTP/1.1", "BOX:61209") == "/"
+    assert ask("GET / HTTP/1.1", "[::1]:61209") == "/"
+}
+
+test "writes, foreign names and nonsense are refused" {
+    assert ask("POST / HTTP/1.1", "localhost") == "405 Method Not Allowed"
+    assert ask("GET / HTTP/1.1", "attacker.example") == "403 Forbidden"
+    assert ask("GET /", "localhost") == "400 Bad Request"
+    assert (request_path("GET / HTTP/1.1\r\n\r\n", "box")).is_err()
+}
+
+test "mount prefixes keep the root tidy" {
+    assert prefixed("", "/") == "/"
+    assert prefixed("/hostroot", "/") == "/hostroot"
+    assert prefixed("/hostroot", "/media/A") == "/hostroot/media/A"
+}

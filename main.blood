@@ -13,6 +13,16 @@ pub struct Settings {
     pub interval: u64 = 2
     pub top: u64 = 15
     pub order: Order = Order.Cpu
+    pub serve: bool = false
+    pub port: u64 = 61209
+}
+
+/// The value given for `flag`, or `fallback`.
+priv fn text_option(args: Vec<str>, flag: str, fallback: str) -> str {
+    for i in 1..args.len() {
+        if args[i - 1] == flag { return args[i].clone() }
+    }
+    fallback.clone()
 }
 
 /// An argument vitals does not understand.
@@ -29,6 +39,10 @@ priv fn help_text() -> str {
       --interval SECS   seconds between readings, 1 to 3600 (default 2)
       --top N           process rows to show (default 15)
       --sort KEY        cpu, memory or pid (default cpu)
+      --serve           run the web page and API
+      --bind ADDRESS    address to serve on (default 127.0.0.1)
+      --port N          port to serve on (default 61209)
+      --mount-prefix P  put P before mount paths on the /api/5 routes
       --version         print the version
       --help            print this help
 
@@ -58,6 +72,14 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
             s.help = true
         } else if a == "--version" {
             s.version = true
+        } else if a == "--serve" {
+            s.serve = true
+        } else if a == "--bind" || a == "--mount-prefix" {
+            i += 1
+            if i >= args.len() { fail Usage { message: "$a needs a value" } }
+        } else if a == "--port" {
+            i += 1
+            s.port = count_arg(args, i, 1, 65535)?
         } else if a == "--interval" {
             i += 1
             s.interval = count_arg(args, i, 1, 3600)?
@@ -85,7 +107,7 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
 }
 
 /// One report over a one-second window, printed and done.
-priv fn run_once(s: Settings) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, Native } fails { std.sys.IoError } {
+priv fn run_once(s: Settings) needs { std.sys.Fs, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, Native } fails { std.sys.IoError } {
     let before = take_snapshot()
     std.sys.Clock.sleep(std.time.seconds(1))
     let after = take_snapshot()
@@ -124,7 +146,7 @@ priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
     let _ = try std.sys.Signals.close(move w)
 }
 
-priv fn run_live(s: Settings) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError } {
+priv fn run_live(s: Settings) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError } {
     let page = Native.page_size()
     let hz = Native.clock_ticks()
     let color = (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
@@ -195,13 +217,16 @@ priv fn run_live(s: Settings) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, 
 }
 
 /// Runs the command line and answers the exit status.
-priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } {
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } {
     try {
         let s = parse_args(std.os.args())?
         if s.help {
             std.sys.Stdio.write_out(help_text())?
         } else if s.version {
             std.sys.Stdio.write_out("vitals $VERSION\n")?
+        } else if s.serve {
+            let args = std.os.args()
+            run_server(s, text_option(args, "--bind", "127.0.0.1"), text_option(args, "--mount-prefix", ""))?
         } else if s.once || s.json || !std.sys.Stdio.is_tty(1) {
             run_once(s)?
         } else {
@@ -220,6 +245,6 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.En
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals } {
     provide { Native } { run() }
 }

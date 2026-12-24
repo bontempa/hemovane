@@ -26,6 +26,16 @@ pub struct Task {
     pub threads: u64
 }
 
+/// A container row. `cpu` is in tenths of a percent of one core, as for a process.
+pub struct Crate {
+    pub name: str
+    pub image: str
+    pub status: str
+    pub cpu: u64
+    pub memory: u64
+    pub age: u64
+}
+
 /// One finished reading. Percentages are in tenths, sizes in bytes.
 pub struct Report {
     pub cpu: u64
@@ -39,6 +49,7 @@ pub struct Report {
     pub sensors: Vec<Sensor>
     pub task_count: u64
     pub tasks: Vec<Task>
+    pub containers: Option<Vec<Crate>>
 }
 
 /// `part` of `whole` in tenths of a percent, never above 100.0%.
@@ -99,6 +110,30 @@ priv fn tasks(before: Vec<ProcStat>, after: Vec<ProcStat>, elapsed_ns: u64, page
     out
 }
 
+/// Container rows, busiest first. One that restarted has a smaller total and reads as idle once.
+priv fn crates(before: Vec<Container>, after: Vec<Container>, elapsed_ns: u64, uptime: u64) -> Vec<Crate> {
+    let earlier: Map<str, u64> = Map.new()
+    for b in before { earlier.insert(b.id.clone(), b.cpu_usec) }
+    let out: Vec<Crate> = []
+    for a in after {
+        let old = earlier.lookup(a.id) ?? a.cpu_usec
+        out.push(Crate {
+            name: a.name.clone()
+            image: a.image.clone()
+            status: a.status.clone()
+            // microseconds of work per second, in tenths of a percent
+            cpu: per_second(growth(old, a.cpu_usec), elapsed_ns) / 1000
+            memory: a.memory
+            age: growth(a.started, uptime)
+        })
+    }
+    out.sort_by { a, b =>
+        let first = b.cpu.cmp(a.cpu)
+        if first is .Equal { b.memory.cmp(a.memory) } else { first }
+    }
+    out
+}
+
 /// Orders busiest or largest first; ties fall back to the lower pid so rows do not jump around.
 priv fn sort_tasks(mut rows: Vec<Task>, order: Order) {
     rows.sort_by { a, b =>
@@ -119,6 +154,14 @@ priv fn compare(before: Snapshot, after: Snapshot, page: u64, hz: u64, order: Or
     for i in 1..n { cores.push(cpu_share(before.cpus[i], after.cpus[i])) }
     let rows = tasks(before.processes, after.processes, elapsed, page, hz)
     sort_tasks(mut rows, order)
+    let was: Vec<Container> = match before.containers {
+        .Some(list) => list.clone()
+        .None => []
+    }
+    let now_running: Option<Vec<Crate>> = match after.containers {
+        .Some(list) => .Some(crates(was, list, elapsed, after.uptime))
+        .None => .None
+    }
     Report {
         cpu: if n > 0 { cpu_share(before.cpus[0], after.cpus[0]) } else { 0 }
         cores: cores
@@ -131,5 +174,6 @@ priv fn compare(before: Snapshot, after: Snapshot, page: u64, hz: u64, order: Or
         sensors: after.sensors.clone()
         task_count: rows.len()
         tasks: rows
+        containers: now_running
     }
 }

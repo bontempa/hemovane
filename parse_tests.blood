@@ -32,10 +32,19 @@ test "disk counters keep whole devices only" {
     assert d[0].output == 10240
 }
 
-test "mounts are deduplicated and unescaped" {
+test "repeat mounts are marked and paths unescaped" {
     let m = parse_mounts("proc /proc proc rw 0 0\n/dev/sda1 /my\\040disk ext4 rw 0 0\n/dev/sda1 /again ext4 rw 0 0\n")
-    assert m.len() == 1
+    assert m.len() == 2
     assert m[0].path == "/my disk"
+    assert m[0].first
+    assert !m[1].first
+}
+
+test "cpu name and keyed values" {
+    assert parse_cpu_name("processor : 0\nmodel name\t: Example 100\n") == "Example 100"
+    assert parse_cpu_name("processor : 0\n") == ""
+    assert keyed("usage_usec 42\nuser_usec 7\n", "user_usec") == 7
+    assert keyed("usage_usec 42\n", "absent") == 0
 }
 
 test "a process name may contain spaces and parentheses" {

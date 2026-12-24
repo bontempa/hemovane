@@ -1,0 +1,112 @@
+/// Containers: names and health from Docker's socket, usage from the kernel's control groups.
+namespace vitals
+
+const DOCKER_SOCKET: str = "/var/run/docker.sock"
+
+/// One running container. `cpu_usec` is a running total; `started` is seconds after boot.
+pub struct Container {
+    pub id: str
+    pub name: str
+    pub image: str
+    pub status: str
+    pub cpu_usec: u64 = 0
+    pub memory: u64 = 0
+    pub started: u64 = 0
+}
+
+/// Health when the container reports it, otherwise its state.
+priv fn container_status(state: str, detail: str) -> str {
+    if detail.contains("(healthy)") { return "healthy" }
+    if detail.contains("(unhealthy)") { return "unhealthy" }
+    if detail.contains("(health: starting)") { return "starting" }
+    state.clone()
+}
+
+priv fn is_container_id(id: str) -> bool {
+    if id.len() != 64 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// Reads Docker's `/containers/json` reply.
+priv fn parse_containers(body: [u8]) -> Vec<Container> fails { std.json.Bad } {
+    let out: Vec<Container> = []
+    let list = std.json.Cursor.new(body)
+    while list.next_elem()? is .Some(c) {
+        let id = c.field("Id")?.as_str()?
+        // the id becomes part of a path, so accept nothing but a real one
+        if !is_container_id(id) { continue }
+        let name = c.field("Names")?.index(0)?.as_str()?
+        out.push(Container {
+            id: id
+            name: name.replace("/", "")
+            image: c.str_or("Image", "")?
+            status: container_status(c.str_or("State", "")?, c.str_or("Status", "")?)
+        })
+    }
+    out
+}
+
+/// The body of an HTTP reply, or nothing unless it succeeded.
+priv fn reply_body(raw: [u8]) -> Option<Vec<u8>> {
+    let text = std.text.from_utf8_lossy(raw)
+    if !text.starts_with("HTTP/1.0 200") && !text.starts_with("HTTP/1.1 200") { return .None }
+    for i in 0..raw.len() {
+        if i + 4 <= raw.len() && raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 {
+            return .Some(raw[i + 4..].to_vec())
+        }
+    }
+    .None
+}
+
+/// Asks Docker for its running containers. Nothing when Docker is absent, refused or slow.
+priv fn docker_list() -> Option<Vec<Container>> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = try {
+        let fd = std.sys.Unix.connect(DOCKER_SOCKET)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let until = std.sys.Clock.now() + 2000000000
+        let ask = std.bytes.Bytes.new()
+        // HTTP/1.0 keeps the reply unchunked and ends it by closing
+        ask.push_str("GET /containers/json HTTP/1.0\r\nHost: docker\r\n\r\n")
+        if !send_by(fd, ask, until)? { return .None }
+        let got = std.bytes.Bytes.new()
+        while got.len() < 8388608 {
+            if !ready_by(fd, .Readable, until)? { return .None }
+            if std.sys.Net.recv_upto(fd, mut got, 65536)? == 0 { break }
+        }
+        got
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let .Some(body) = reply_body(raw.view_of()) else { return .None }
+    let list = parse_containers(body) ?? return .None
+    .Some(list)
+}
+
+/// Adds usage from the control group, whichever of the two standard layouts Docker uses.
+priv fn read_containers(hz: u64) -> Option<Vec<Container>> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(list) = docker_list() else { return .None }
+    for c in mut list {
+        let group = "/sys/fs/cgroup/system.slice/docker-${c.id}.scope"
+        let cpu = slurp("$group/cpu.stat")
+        if cpu.is_empty() {
+            group = "/sys/fs/cgroup/docker/${c.id}"
+            cpu = slurp("$group/cpu.stat")
+        }
+        c.cpu_usec = keyed(cpu, "usage_usec")
+        c.memory = std.num.parse_u64(slurp("$group/memory.current").trim()) ?? 0
+        // the first process lives exactly as long as the container
+        let oldest = std.u64.MAX
+        for pid in slurp("$group/cgroup.procs").lines() {
+            if is_number(pid) {
+                if parse_process(slurp("/proc/$pid/stat")) is .Some(p) { oldest = std.num.min(oldest, p.started) }
+            }
+        }
+        if oldest != std.u64.MAX { c.started = oldest / std.num.max(hz, 1) }
+    }
+    .Some(list)
+}

@@ -12,6 +12,7 @@ pub extern service Native {
 pub struct Filesystem {
     pub path: str
     pub kind: str
+    pub first: bool
     pub total: u64
     pub used: u64
     pub available: u64
@@ -35,6 +36,8 @@ pub struct Snapshot {
     pub filesystems: Vec<Filesystem>
     pub sensors: Vec<Sensor>
     pub processes: Vec<ProcStat>
+    /// Nothing when Docker could not be asked.
+    pub containers: Option<Vec<Container>>
 }
 
 /// A file's text, or nothing when it is unreadable: processes and devices come and go mid-read.
@@ -70,8 +73,23 @@ priv fn disk_names() -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+/// Labelled hardware monitors, or the kernel's thermal zones on machines without any.
 priv fn read_sensors() -> Vec<Sensor> needs { std.sys.Fs } {
     let out: Vec<Sensor> = []
+    for chip in names_in("/sys/class/hwmon") {
+        let base = "/sys/class/hwmon/$chip"
+        let owner = slurp("$base/name").trim().clone()
+        for file in names_in(base) {
+            if file.starts_with("temp") && file.ends_with("_input") {
+                let slot = file.replace("_input", "")
+                let label = slurp("$base/${slot}_label").trim().clone()
+                let milli = std.num.parse_u64(slurp("$base/$file").trim()) ?? 0
+                if label.is_empty() { label = "$owner ${slot.replace("temp", "")}" }
+                if milli > 0 { out.push(Sensor { name: label, milli: milli }) }
+            }
+        }
+    }
+    if !out.is_empty() { return out }
     for zone in names_in("/sys/class/thermal") {
         if zone.starts_with("thermal_zone") {
             let name = slurp("/sys/class/thermal/$zone/type").trim()
@@ -100,6 +118,7 @@ priv fn read_filesystems() -> Vec<Filesystem> needs { std.sys.Fs, Native } {
             out.push(Filesystem {
                 path: m.path.clone()
                 kind: m.kind.clone()
+                first: m.first
                 total: room[0]
                 used: room[1]
                 available: room[2]
@@ -110,7 +129,8 @@ priv fn read_filesystems() -> Vec<Filesystem> needs { std.sys.Fs, Native } {
 }
 
 /// Reads the whole machine once.
-priv fn take_snapshot() -> Snapshot needs { std.sys.Fs, std.sys.Clock, Native } {
+priv fn take_snapshot() -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, Native } {
+    let containers = read_containers(Native.clock_ticks())
     let load = words(slurp("/proc/loadavg"))
     let load_text = ""
     for i in 0..3 {
@@ -130,5 +150,6 @@ priv fn take_snapshot() -> Snapshot needs { std.sys.Fs, std.sys.Clock, Native } 
         filesystems: read_filesystems()
         sensors: read_sensors()
         processes: read_processes()
+        containers: containers
     }
 }

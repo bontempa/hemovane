@@ -1,0 +1,31 @@
+namespace vitals
+
+test "docker replies are parsed and bad ids refused" {
+    let good = std.text.repeat("ab", 32)
+    let text = "[{\"Id\":\"$good\",\"Names\":[\"/web\"],\"Image\":\"nginx\",\"State\":\"running\",\"Status\":\"Up 2 hours (healthy)\"},{\"Id\":\"../../etc\",\"Names\":[\"/evil\"],\"State\":\"running\",\"Status\":\"Up\"}]"
+    let c = parse_containers(std.bytes.of_str(text))?
+    assert c.len() == 1
+    assert c[0].name == "web"
+    assert c[0].status == "healthy"
+}
+
+test "health wins over state" {
+    assert container_status("running", "Up 1 hour") == "running"
+    assert container_status("running", "Up 1 hour (unhealthy)") == "unhealthy"
+    assert container_status("running", "Up 1 second (health: starting)") == "starting"
+}
+
+test "only successful replies have a body" {
+    let ok = reply_body(std.bytes.of_str("HTTP/1.0 200 OK\r\nA: b\r\n\r\n[]"))
+    assert ok is .Some(_)
+    assert reply_body(std.bytes.of_str("HTTP/1.0 500 No\r\n\r\n[]")) is .None
+    assert reply_body(std.bytes.of_str("HTTP/1.0 200 OK\r\n")) is .None
+}
+
+test "container cpu is a share of one core" {
+    let b: Vec<Container> = [Container { id: "a", name: "a", image: "", status: "", cpu_usec: 1000000 }]
+    let a: Vec<Container> = [Container { id: "a", name: "a", image: "", status: "", cpu_usec: 1500000, started: 40 }]
+    let r = crates(b, a, 1000000000, 100)
+    assert r[0].cpu == 500
+    assert r[0].age == 60
+}
