@@ -1,3 +1,5 @@
+<img src="logo.svg" width="96" alt="hemovane logo: a blood drop on a weather vane">
+
 # hemovane
 
 A small system monitor for Linux, written in [Blood](https://github.com/anomalyco/blood). It shows CPU, memory, swap, temperatures, network and disk activity, storage and processes, live in the terminal, in a browser, as a one-shot report or as JSON. It also lists running containers, keeps a day of history and can raise alerts.
@@ -134,7 +136,7 @@ It runs as one thread. Nothing that can hang is waited for: visitors, container 
 
 ## Limits
 
-Linux only, and tested only on x86-64. AMD and NVIDIA graphics, Wi-Fi, batteries, RAID, drive health and Podman are tested with sample data, not on real hardware or a real installation. Blood is pre-alpha, so a newer compiler may need changes here.
+Linux only, and tested only on x86-64. AMD and NVIDIA graphics, Wi-Fi, batteries, RAID and Podman are tested with sample data, not on real hardware or a real installation. Blood is pre-alpha, so a newer compiler may need changes here.
 
 ## Credits
 
