@@ -1,0 +1,195 @@
+/// No guest name goes back into a command. One list and one bulk query per engine.
+namespace hemovane
+
+pub struct VmCounter {
+    pub name: str
+    pub ns: u64
+}
+
+pub struct VmSamples {
+    pub rows: Option<Vec<Vm>> = .None
+    pub pending: Option<Vec<Vm>> = .None
+    pub counters: Vec<VmCounter> = []
+    pub at: u64 = 0
+}
+
+priv fn vm_visible(state: str, all: bool) -> bool {
+    all || state == "running" || state == "paused" || state == "starting" || state == "restarting"
+}
+
+/// Virsh aligns the last column with spaces; names may themselves contain spaces.
+priv fn virsh_list(text: str, all: bool) -> Option<Vec<Vm>> {
+    let rows: Vec<Vm> = []
+    let ready = false
+    for line in text.lines() {
+        if line.trim().starts_with("---") { ready = true; continue }
+        if !ready || line.trim().is_empty() { continue }
+        let row = line.trim().clone()
+        let i = row.find(" ") ?? return .None
+        if row[0..i] != "-" && !is_number(row[0..i]) { return .None }
+        let item = row[i..].trim().clone()
+        let cut = item.rfind("  ") ?? return .None
+        let name = extra_text(item[0..cut].trim())
+        let state = std.text.ascii_lower_str(item[cut..].trim())
+        if name.is_empty() || state.is_empty() || !vm_visible(state, all) { continue }
+        rows.push(Vm { name: name, engine: "virsh", status: state })
+        if rows.len() >= 256 { break }
+    }
+    if ready { .Some(move rows) } else { .None }
+}
+
+priv fn vm_bytes(kib: u64) -> Option<u64> {
+    if kib > std.u64.MAX / 1024 { return .None }
+    .Some(kib * 1024)
+}
+
+/// CPU is elapsed CPU nanoseconds per wall nanosecond. Two busy cores read 200%.
+priv fn vm_stats(mut data: VmSamples, mut rows: Vec<Vm>, text: str, tick: u64) {
+    let next: Vec<VmCounter> = []
+    let index = rows.len()
+    let elapsed = growth(data.at, tick)
+    let available: Option<u64> = .None
+    let unused: Option<u64> = .None
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("Domain:") {
+            index = rows.len()
+            available = .None
+            unused = .None
+            if !line.starts_with("Domain: '") || !line.ends_with("'") || line.len() < 11 { continue }
+            for i in 0..rows.len() { if rows[i].name == line[9..line.len() - 1] { index = i; break } }
+            continue
+        }
+        if index >= rows.len() { continue }
+        let split = line.find("=") ?? continue
+        let key = line[0..split].clone()
+        let value = std.num.parse_u64(line[split + 1..]) ?? continue
+        if key == "cpu.time" {
+            if elapsed > 0 {
+                for old in data.counters {
+                    if old.name == rows[index].name && old.ns <= value {
+                        let rate = (value - old.ns).to_f64() * 1000.0 / elapsed.to_f64()
+                        if rate <= 1000000000.0 { rows[index].cpu = .Some(rate.round().to_u64()) }
+                        break
+                    }
+                }
+            }
+            next.push(VmCounter { name: rows[index].name.clone(), ns: value })
+        } else if key == "vcpu.current" { rows[index].cores = .Some(value) }
+        else if key == "balloon.available" { available = vm_bytes(value) }
+        else if key == "balloon.unused" { unused = vm_bytes(value) }
+        else if key == "balloon.current" && available is .None { rows[index].memory_total = vm_bytes(value) }
+        else if key == "balloon.maximum" && rows[index].memory_total is .None { rows[index].memory_total = vm_bytes(value) }
+        else if key == "balloon.rss" { rows[index].memory = vm_bytes(value) }
+        if available is .Some(total) { rows[index].memory_total = .Some(total) }
+        if rows[index].memory_total is .Some(total) && unused is .Some(free) && free <= total {
+            rows[index].memory = .Some(total - free)
+        }
+    }
+    data.counters = move next
+    data.at = tick
+}
+
+priv fn vm_number(c: std.json.Cursor, key: str) -> Option<u64> {
+    let v = c.field(key) ?? return .None
+    if (try v.as_u64()) is .Ok(n) { return .Some(n) }
+    let n = std.num.parse_u64(v.as_str() ?? "") ?? return .None
+    .Some(n)
+}
+
+priv fn multi_vm(name: str, c: std.json.Cursor, all: bool) -> Option<Vm> {
+    let state = std.text.ascii_lower_str(extra_text(c.str_or("state", "") ?? ""))
+    if extra_text(name).is_empty() || state.is_empty() || !vm_visible(state, all) { return .None }
+    let v = Vm { name: name.clone(), engine: "multipass", status: state, cores: vm_number(c, "cpu_count"), release: extra_text(c.str_or("release", "") ?? "") }
+    if (try c.field("memory")) is .Ok(mem) {
+        v.memory = vm_number(mem, "used")
+        v.memory_total = vm_number(mem, "total")
+    }
+    if (try c.field("load")) is .Ok(load) {
+        let values: Vec<str> = []
+        for i in 0..3 {
+            let item = load.index(i) ?? break
+            let n = item.as_f64() ?? break
+            if !(n >= 0.0 && n < 1000000000.0) { break }
+            values.push(std.text.from_utf8_lossy(item.raw() ?? break))
+        }
+        if values.len() == 3 { v.load = "${values[0]} ${values[1]} ${values[2]}" }
+    }
+    .Some(move v)
+}
+
+priv fn multipass_rows(text: str, all: bool) -> Option<Vec<Vm>> {
+    if !extra_json(text) { return .None }
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let rows: Vec<Vm> = []
+    if (try root.field("info")) is .Ok(info) {
+        let object = info
+        while (object.next_field() ?? return .None) is .Some(f) {
+            let raw = std.text.from_utf8_lossy(f.key_raw)
+            let key = std.json.Cursor.new(std.bytes.of_str("\"$raw\""))
+            let name = key.as_str() ?? continue
+            if multi_vm(name, f.value, all) is .Some(v) { rows.push(v.clone()) }
+            if rows.len() >= 256 { break }
+        }
+    } else {
+        let list = root.field("list") ?? return .None
+        while (list.next_elem() ?? return .None) is .Some(c) {
+            if multi_vm(c.str_or("name", "") ?? "", c, all) is .Some(v) { rows.push(v.clone()) }
+            if rows.len() >= 256 { break }
+        }
+    }
+    .Some(move rows)
+}
+
+priv fn virsh_args(uri: str, stats: bool) -> Vec<str> {
+    let args: Vec<str> = ["virsh", "--readonly"]
+    if !uri.is_empty() { args.push("--connect"); args.push(uri.clone()) }
+    if stats { args.push("domstats"); args.push("--cpu-total"); args.push("--vcpu"); args.push("--balloon") }
+    else { args.push("list"); args.push("--all") }
+    args
+}
+
+priv fn step_virsh(mut s: ExtraSlot, mut data: VmSamples, o: ExtraOptions, tick: u64) needs { std.sys.Process } {
+    if s.job is .Some(_) {
+        let .Some(done) = extra_poll(mut s, tick) else { return }
+        if s.phase == 1 {
+            s.phase = 0
+            if data.pending.take() is .Some(list) {
+                let rows = list.clone()
+                if done.code == 0 { vm_stats(mut data, mut rows, done.text, tick) }
+                data.rows = .Some(move rows)
+            }
+        } else {
+            if done.code == 0 {
+                data.pending = virsh_list(done.text, o.all)
+                if data.pending is .None { s.note = "invalid guest list" }
+            }
+            if data.pending is .Some(rows) && !rows.is_empty() {
+                if extra_start(mut s, virsh_args(o.uri, true), "", 262144, tick, 5) { s.phase = 1; return }
+            }
+            data.rows = data.pending.take()
+            data.counters = []
+        }
+    } else if tick >= s.due {
+        s.due = tick + o.vm_secs * 1000000000
+        if !extra_start(mut s, virsh_args(o.uri, false), "", 65536, tick, 5) { data.rows = .None }
+    }
+}
+
+priv fn step_multi(mut s: ExtraSlot, mut guests: Option<Vec<Vm>>, o: ExtraOptions, tick: u64) needs { std.sys.Process } {
+    if s.job is .Some(_) {
+        let .Some(done) = extra_poll(mut s, tick) else { return }
+        if done.code == 0 {
+            guests = multipass_rows(done.text, o.all)
+            if guests is .None { s.note = "invalid guest list" }
+        }
+        else if s.phase == 0 && done.code < 124 {
+            s.phase = 1
+            if !extra_start(mut s, ["multipass", "list", "--format", "json"], "", 131072, tick, 5) { guests = .None }
+        } else { guests = .None }
+    } else if tick >= s.due {
+        s.due = tick + o.vm_secs * 1000000000
+        s.phase = 0
+        if !extra_start(mut s, ["multipass", "info", "--format", "json"], "", 262144, tick, 5) { guests = .None }
+    }
+}

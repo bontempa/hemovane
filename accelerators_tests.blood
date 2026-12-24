@@ -1,0 +1,59 @@
+namespace hemovane
+
+test "sysfs samples distinguish missing and unreadable counters, reset, AMD, Intel and Rockchip" {
+    provide { std.sys.MemFs() } {
+        let out = ChipSamples {}
+        let empty = discover_chips("/sample", true, true)
+        read_chips(mut out, "/sample", empty, 0)
+        assert out.npus.is_empty() && out.video.is_empty()
+        for path in ["", "/sys", "/sys/class", "/sys/class/accel", "/sys/class/accel/accel0", "/sys/class/accel/accel0/device", "/sys/class/accel/accel0/device/hwmon", "/sys/class/accel/accel0/device/hwmon/hwmon1", "/sys/class/accel/accel1", "/sys/class/accel/accel1/device", "/sys/class/accel/accel1/device/freq", "/sys/class/devfreq", "/sys/class/devfreq/fdab0000.npu", "/sys/kernel", "/sys/kernel/debug", "/sys/kernel/debug/rknpu", "/proc", "/proc/mpp_service"] {
+            std.sys.Fs.create_dir("/sample$path")?
+        }
+        let intel = "/sample/sys/class/accel/accel0/device"
+        let amd = "/sample/sys/class/accel/accel1/device"
+        let rock = "/sample/sys/class/devfreq/fdab0000.npu"
+        let video = "/sample/proc/mpp_service"
+        std.sys.write_text("$intel/uevent", "DRIVER=intel_vpu\nPCI_CLASS=120000\n")?
+        std.sys.write_text("$intel/npu_current_frequency_mhz", "900\n")?
+        std.sys.write_text("$intel/npu_max_frequency_mhz", "1400\n")?
+        std.sys.write_text("$intel/npu_busy_time_us", "250000\n")?
+        std.sys.write_text("$intel/hwmon/hwmon1/temp1_input", "43000\n")?
+        std.sys.write_text("$amd/uevent", "DRIVER=amdxdna\n")?
+        std.sys.write_text("$amd/freq/current_freq", "1000\n")?
+        std.sys.write_text("$rock/cur_freq", "800000000\n")?
+        std.sys.write_text("$rock/max_freq", "bad")?
+        std.sys.Fs.create_dir("/sample/sys/kernel/debug/rknpu/load")?
+        std.sys.write_text("$video/load_interval", "0\n")?
+        std.sys.write_text("$video/load", "fdbd0000.rkvenc           load:  63.75% utilization:  54.50%\nwrong load: 34\n")?
+        read_chips(mut out, "/sample", empty, 500000000)
+        assert out.npus.is_empty()
+        let found = discover_chips("/sample", true, true)
+        read_chips(mut out, "/sample", found, 1000000000)
+        assert out.npus.len() == 3 && out.video.is_empty()
+        for n in out.npus { assert n.busy is .None }
+        std.sys.write_text("$intel/npu_busy_time_us", "500000\n")?
+        std.sys.write_text("$video/load_interval", "1000\n")?
+        std.sys.write_text("$video/sessions-summary", "session: pid=17 index=0\n device: fdbd0000.rkvenc\n memory: 2 MiB\n")?
+        read_chips(mut out, "/sample", found, 2000000000)
+        for n in out.npus {
+            if n.driver == "intel_vpu" { assert n.busy == .Some(250) && n.mhz == .Some(900) && n.mhz_max == .Some(1400) && n.milli == .Some(43000) }
+            else if n.driver == "amdxdna" { assert n.mhz == .Some(1000) && n.milli is .None }
+            else { assert n.driver == "rknpu" && n.mhz == .Some(800) && n.mhz_max is .None && n.busy is .None }
+        }
+        assert out.video.len() == 1 && out.video[0].busy == .Some(638) && out.video[0].used == .Some(545) && out.video[0].sessions == .Some(1)
+        std.sys.write_text("$intel/npu_busy_time_us", "1\n")?
+        read_chips(mut out, "/sample", discover_chips("/sample", true, false), 3000000000)
+        for n in out.npus { assert n.busy is .None }
+        assert out.video.is_empty()
+        assert slurp("$video/load_interval") == "1000\n"
+    }
+}
+
+test "Rockchip single and multi core load and damaged rows" {
+    assert rock_load("NPU load:  8%\n") == .Some(80)
+    assert rock_load("NPU load:  Core0: 12%, Core1: 30%, Core2: 90%,\n") == .Some(440)
+    assert rock_load("NPU load:  Core0: 12%, Core1: ") is .None
+    assert video_rows("please set load_interval first!!!\n", .None).is_empty()
+    let rows = video_rows("f00.rkvdec load: 0.00% utilization: 0.00%\n", .None)
+    assert rows.len() == 1 && rows[0].sessions is .None && rows[0].busy == .Some(0)
+}

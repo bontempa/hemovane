@@ -1,0 +1,23 @@
+namespace hemovane
+
+test "public destinations reject numeric aliases, private networks and dangerous URL forms" {
+    for url in ["file:///etc/file", "https://localhost/", "http://127.1", "http://0177.0.0.1", "http://2130706433/", "http://0x7f000001", "http://10.1.2.3", "https://169.254.169.254", "http://172.31.0.1", "http://192.168.1.1", "http://[::1]", "http://[fe80::1]", "http://[fc00::1]", "http://[::ffff:127.0.0.1]", "https://a@example.com", "http://%31%32%37.0.0.1", "http://example.com:70000"] {
+        assert address_host(url, false) is .None
+    }
+    assert address_host("https://example.com:443/path", false) == .Some("example.com")
+    assert address_host("http://[::1]:8080", true) == .Some("::1")
+    assert public_answer("192.0.2.1 STREAM a\n127.0.0.1 STREAM b") is .None
+    assert public_answer("192.0.2.1 STREAM example.com") == .Some("192.0.2.1")
+}
+
+test "addresses are bounded, validated and masked in templates too" {
+    let o = address_options(parse_rules("[public_ip]\nfield = address\nplace = {city}, {country} {address}\nmask = yes\n")?)?
+    let body = "{\"address\":\"192.0.2.42\",\"city\":\"{country}\",\"country\":\"US\"}"
+    let row = address_result(body, o) ?? PublicIp { address: "" }
+    assert row.address == "192.0.x.x" && row.place == "{country}, US 192.0.x.x"
+    assert masked_address("2001:db8::abcd:1234") == "2001:db8:0:0:0:0:x:x"
+    assert address_result("{\"address\":\"192.0.2.1\"", o) is .None
+    assert address_result("{\"address\":\"<tag>\"}", o) is .None
+    let padding = std.text.repeat(" ", 65536)
+    assert address_result("$padding$body", o) is .None
+}
