@@ -1,9 +1,9 @@
-# vitals
+# bloodgauge
 
 A small system monitor for Linux, written in [Blood](https://github.com/anomalyco/blood). It shows CPU, memory, swap, temperatures, network and disk activity, storage and processes, live in the terminal, in a browser, as a one-shot report or as JSON. It also lists running Docker containers.
 
 ```text
-vitals  up 3d 4h 12m  load 0.42 0.51 0.48  214 processes
+bloodgauge  up 3d 4h 12m  load 0.42 0.51 0.48  214 processes
 
 cpu   ▪▪▪▪▪▪··················   25.0%  4 cores
 mem   ▪▪▪▪▪▪▪▪▪▪··············   41.7%  6.7G of 16.0G
@@ -21,8 +21,8 @@ You need Blood 0.0.22, Clang 16 or newer, and LLD.
 
 ```sh
 blood test
-blood build vitals.main -o ./vitals
-./vitals
+blood build bloodgauge.main -o ./bloodgauge
+./bloodgauge
 ```
 
 Set `BLOOD_CPU=generic` when building for an older processor than your own.
@@ -41,11 +41,11 @@ Set `BLOOD_CPU=generic` when building for an older processor than your own.
 | `--port N` | port to serve on (default 61209) |
 | `--mount-prefix P` | put `P` before mount paths on the `/api/5` routes |
 
-Live keys: `c` CPU, `m` memory, `p` pid, space to pause, `q` to quit. Set `NO_COLOR=1` to turn colour off. When output is not a terminal, vitals prints one report and exits.
+Live keys: `c` CPU, `m` memory, `p` pid, space to pause, `q` to quit. Set `NO_COLOR=1` to turn colour off. When output is not a terminal, bloodgauge prints one report and exits.
 
 ## Web page and API
 
-`vitals --serve` answers on http://127.0.0.1:61209.
+`bloodgauge --serve` answers on http://127.0.0.1:61209.
 
 | Path | Answer |
 |---|---|
@@ -58,7 +58,7 @@ The `/api/5` routes use Glances field names for the values listed, so a simple d
 
 The server is read-only but has no password and no encryption. It shows process and container names to anyone who can reach it, so keep it on loopback or a network you trust. Requests whose `Host` is not an IP address, `localhost` or this machine's name are refused.
 
-Container names come from `/var/run/docker.sock`, so vitals must be allowed to open it. That access is equivalent to root. Without it, everything else still works.
+Container names come from `/var/run/docker.sock`, so bloodgauge must be allowed to open it. That access is equivalent to root. Without it, everything else still works.
 
 ## Reading the numbers
 
@@ -87,7 +87,7 @@ Linux only, and tested only on x86-64. There is no remote mode, alerting, histor
 
 ## Credits
 
-The idea comes from [Glances](https://github.com/nicolargo/glances), a far more complete monitor by Nicolas Hennion. vitals is an independent program that shares no code with it and is not affiliated with it.
+The idea comes from [Glances](https://github.com/nicolargo/glances), a far more complete monitor by Nicolas Hennion. bloodgauge is an independent program that shares no code with it and is not affiliated with it.
 
 ## Licence
 

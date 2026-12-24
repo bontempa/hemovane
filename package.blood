@@ -1,10 +1,10 @@
 Package {
-    name: "vitals"
+    name: "bloodgauge"
     version: "0.1.0"
     toolchain: "0.0.22"
-    entry: "vitals.main"
+    entry: "bloodgauge.main"
     ffi: Ffi {
-        symbols: ["vitals_*"]
+        symbols: ["bloodgauge_*"]
         linux: Link { c_sources: ["native/host.c"] }
     }
 }

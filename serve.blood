@@ -1,5 +1,5 @@
-/// A small read-only web server: the page, vitals' own report, and the readings a dashboard needs.
-namespace vitals
+/// A small read-only web server: the page, bloodgauge' own report, and the readings a dashboard needs.
+namespace bloodgauge
 
 /// What the server knows between requests.
 pub struct Served {
@@ -219,7 +219,7 @@ priv fn run_server(s: Settings, bind: str, prefix: str) needs { std.sys.Fs, std.
         prefix: prefix.clone()
         now: wall_seconds()
     }
-    std.sys.Stdio.eprintln("vitals: listening on ${addr.text()}")
+    std.sys.Stdio.eprintln("bloodgauge: listening on ${addr.text()}")
     let step = s.interval * 1000000000
     let due = std.sys.Clock.now() + step
     let events: Vec<std.sys.PollEvent> = []

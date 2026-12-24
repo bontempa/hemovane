@@ -1,5 +1,5 @@
 /// Command line and live screen.
-namespace vitals
+namespace bloodgauge
 
 const VERSION: str = "0.1.0"
 
@@ -25,14 +25,14 @@ priv fn text_option(args: Vec<str>, flag: str, fallback: str) -> str {
     fallback.clone()
 }
 
-/// An argument vitals does not understand.
+/// An argument bloodgauge does not understand.
 pub struct Usage { pub message: str }
 
 priv fn help_text() -> str {
     """
-    vitals - a small Linux system monitor
+    bloodgauge - a small Linux system monitor
 
-    usage: vitals [options]
+    usage: bloodgauge [options]
 
       --once            print one report and exit
       --json            print one report as JSON and exit
@@ -223,7 +223,7 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock
         if s.help {
             std.sys.Stdio.write_out(help_text())?
         } else if s.version {
-            std.sys.Stdio.write_out("vitals $VERSION\n")?
+            std.sys.Stdio.write_out("bloodgauge $VERSION\n")?
         } else if s.serve {
             let args = std.os.args()
             run_server(s, text_option(args, "--bind", "127.0.0.1"), text_option(args, "--mount-prefix", ""))?
@@ -235,11 +235,11 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock
         0
     } catch {
         Usage { message } => {
-            std.sys.Stdio.eprintln("vitals: $message (try --help)")
+            std.sys.Stdio.eprintln("bloodgauge: $message (try --help)")
             2
         }
         std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("vitals: could not use $path")
+            std.sys.Stdio.eprintln("bloodgauge: could not use $path")
             1
         }
     }

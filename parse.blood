@@ -1,5 +1,5 @@
 /// Pure parsers for the Linux `/proc` text formats. Nothing here touches the host.
-namespace vitals
+namespace bloodgauge
 
 /// Scheduler ticks one CPU has spent, in total and doing work.
 @derive(Copy, Eq)

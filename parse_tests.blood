@@ -1,4 +1,4 @@
-namespace vitals
+namespace bloodgauge
 
 test "cpu lines count idle and iowait as rest" {
     let c = parse_cpus("cpu  10 0 20 60 10 0 0 0 5 0\ncpu0 1 0 1 8 0 0 0 0 0 0\nintr 9\n")
