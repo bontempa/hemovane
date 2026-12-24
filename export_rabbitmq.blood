@@ -64,7 +64,18 @@ priv fn am_input(t: ExportTarget, mut k: Talk, v: std.bytes.Bytes) {
             k.failed = "RabbitMQ needs PLAIN"
             return
         }
-        args.push_u32_be(0)
+        // Without this capability RabbitMQ silently closes on a bad password.
+        let caps = std.bytes.Bytes.new()
+        am_short(mut caps, "authentication_failure_close")
+        caps.push_byte('t')
+        caps.push_byte(1)
+        let props = std.bytes.Bytes.new()
+        am_short(mut props, "capabilities")
+        props.push_byte('F')
+        props.push_u32_be(caps.len().to_u32())
+        props.push_bytes(caps.view_of())
+        args.push_u32_be(props.len().to_u32())
+        args.push_bytes(props.view_of())
         am_short(mut args, "PLAIN")
         wire_long(mut args, "\0${t.user}\0${t.password}")
         am_short(mut args, "en_US")
@@ -76,21 +87,22 @@ priv fn am_input(t: ExportTarget, mut k: Talk, v: std.bytes.Bytes) {
         if limit != 0 && limit < 4096 {
             k.failed = "RabbitMQ frame too small"
             return
-            }
-            args.push_u32_be(if limit == 0 { 131072 } else { std.num.min(limit, 131072).to_u32() })
-            args.push_u16_be(wire_be(p, 17, 2).to_u16())
-            am_method(mut k, 10, 31, args)
-            let request = std.bytes.Bytes.new()
-            am_short(mut request, if t.database == "" { "/" } else { t.database })
-            request.push_u16_be(0)
-            am_method(mut k, 10, 40, request)
-            k.step = 2
-            } else if k.step == 2 && class == 10 && method == 41 {
-            args.push_byte(0)
-            am_method(mut k, 20, 10, args)
-            k.step = 3
-            } else if k.step == 3 && class == 20 && method == 11 {
-            if wire_option(t, "exchange", "") != "" { am_confirm(mut k)
+        }
+        args.push_u32_be(if limit == 0 { 131072 } else { std.num.min(limit, 131072).to_u32() })
+        args.push_u16_be(wire_be(p, 17, 2).to_u16())
+        am_method(mut k, 10, 31, args)
+        let request = std.bytes.Bytes.new()
+        am_short(mut request, if t.database == "" { "/" } else { t.database })
+        request.push_u16_be(0)
+        am_method(mut k, 10, 40, request)
+        k.step = 2
+    } else if k.step == 2 && class == 10 && method == 41 {
+        args.push_byte(0)
+        am_method(mut k, 20, 10, args)
+        k.step = 3
+    } else if k.step == 3 && class == 20 && method == 11 {
+        if wire_option(t, "exchange", "") != "" {
+            am_confirm(mut k)
             return
         }
         args.push_u16_be(0)

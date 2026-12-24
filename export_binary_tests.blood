@@ -169,14 +169,37 @@ test "binary ZMTP subscription and cancellation select messages" {
 }
 
 test "binary wrong passwords never expose server text" {
-    let names = "postgres mongodb kafka cassandra rabbitmq".split(" ")
-    let steps: Vec<u64> = [3, 2, 3, 1, 1]
-    let replies: Vec<str> = ["45000000095362616400", "260000000900000002000000dd070000000000000011000000016f6b00000000000000000000", "0000000f00000003003a000362616400000000", "840000000000000009000001000003626164", "0100000000000e000a003201930362616400000000ce"]
+    let names = "postgres mongodb kafka cassandra rabbitmq timescaledb".split(" ")
+    let steps: Vec<u64> = [3, 2, 3, 1, 1, 3]
+    let replies: Vec<str> = ["45000000095362616400", "260000000900000002000000dd070000000000000011000000016f6b00000000000000000000", "0000000f00000003003a000362616400000000", "840000000000000009000001000003626164", "0100000000000e000a003201930362616400000000ce", "45000000095362616400"]
     for i in 0..names.len() {
         let t = wire_test_target(names[i])
         let k = wire_test_talk(names[i])
         k.step = steps[i]
         wire_test_frame(t, mut k, replies[i])
-        assert k.failed != "" && !k.ready && !k.failed.contains("bad")
+        assert k.failed.contains("sign-in failed") && !k.ready && !k.failed.contains("bad")
+        let d = Destination { target: t.clone(), status: Outlet { name: "example", kind: t.kind.clone() } }
+        let tick = 0u64
+        for pause in [5u64, 10u64, 20u64] {
+            outlet_fail(mut d, tick, k.failed)
+            assert d.status.error == k.failed && d.status.state == "failed"
+            assert d.retry == tick + pause * 1000000000
+            tick = d.retry
+        }
+        outlet_success(mut d, 1)
+        assert d.status.error == "" && d.pause == 5
+        provide { std.sys.SystemProcess, std.sys.Net.Live } { close_exports(ExportState { routes: [move d] }) }
     }
+}
+
+test "RabbitMQ asks the broker to report failed sign-in rather than just dropping TCP" {
+    let t = wire_test_target("rabbitmq")
+    let k = wire_test_talk(t.kind)
+    binary_open(t, mut k)
+    k.outbox.clear()
+    wire_test_frame(t, mut k, "0100000000001c000a000a00090000000000000005504c41494e00000005656e5f5553ce")
+    let props = k.outbox.to_str_range(11, 64) ?? ""
+    assert props == "\0\0\x001\x0ccapabilitiesF\0\0\0\x1f\x1cauthentication_failure_closet\x01"
+    wire_test_frame(t, mut k, "0100000000000e000a003201930362616400000000ce")
+    assert k.failed == "RabbitMQ sign-in failed"
 }
