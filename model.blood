@@ -199,6 +199,8 @@ pub struct Kernel {
     pub interrupts: Vec<Interrupt> = []
     pub pressure: Pressure = Pressure {}
     pub machine: Machine = Machine {}
+    /// Memory pressure and thermal state as macOS words them.
+    pub conditions: MacConditions = MacConditions {}
 }
 
 /// How full one filesystem is, in bytes.
@@ -504,4 +506,9 @@ pub struct Report {
     /// Open alerts first, then the latest closed ones.
     pub alerts: Vec<Alert> = []
     pub extras: Extras = Extras {}
+    /// Readings (`raid`) and fields (`cpu.iowait`) this system does not offer or the owner switched off.
+    /// Their values above are placeholders: show them as unknown, never as zero.
+    pub missing: Vec<str> = []
 }
+
+priv fn is_missing(r: Report, name: str) -> bool { r.missing.contains(name) }

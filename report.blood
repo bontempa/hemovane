@@ -89,3 +89,14 @@ priv fn compare(before: Snapshot, after: Snapshot, page: u64, hz: u64, order: Or
         hardware: hardware_report(before.hardware, after.hardware, elapsed)
     }
 }
+
+/// What macOS and Windows keep to themselves or only offer to private interfaces.
+const MAC_MISSING: str = "raid smart irq wifi connections cpu.iowait cpu.irq cpu.steal cpu.guest cpu.pressure io.pressure memory.pressure mem.buffers mem.shared processlist.core processlist.shared processlist.swap"
+const WINDOWS_MISSING: str = "percpu load memswap network diskio fs sensors gpu raid smart irq wifi connections containers processlist processcount programlist ip cpu.iowait cpu.irq cpu.steal cpu.guest cpu.pressure io.pressure memory.pressure mem.buffers mem.shared"
+
+priv fn missing_readings(skip: Vec<str>) -> Vec<str> {
+    let out = skip.clone()
+    let system = if std.os.target() is .MacOs { MAC_MISSING } else if std.os.target() is .Windows { WINDOWS_MISSING } else { "" }
+    for name in words(system) { if !out.contains(name) { out.push(name.clone()) } }
+    out
+}

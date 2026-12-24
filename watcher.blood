@@ -11,6 +11,7 @@ pub struct Watcher {
     pub insight: InsightState = InsightState {}
     pub peers: PeersState = PeersState {}
     pub exports: ExportState = ExportState {}
+    pub missing: Vec<str> = []
 }
 
 priv fn config_path(s: Settings) -> str needs { std.sys.Fs, std.sys.Env } fails { Usage } {
@@ -67,7 +68,7 @@ priv fn new_watcher(s: Settings) -> Watcher needs { std.sys.Fs, std.sys.Env, std
     let exports = try { open_exports(c, s)? } catch {
         Usage { message } => { close_extras(move extras); close_insight(move insight); close_peers(move peers); fail Usage { message: message } }
     }
-    Watcher { rules: move c, extras: move extras, insight: move insight, peers: move peers, exports: move exports }
+    Watcher { rules: move c, extras: move extras, insight: move insight, peers: move peers, exports: move exports, missing: missing_readings(s.skip) }
 }
 
 /// Work that must not wait for the next reading. Call it on every pass of a loop.
@@ -87,6 +88,7 @@ priv fn observe(mut w: Watcher, mut r: Report, now: u64) needs { std.sys.Fs, std
     let tick = std.sys.Clock.now()
     while w.cache.len() < w.rules.specs.len() { w.cache.push(CheckResult {}) }
     poll_checks(mut w, tick)
+    r.missing = w.missing.clone()
     r.checks = check_rows(w.rules, w.cache, r.tasks)
     fill_extras(w.extras, mut r)
     fill_peers(w.peers, mut r)

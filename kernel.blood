@@ -161,6 +161,7 @@ priv fn kernel_report(before: KernelRaw, after: KernelRaw, elapsed_ns: u64) -> K
     let total = growth(before.ticks, after.ticks)
     Kernel {
         machine: after.machine.clone()
+        conditions: after.conditions.clone()
         connections: after.connections
         wireless: after.wireless.clone()
         interrupts: interrupt_rates(before.interrupts, after.interrupts, elapsed_ns)
