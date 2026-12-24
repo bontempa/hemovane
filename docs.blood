@@ -117,26 +117,69 @@ priv fn docs_route(s: Served, path: str) -> Reply {
 const DOC_PAGE: str = r##"<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>hemovane · API</title><link rel="icon" href="data:,">
 <style>
-:root{color-scheme:light dark;--paper:#faf9f5;--ink:#202421;--dim:#5f665f;--accent:#a43134;--line:#d9dbd3;--card:#fff}
-@media(prefers-color-scheme:dark){:root{--paper:#161a1a;--ink:#f2efe6;--dim:#b5bcb6;--accent:#ff988c;--line:#383e3d;--card:#202626}}
-body{background:var(--paper);color:var(--ink);margin:auto;padding:4vw;max-width:76rem;font:1rem/1.5 system-ui,sans-serif}a,strong{color:var(--accent)}header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:2px solid var(--ink)}h1{font:600 clamp(2rem,6vw,4.5rem)/1.1 Georgia,serif;letter-spacing:-.04em;margin:.4em 0}small,p{color:var(--dim)}main{display:grid;grid-template-columns:1.1fr 1fr;gap:3vw;align-items:start}section,aside{min-width:0}aside{position:sticky;top:1rem;padding:1rem;background:var(--card);border:1px solid var(--line);border-radius:.7rem}button,input,code,pre{font: .88rem/1.6 ui-monospace,monospace}input{min-width:0;background:transparent;padding:.6rem;color:inherit;border:1px solid var(--line);flex:1;border-radius:.35rem}button{cursor:pointer;color:inherit;background:none;border:0;text-align:left;padding:0;overflow-wrap:anywhere}button:hover{text-decoration:underline}form{display:flex;gap:.5rem}form button{background:var(--ink);color:var(--paper);border-radius:.35rem;padding:.5rem .9rem}article{padding:.7rem 0;border-top:1px solid var(--line)}article small{display:block;margin-top:.2rem}pre{overflow:auto;max-height:54vh;white-space:pre-wrap;overflow-wrap:anywhere}#readings{word-spacing:.5em} @media(max-width:800px){main{display:flex;flex-direction:column-reverse;align-items:stretch}aside{position:static}pre{max-height:40vh}}
-</style>
-<header><h1>hemovane <strong>API</strong></h1><a href="api/openapi.json">OpenAPI ↗</a></header>
-<p>Version @version@ · Choose a GET to fill the address, edit it, then press Send. POST routes are listed for reference only.</p>
-<main><section><h2>Routes</h2><div id="routes"></div></section><aside id="try"><form><input aria-label="GET path" value="/api/5/quicklook" spellcheck="false"><button>Send GET</button></form><p role="status">No request yet.</p><pre></pre><details><summary>Reading names</summary><code id="readings">@readings@</code></details></aside></main>
+*{box-sizing:border-box;min-width:0}
+:root{color-scheme:dark;--bg:#0c0f15;--card:#171b23;--sink:#10141b;--line:#303744;--rule:#272e39;--ink:#edf2fb;--mut:#acb7c9;--cpu:#95b4ff;--mem:#b9a2ff;--disk:#77cbff;--net:#45d6bd;--ok:#5ad8aa;--temp:#ffbf74;--red:#ff8092;--track:#303847;--gap:16px;--pad:18px;--cap:1712px;--edge:clamp(14px,1.55vw,28px);scroll-padding-top:80px;scrollbar-gutter:stable}
+:root[data-theme=light]{color-scheme:light;--bg:#f2f5fa;--card:white;--sink:#f6f8fc;--line:#d2d9e4;--rule:#e6eaf1;--ink:#172239;--mut:#506078;--cpu:#335bc2;--mem:#7044c4;--disk:#006da5;--net:#00776d;--ok:#007650;--temp:#a65400;--red:#c02449;--track:#e1e6f0}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.42 -apple-system,BlinkMacSystemFont,Inter,"Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;-webkit-text-size-adjust:100%}
+[hidden]{display:none!important}
+a,button,input,select,summary,label{color:inherit;font:inherit;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+a{text-decoration:none}
+button,input,select,kbd{border:1px solid var(--line);background-color:var(--card);border-radius:9px;padding:0 12px;min-height:36px}
+button,select,summary,label{cursor:pointer}
+button:disabled{color:var(--mut);cursor:default;opacity:.7}
+button:enabled:hover,select:hover,summary:hover,input:hover,.pick:hover{background-color:var(--track);color:var(--ink)}
+a:hover,button.bare:hover{color:var(--cpu)}
+:focus-visible{outline:2px solid var(--cpu);outline-offset:2px}
+td :focus-visible,th :focus-visible{outline-offset:-2px}
+.skip{position:fixed;left:12px;top:-80px;z-index:12;background:var(--card);padding:12px}
+.skip:focus{top:10px}
+.wrap{max-width:var(--cap);margin:auto;padding-inline:max(var(--edge),env(safe-area-inset-left)) max(var(--edge),env(safe-area-inset-right))}
+header{position:sticky;top:0;z-index:10;background:var(--sink);border-bottom:1px solid var(--line)}
+.flex,.head,.between,.actions,.title,.key,.peer{display:flex;align-items:center;gap:9px}
+.between,.head,.title{justify-content:space-between}
+.flow,.actions,.title{flex-wrap:wrap}
+ .head{height:64px;gap:20px}
+.brand{display:flex;align-items:center;gap:9px;font-size:18px;font-weight:660;letter-spacing:-.45px}
+.current{height:100%;display:flex;align-items:center;font-weight:550;border-bottom:3px solid var(--red);margin-right:auto}
+a,button,summary,select,input{min-height:40px}a{display:inline-flex;align-items:center}a:hover,article button:hover{color:var(--cpu)}
+.wrap{max-width:1490px}main{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:16px;align-items:start;padding-block:20px}
+h1,h2,p{margin:0}h1{font-size:22px;letter-spacing:-.6px}h2{font-size:16px;letter-spacing:-.25px}
+section,aside{border:1px solid var(--line);border-radius:14px;padding:18px;background:var(--card)}
+aside{position:sticky;top:82px}p,small,summary{color:var(--mut)}p{margin-top:8px}small{display:block;font-size:12px;margin:1px 0 2px 56px}
+form{display:flex;gap:8px;margin:15px 0}input{flex:1;background:var(--sink)}button,input,code,pre{font:12.5px/1.5 ui-monospace,monospace}
+form button{background:var(--cpu);border-color:transparent;color:var(--bg);font:600 13px system-ui}
+form button:enabled:hover{background:var(--ink);color:var(--bg)}
+article{padding:5px 0 11px;border-top:1px solid var(--rule)}article button,article code{background:none;border:none;max-width:calc(100% - 56px);text-align:left;padding:0;vertical-align:middle;display:inline-block}
+article button:enabled:hover{background:var(--sink);color:var(--cpu)}article strong{display:inline-block;color:var(--ok);width:56px;font-size:11px}article.post strong{color:var(--temp)}article.post{padding-top:15px}
+#routes{margin-top:16px}pre{padding:14px;background:var(--sink);border:1px solid var(--rule);border-radius:10px;overflow:auto;max-height:48vh;white-space:pre-wrap;overflow-wrap:anywhere;scrollbar-gutter:stable}
+pre:empty{display:none}summary{padding-block:10px}#readings{word-spacing:.45em;display:block;overflow:auto;max-height:18vh;color:var(--cpu)}
+@media(max-width:800px){.head{height:56px;gap:12px}.brand{font-size:15px}.brand svg{width:26px}main{display:flex;flex-direction:column-reverse;align-items:stretch;padding-block:12px;gap:12px}aside{position:static}pre{max-height:36vh}section,aside{padding:14px}input{font-size:16px}select{max-width:84px;padding-inline:5px}.head a:not(.brand){font-size:12px}}
+@media(max-width:460px){.brand span{display:none}.head{gap:10px}}
+</style><body>
+<a class="skip" href="#try">Skip to request</a>
+<header><div class="head wrap"><a href="./" class="brand" aria-label="hemovane dashboard"><svg width="34" height="34" viewBox="0 0 64 64" role="img" aria-label="hemovane"><rect width="64" height="64" rx="14" fill="#120d0e"/><path d="M32 9.6c-2.6 4.6-7.7 9-7.7 15a7.7 7.7 0 0 0 15.4 0c0-6-5.1-10.4-7.7-15z" fill="#d0302b" stroke="#d0302b" stroke-width="1.6" stroke-linejoin="round"/>
+<g fill="#f8f5f0" stroke="#f8f5f0" stroke-linejoin="round" stroke-linecap="round"><path d="M14 35h36M32 35v17.5" stroke-width="4.2"/><path d="M23.6 53h16.8" stroke-width="5.6"/><circle cx="32" cy="35" r="4.6" stroke="none"/><path d="M48.5 28.6 57 35l-8.5 6.4zM8 28.8h7.200l4 6.2-4 6.2H8l3.7-6.2z" stroke-width="2.4"/></g></svg><span translate="no">hemovane</span></a><a href="./">Dashboard</a><span class="current">API guide</span><a href="api/openapi.json">OpenAPI ↗</a><select id="theme" aria-label="Theme" name="theme"><option value="auto">Auto</option><option value="dark">Dark</option><option value="light">Light</option></select></div></header>
+<main class="wrap"><section><div class="between"><h1>API routes</h1><small>v@version@</small></div><p>Choose a GET route to fill in the request. POST routes are for reference only.</p><div id="routes"></div></section>
+<aside id="try"><h2>Try a request</h2><p>Edit the path to change the reading or process ID.</p><form><input aria-label="GET path" name="path" autocomplete="off" value="/api/5/quicklook" spellcheck="false"><button>Send GET</button></form><p role="status">No request yet.</p><pre tabindex="0" aria-label="Response"></pre><details><summary>Reading names</summary><code id="readings">@readings@</code></details></aside></main>
 <script>
+const theme=document.getElementById('theme'),system=matchMedia('(prefers-color-scheme: light)');
+function settings(){try{return JSON.parse(localStorage.getItem('hemovane.view'))||{}}catch{return {}}}
+function apply(){const v=settings().theme;theme.value=['dark','light'].includes(v)?v:'auto';paint()}
+function paint(){document.documentElement.dataset.theme=theme.value==='auto'?(system.matches?'light':'dark'):theme.value}
+theme.onchange=()=>{paint();try{localStorage.setItem('hemovane.view',JSON.stringify({...settings(),theme:theme.value}))}catch{}};
+system.onchange=paint;window.onpageshow=apply;apply();
 const $=s=>document.querySelector(s),input=$('input'),output=$('pre'),statusLine=$('[role=status]');
 for(const line of (@routes@).trim().split('\n')){
  const [method,path,sample,,note]=line.split('|'),row=document.createElement('article'),verb=document.createElement('strong'),label=document.createElement(method==='GET'?'button':'code'),help=document.createElement('small');
- verb.textContent=method+' ';label.textContent=path;help.textContent=note;
- if(method==='GET')label.onclick=()=>{input.value=sample;input.focus();$('#try').scrollIntoView({block:'nearest'})};
+ if(method==='POST')row.className='post';verb.textContent=method+' ';label.textContent=path;help.textContent=note;
+ if(method==='GET')label.onclick=()=>{input.value=sample;input.focus({preventScroll:true});$('#try').scrollIntoView({block:'nearest'})};
  row.append(verb,label,help);$('#routes').append(row);
 }
-$('form').onsubmit=async event=>{event.preventDefault();output.textContent='';try{
+$('form').onsubmit=async event=>{event.preventDefault();output.textContent='';const send=$('form button'),ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),8000);send.disabled=true;try{
  const path=input.value,base=new URL('.',location.href),url=new URL('.'+path,base);
  if(!/^\/(api\/|metrics$|healthz?$|status$|docs$)/.test(path)||url.origin!==base.origin||!url.pathname.startsWith(base.pathname)||path.includes('\\')||path.includes('..'))throw Error('Use a local API path.');
- statusLine.textContent='Reading…';const response=await fetch(url,{redirect:'error'}),body=await response.arrayBuffer();
+ statusLine.textContent='Reading…';const response=await fetch(url,{redirect:'error',cache:'no-store',signal:ctrl.signal}),body=await response.arrayBuffer();
  statusLine.textContent=response.status+' · '+body.byteLength.toLocaleString()+' bytes';const type=response.headers.get('Content-Type')||'',text=new TextDecoder().decode(body);
  output.textContent=type.includes('msgpack')?'MessagePack · binary data':type.includes('json')?JSON.stringify(JSON.parse(text),null,2):text;
- }catch(error){statusLine.textContent=error.message}};
-</script></html>"##
+ }catch(error){statusLine.textContent=ctrl.signal.aborted?'Request timed out. Try again.':error.message}finally{clearTimeout(timer);send.disabled=false}};
+</script></body></html>"##

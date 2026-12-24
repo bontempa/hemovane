@@ -10,3 +10,13 @@ test "dashboard is one small self-contained document" {
     assert !PAGE.contains("href=\"//")
     assert PAGE.len() < 120000
 }
+
+test "the API guide uses local navigation and text responses" {
+    assert DOC_PAGE.contains("href=\"./\"")
+    assert DOC_PAGE.contains("api/openapi.json")
+    assert DOC_PAGE.contains("output.textContent")
+    assert !DOC_PAGE.contains("innerHTML")
+    assert !PAGE.contains("innerHTML")
+    assert !PAGE.contains("fetch('/")
+    assert !PAGE.contains("request('/")
+}

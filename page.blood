@@ -392,6 +392,17 @@ input::placeholder{color:var(--mut);opacity:1}.badge{background:color-mix(in srg
 .program{display:flex;align-items:center;gap:6px}
 .program small{flex:none}
 @media(max-width:980px){.number{flex-wrap:wrap;gap:3px}.number small{flex-basis:100%;min-height:14px}}
+#noHistory{margin:0 0 var(--gap)}
+#view .prose{white-space:pre-wrap;max-height:24em;line-height:1.65}
+#view .prose:focus-visible{outline-offset:4px}
+#view .insight-status{flex-wrap:wrap}
+#view .insight-status .mut{flex:1;min-width:min(190px,100%)}
+.no-history .summary-body .graph,.no-history .plot,.no-history .ticks{display:none}
+.no-history .summary-body>.stack>section:first-child:has(.graph){min-height:0}
+.no-history .key{margin-bottom:0}
+.no-history .metric{justify-content:center;gap:12px}
+.no-history .metric .sub{margin-bottom:0}
+@media(max-width:700px){.ranked tr:has(>:last-child:nth-child(2))>*:nth-child(2){width:40%}}
 </style></head><body>
 <a class="skip" href="#main">Skip to readings</a>
 <header><div class="head wrap">
@@ -406,6 +417,7 @@ input::placeholder{color:var(--mut);opacity:1}.badge{background:color-mix(in srg
 <div class="title"><div class="flex"><h1 id="heading" tabindex="-1">Overview</h1><span id="total" class="mut"></span></div>
 <div id="range" role="group" aria-label="Chart history"><button id="ten">10 min</button><button id="hour">1 hour</button><button id="day">1 day</button></div>
 <div id="actions" hidden class="actions"><input type="search" id="filter" name="filter" aria-label="Search" autocomplete="off" spellcheck="false"><label class="check" id="groupLabel"><input type="checkbox" id="group" name="group">Group by program</label></div></div>
+<p class="mut" id="noHistory" hidden>History is off on this server. Only current readings are shown.</p>
 <div id="view" class="stack"></div>
 <footer class="between"><span id="version" translate="no">hemovane</span><a id="docs" href="docs" hidden>API guide</a><button class="bare" id="help">Keyboard shortcuts  ?</button></footer>
 </main>
@@ -562,7 +574,9 @@ function inspect(i){
   graph.setAttribute('aria-valuenow',index);graph.setAttribute('aria-valuetext',time+', '+values);
  }
 }
+function canChart(){return report?.features?.history!==false}
 function plot(p,name,mini=false){
+ if(!canChart())return;
  if(plots.has(name))return;
  const saved=p.slots?.get('plot')?.chart;if(saved){plots.set(name,saved);return}
  const [tone,,,,,,alt]=series[name],outer=color(box(p,'plot','plot'),tone),graph=box(outer,'graph','graph');
@@ -657,9 +671,10 @@ function historyData(h){
 }
 function sum(list,key){const vs=list.map(r=>r[key]).filter(known);return vs.length?vs.reduce((s,v)=>s+v,0):null}
 function activity(p,name,list,x,y,id){
+ if(!list.some(n=>known(n[x])||known(n[y])))return;
  const [tone,fmt,,,a,b,alt]=series[name],s=card(p,name,id,tone,tone),key=box(s,'key','key');
  for(const [name,k,c,d] of [[a,x,tone,'━'],[b,y,alt,'┄']]){
-  const n=color(box(key,k),c);label(n,'line',d,'','i');label(n,'label',name+' ');label(n,'v',fmt(sum(list,k)),'','b');
+  const n=color(box(key,k),c);n.hidden=!list.some(item=>known(item[k]));label(n,'line',d,'','i');label(n,'label',name+' ');label(n,'v',fmt(sum(list,k)),'','b');
  }
  plot(s,name);
 }
@@ -668,20 +683,20 @@ function cores(p,short){
  const r=report,c=r.cpu_parts||{},cores=r.core_percent||[],load=String(r.load??'').trim().split(/\s+/);
  const s=card(p,'CPU cores',short?'hardware':'','cpu','cpu','',cores.length);
  const g=box(s,'cores','corelist');let count=0;
- const list=cores.map((v,i)=>[i,v]);if(short&&cores.length>6)list.sort((a,b)=>b[1]-a[1]);
+ const list=cores.map((v,i)=>[i,v]).filter(([,v])=>known(v));if(short&&cores.length>6)list.sort((a,b)=>b[1]-a[1]);
  for(const [i,v] of list.slice(0,short?6:undefined)){
   const n=box(g,count++,'core'),h=box(n,'h','between');label(h,'i','Core '+i,'mut');label(h,'v',pct(v));bar(n,v,'cpu','Core '+i);
  }
  trim(g,count);label(s,'more',short&&cores.length>6?'Busiest 6 of '+cores.length+' cores':'','sub','div').hidden=!short||cores.length<=6;
  const parts=[['User',c.user_percent,'cpu'],['System',c.system_percent,'mem'],['I/O wait',c.iowait_percent,'temp'],['Nice',c.nice_percent,'net'],['Interrupts',c.irq_percent,'disk'],['Steal',c.steal_percent,'red']];
- const split=box(s,'split','split');split.hidden=!parts.some(x=>known(x[1]));split.setAttribute('role','img');split.setAttribute('aria-label',parts.map(([k,v])=>k+' '+pct(v)).join(', '));
+ const split=box(s,'split','split');split.hidden=!parts.some(x=>known(x[1]));split.setAttribute('role','img');split.setAttribute('aria-label',parts.filter(([,v])=>known(v)).map(([k,v])=>k+' '+pct(v)).join(', '));
  parts.forEach(([,v,t],i)=>color(slot(split,i,'i'),t).style.width=Math.max(0,v||0)+'%');
  stats(s,parts.slice(0,short?3:undefined).map(([k,v])=>[k,pct(v)]));
  if(!short)pairs(s,[['Guest',pct(c.guest_percent)],['Switches',per(c.switches)],['Interrupts',per(c.interrupts)],['Soft interrupts',per(c.soft_interrupts)]]);
  if(load[0]){const l=box(s,'load','line between sub');label(l,'k','Load · 1 / 5 / 15 min');label(l,'v',load.join('  /  '))}
 }
 function mounts(p,short){
- const list=arr(report.filesystems).filter(f=>!short||(!f.repeat&&!f.read_only)).sort((a,b)=>(fullness(b)??-1)-(fullness(a)??-1));
+ const list=arr(report.filesystems).filter(f=>!short||(!f.repeat&&!f.read_only&&known(fullness(f)))).sort((a,b)=>(fullness(b)??-1)-(fullness(a)??-1));
  const s=card(p,'Storage',short?'storage':'','disk','disk','',list.length);s.hidden=!list.length;
  const g=box(s,'mounts',short?'':'duo mounts');let i=0;
  for(const f of list.slice(0,short?4:undefined)){
@@ -739,14 +754,14 @@ function overview(root){
  const hot=arr(r.sensors).filter(x=>known(x.celsius)).sort((a,b)=>b.celsius-a.celsius)[0];
  const used=known(mem.available)&&known(mem.total)?mem.total-mem.available:null,ram=ratio(used,mem.total),swap=known(mem.swap_free)?ratio(mem.swap_total-mem.swap_free,mem.swap_total):null;
  const load=String(r.load||'').trim().split(/\s+/)[0];
- vital('CPU',r.cpu_percent,r.cpu_percent,load?'Load '+load+' · 1 min':'All cores','hardware','cpu',known(r.cpu_percent)||r.core_percent?.length);
- vital('Memory',ram,ram,size(used)+' of '+size(mem.total),'hardware','mem',has(mem));
+ vital('CPU',r.cpu_percent,r.cpu_percent,load?'Load '+load+' · 1 min':'All cores','hardware','cpu',known(r.cpu_percent));
+ vital('Memory',ram,ram,size(used)+' of '+size(mem.total),'hardware','mem',known(ram));
  vital('Fullest disk',fullness(f||{}),fullness(f||{}),f?join(f.path,size(f.available)+' free'):'','storage','disk',!!f);
  vital('Temperature',hot?.celsius,ratio(hot?.celsius,hot?.critical||100),hot?.name||'Hottest sensor','hardware','temp',!!hot);
  vital('Swap',swap,swap,size(mem.swap_free)+' free','hardware','mem',shown<4&&known(swap));
  tiles.hidden=!shown;tiles.style.setProperty('--shown',shown);hero.classList.toggle('wide',!shown);
  const body=box(root,'body','grid summary-body'),left=box(body,'left','stack'),middle=box(body,'middle','stack'),right=box(body,'right','stack');
- if(has(r.cpu_parts)||r.core_percent?.length||r.load)cores(left,true);
+ if(has(r.cpu_parts)||has(r.core_percent)||r.load)cores(left,true);
  mounts(left,true);
  if(r.network?.length)activity(middle,'Network',arr(r.network),'in','out','network');
  if(r.disks?.length)activity(right,'Disk activity',arr(r.disks),'read','write','storage');
@@ -830,23 +845,29 @@ function table(p,rows,cols,mode='',short=false){
   });
  });trim(body,rows.length);
 }
+// Derive the schema from the whole reading, not from a filtered page.
+function visibleColumns(cols,rows,mode){
+ const prefix=mode==='processes'?'processlist':mode;
+ return cols.filter(([key])=>key==='name'||key==='count'||(!absent.has(prefix+'.'+key)&&rows.some(x=>known(x[key]))));
+}
 function topList(p,mode){
  const c=mode==='containers',items=arr(report[mode]),rows=c?items:grouped(items),s=card(p,c?'Top containers':'Top programs',mode,mode,c?'mem':'cpu','',rows.length);
  s.hidden=!rows.length;if(!rows.length)return;
  rows.sort((a,b)=>b.cpu_percent-a.cpu_percent||b.memory-a.memory);
- table(s,rows.slice(0,7),(c?containerCols:processCols).slice(0,3),mode,true);
+ table(s,rows.slice(0,7),visibleColumns((c?containerCols:processCols).slice(0,3),items,mode),mode,true);
 }
 function listing(root){
  const c=tab==='containers',group=!c&&$('group').checked,all=arr(report[tab]),q=filters[tab].trim().toLowerCase();
  const source=q?all.filter(r=>[r.name,r.user,r.pid,r.image,r.id,r.status].some(v=>known(v)&&String(v).toLowerCase().includes(q))):all;
- const rows=group?grouped(source):source,cols=c?containerCols:group?[processCols[0],['count','Count',num],...processCols.filter(col=>totals.includes(col[0]))]:processCols;
- if(!cols.some(col=>col[0]===sorts[tab][0]))sorts[tab]=['cpu_percent',-1];
+ const rows=group?grouped(source):source,cols=visibleColumns(c?containerCols:group?[processCols[0],['count','Count',num],...processCols.filter(col=>totals.includes(col[0]))]:processCols,all,tab);
+ if(!cols.some(col=>col[0]===sorts[tab][0]))sorts[tab]=cols.some(col=>col[0]==='cpu_percent')?['cpu_percent',-1]:['name',1];
  const [k,d]=sorts[tab];rows.sort((a,b)=>{
   const x=a[k],y=b[k];if(!known(x)||!known(y))return Number(known(y))-Number(known(x));
   return (d===1?1:-1)*(typeof x==='number'?x-y:collator.compare(x,y));
  });
  const counts=report.process_counts||{},summary=slot(root,'summary','section');
- stats(summary,c?[['Running',all.filter(x=>tones(x.status)==='ok').length],['CPU',pct(sum(all,'cpu_percent'))],['Memory',size(sum(all,'memory'))],['Received',rate(sum(all,'received'))],['Sent',rate(sum(all,'sent'))]]:[['Total',num(report.process_count??all.length)],...fields(counts,[['running','Running',num],['sleeping','Sleeping',num],['other','Other',num],['threads','Threads',num]])]);
+ stats(summary,c?[['Running',all.some(x=>known(x.status))?all.filter(x=>tones(x.status)==='ok').length:null],['CPU',pct(sum(all,'cpu_percent'))],['Memory',size(sum(all,'memory'))],['Received',rate(sum(all,'received'))],['Sent',rate(sum(all,'sent'))]]:[['Total',num(report.process_count??all.length)],...fields(counts,[['running','Running',num],['sleeping','Sleeping',num],['other','Other',num],['threads','Threads',num]])]);
+ summary.hidden=summary.firstChild.hidden;
  text($('total'),num(rows.length)+(group?rows.length===1?' program':' programs':''));
  const s=slot(root,'list','section');page=Math.max(0,Math.min(page,Math.ceil(rows.length/pageSize)-1));const start=page*pageSize;
  const sorter=box(s,'sorter','sorter'),sort=slot(sorter,'by','select'),dir=label(sorter,'dir',d===1?'Ascending ↑':'Descending ↓','','button');
@@ -863,9 +884,16 @@ function listing(root){
  }
  footer.hidden=rows.length<=pageSize;
 }
-let detailRequest;
+let detailRequest,inspected;
+function checkDrawer(r){
+ if(!inspected||!$('panel').open||!Array.isArray(r.processes))return;
+ const current=r.processes.find(x=>x?.pid===inspected.pid);
+ if(current?.name===inspected.name)return;
+ detailRequest?.abort();detailRequest=null;inspected=null;
+ text($('message'),'This process is no longer in the list. Showing its last readings.');
+}
 function panel(name){
- detailRequest?.abort();text($('selected'),name);text($('message'),'');
+ inspected=null;detailRequest?.abort();text($('selected'),name);text($('message'),'');
  for(const id of ['detail','extra']){$(id).replaceChildren();$(id).slots=null}
  $('panel').showModal();$('panel').scrollTop=0;
 }
@@ -877,6 +905,7 @@ async function details(row,c){
  if(row.members){info.push(['Processes',row.count]);pairs($('detail'),info);for(const x of row.members){const b=node('button','PID '+x.pid);b.onclick=()=>details(x,false);$('extra').append(b)}return}
  if(!report.commands_hidden)info.push(['Command',row.command]);pairs($('detail'),info);
  if(c||!Number.isInteger(row.pid)||report.features?.process_details===false)return;
+ inspected=row;
  const ctrl=detailRequest=new AbortController(),timer=setTimeout(()=>ctrl.abort(),4500);
  text($('message'),'Loading details…');
  try{
@@ -884,18 +913,18 @@ async function details(row,c){
   if(d.pid!==row.pid||d.name&&d.name!==row.name)throw 404;
   text($('message'),'');
   pairs($('extra'),[['Parent',d.parent],['Started',when(d.started)],['Open files',d.open_files],['Container',d.container],['I/O class',d.io_class],['Allowed cores',d.cores_allowed],...sizes(d.memory,{resident:'Resident',shared:'Shared',private:'Private',swap:'Swap'}),...sizes(d.io,{read:'Total read',written:'Total written'}),['TCP sockets',d.sockets?.tcp],['UDP sockets',d.sockets?.udp],['Voluntary switches',d.switches?.voluntary],['Forced switches',d.switches?.forced],...report.commands_hidden?[]:[['Folder',d.folder],['Command',!row.command?d.command:null]]]);
- }catch(e){if(ctrl===detailRequest){if(e===401)locked();text($('message'),e===404?'The process ended or this server has no further details.':'Could not load details. Reopen to retry.')}}finally{clearTimeout(timer)}
+ }catch(e){if(ctrl===detailRequest){if(e===401||e===429)locked(e);text($('message'),e===404?'The process ended or this server has no further details.':'Could not load details. Reopen to retry.')}}finally{clearTimeout(timer)}
 }
 
 function section(p,title,list,cols,tone='cpu'){
  const rows=arr(list).filter(has),s=card(p,title,'','',tone,'',rows.length);s.hidden=!rows.length;
- if(rows.length)table(s,rows,cols.filter(([k])=>rows.some(r=>known(r[k]))||['healthy','size'].includes(k)));
+ if(rows.length){const visible=cols.filter(([k])=>rows.some(r=>known(r[k])));s.hidden=!visible.length;if(!s.hidden)table(s,rows,visible)}
 }
 const nameCol=['name','Name'],celsius=['celsius','Temperature',temp],busy=['busy_percent','Busy',pct],driver=['driver','Driver'],clocks=[['mhz','Clock',unit('MHz')],['mhz_max','Maximum',unit('MHz')]],capacity=[['memory_used','Used',size],['memory_total','Memory',size]];
 function storage(p){
  const r=report,d=arr(r.disks),top=box(p,'top','duo');
  if(d.length)activity(top,'Disk activity',d,'read','write','');
- if(r.filesystems?.length)plot(card(top,'Fullest disk','','disk','disk'),'Fullest disk');
+ if(canChart()&&arr(r.filesystems).some(f=>known(fullness(f))))plot(card(top,'Fullest disk','','disk','disk'),'Fullest disk');
  mounts(p,false);
  section(p,'Disk rates & waits',d,[nameCol,['read','Read',rate],['write','Write',rate],['read_wait','Read wait',wait],['write_wait','Write wait',wait],['reads','Reads/s',num],['writes','Writes/s',num],['read_total','Total read',size],['write_total','Total written',size]]);
  section(p,'Drive health',r.drives,[nameCol,['healthy','Health',v=>known(v)?v?'Healthy':'Failing':'Unknown'],['model','Model'],celsius,['hours','Hours on',num],['reallocated','Reallocated sectors',num],['pending','Pending sectors',num]]);
@@ -931,9 +960,9 @@ function network(p){
  const cols=[nameCol,['in','In',rate],['out','Out',rate],['up','Link',yes('Up','Down')],['speed','Speed',speed],['in_total','Received',size],['out_total','Sent',size],['errors_in','In errors',num],['errors_out','Out errors',num]];
  const toggle=slot(s,'columns','button','link-details');if(!toggle.textContent)text(toggle,'Show link details');
  toggle.onclick=()=>{const expanded=toggle.getAttribute('aria-pressed')!=='true';toggle.setAttribute('aria-pressed',expanded);text(toggle,expanded?'Hide link details':'Show link details');s.querySelectorAll('table').forEach(t=>t.classList.toggle('expanded',expanded))};
- table(s,active,cols);s.querySelector('.scroll').hidden=!active.length;
+ table(s,active,visibleColumns(cols,links,'network'));s.querySelector('.scroll').hidden=!active.length;
  const fold=slot(s,'idle','details','line');fold.hidden=!idle.length;
- label(fold,'summary','Show '+num(idle.length)+' quiet '+(idle.length===1?'link':'links')+' · '+rate(sum(idle,'in'))+' in · '+rate(sum(idle,'out'))+' out','','summary');table(fold,idle,cols);
+ label(fold,'summary','Show '+num(idle.length)+' quiet '+(idle.length===1?'link':'links')+' · '+rate(sum(idle,'in'))+' in · '+rate(sum(idle,'out'))+' out','','summary');table(fold,idle,visibleColumns(cols,links,'network'));
  const lower=box(p,'lower','duo');checks(lower);section(lower,'Wi-Fi',r.wireless,[nameCol,['dbm','Signal',unit('dBm')]]);
 }
 function hardware(p){
@@ -943,24 +972,26 @@ function hardware(p){
   const s=card(left,'Machine','','cpu');pairs(s,[['Name',h.host||r.host],['System',h.os],['Kernel',h.kernel],['Architecture',h.arch],['Processor',h.cpu_name||r.cpu_name],['Addresses',arr(h.addresses).join('\n')],['Uptime',age(r.uptime_seconds)],['Monitor started',when(r.started)]]);
  }
  if(has(r.cloud))pairs(card(left,'Cloud'),fields(r.cloud,[['provider','Provider'],['kind','Type'],['zone','Zone'],['id','ID'],['name','Name']]));
- if(has(r.cpu_parts)||r.core_percent?.length||r.load||known(r.cpu_percent)){
+ if(has(r.cpu_parts)||has(r.core_percent)||r.load||known(r.cpu_percent)){
   const many=r.core_percent?.length>12;
   const bank=many?box(p,'bank','stack many'):mid;
-  cores(bank,false);plot(card(many?mid:left,'CPU history','','cpu'),'CPU');if(r.load)plot(card(left,'Load','','processes'),'Load');
+  if(has(r.cpu_parts)||has(r.core_percent)||r.load)cores(bank,false);
+  if(canChart()&&known(r.cpu_percent))plot(card(many?mid:left,'CPU history','','cpu'),'CPU');
+  if(canChart()&&r.load)plot(card(left,'Load','','processes'),'Load');
  }
- if(has(m)){
-  const s=card(right,'Memory','','mem','mem');plot(s,'Memory');
-  pairs(s,[...sizes(m,{total:'Total',available:'Available',free:'Free',buffers:'Buffers',cached:'Cached',active:'Active',inactive:'Inactive',shared:'Shared',slab:'Slab',swap_total:'Total swap',swap_free:'Swap free'}),['Swap in',rate(m.swap_in)],['Swap out',rate(m.swap_out)]]);
-  if(m.swap_total)plot(card(right,'Swap','','mem','mem'),'Swap');
+ if(has(m)||platformFacts(r)){
+  const s=card(right,'Memory','','mem','mem');if(m.total&&known(m.available))plot(s,'Memory');
+  pairs(s,[['Memory pressure',r.memory_pressure],['Thermal state',r.thermal_state],...sizes(r,{app_memory:'App memory',wired_memory:'Wired memory',compressed_memory:'Compressed memory'}),...sizes(m,{total:'Total',available:'Available',free:'Free',buffers:'Buffers',cached:'Cached',active:'Active',inactive:'Inactive',shared:'Shared',slab:'Slab',swap_total:'Total swap',swap_free:'Swap free'}),['Swap in',rate(m.swap_in)],['Swap out',rate(m.swap_out)]]);
+  if(canChart()&&m.swap_total)plot(card(right,'Swap','','mem','mem'),'Swap');
  }
  if(has(press))stats(card(mid,'Time waiting · 10 seconds'),fields(press,[cpu,['memory_percent','Memory',pct],['io_percent','I/O',pct]]));
- if(r.sensors?.length)plot(card(mid,'Temperature','','temp','temp'),'Temperature');
+ if(canChart()&&arr(r.sensors).some(v=>known(v.celsius)))plot(card(mid,'Temperature','','temp','temp'),'Temperature');
  const other=box(p,'other','duo');
  section(other,'Temperatures',r.sensors,[nameCol,celsius,['high','High',temp],['critical','Critical',temp]]);
  section(other,'Fans',r.fans,[nameCol,['rpm','Speed',unit('rpm')]]);
  section(other,'Batteries',r.batteries,[nameCol,['charge_percent','Charge',pct],['charging','Status',yes('Charging','Not charging')]]);
  section(other,'Interrupts',r.interrupts,[nameCol,['rate','Interrupts/s',num]]);
- if(r.gpus?.length)plot(card(other,'Graphics history','','cpu'),'Graphics');
+ if(canChart()&&arr(r.gpus).some(v=>known(v.busy_percent)))plot(card(other,'Graphics history','','cpu'),'Graphics');
  section(p,'Graphics',r.gpus,[nameCol,driver,busy,...capacity,...clocks,celsius]);
  section(p,'Neural processors',r.npus,[nameCol,driver,busy,...capacity,...clocks,celsius]);
  section(p,'Video engines',r.video_engines,[nameCol,['kind','Type'],busy,['used_percent','Used',pct],['sessions','Sessions']]);
@@ -980,24 +1011,37 @@ function alerts(p){
  const settings=box(grid,'settings','duo alert-settings');
  settings.classList.toggle('separate',Math.abs(Object.keys(report.limits||{}).length-arr(report.exports).length)>3);
  section(settings,'Limits in force',Object.entries(report.limits||{}).map(limits),[['name','Reading'],['careful','Careful'],['warning','Warning'],['critical','Critical']]);
- section(settings,'Exports',report.exports,[nameCol,['kind','Type'],['state','State'],['sent','Sent',num],['at','Last sent',when],['error','Error']]);
+ section(settings,'Exports',report.exports,[nameCol,['kind','Type'],['state','State'],['sent','Sent',num],['at','Last sent',v=>v?when(v):'Not yet'],['error','Error']]);
 }
-let writing=false,notice='';
+let writing=false,notice='',cooldown;
 function insight(p){
- const info=report.insight||{},s=card(p,'Insight','','processes','mem'),now=Math.floor(Date.now()/1000),busy=writing||['writing','running','pending'].includes(info.state);
+ const info=report.insight||{},s=card(p,'Insight','','processes','mem'),now=Math.floor(Date.now()/1000),busy=writing||info.state==='writing';
+ const wait=info.next_at>now;
  label(s,'meta',join(info.model,info.at?age(Math.max(0,now-info.at))+' ago':''),'sub','p');
- label(s,'prose',info.text||'No report yet.','prose more','p');
- const foot=box(s,'foot','between line'),status=label(foot,'status',busy?'Writing…':notice||info.error||(info.state==='failed'?'Report failed.':info.next_at>now?'Try again at '+when(info.next_at):info.status||''),'mut');status.setAttribute('role','status');
- if(!report.features.ask_insight){const b=foot.slots?.get('ask');if(b)b.hidden=true;return}
- const b=label(foot,'ask','Request report','','button');b.disabled=busy||info.next_at>now;
+ const prose=label(s,'prose',info.text||(!busy&&info.state!=='failed'?'No report yet.':''),'prose more','p');
+ prose.hidden=!info.text&&(busy||info.state==='failed');prose.tabIndex=info.text?0:-1;
+ const foot=box(s,'foot','between line insight-status');
+ const state=info.state==='failed'?'Report failed: '+(info.error||'no reason given'):info.status?capital(info.status):info.text?'Done':'';
+ const status=slot(foot,'status','span','mut');text(status,busy?'Writing…':join(notice||state,wait?'Try again at '+when(info.next_at):''));
+ status.setAttribute('role','status');status.hidden=!status.textContent.trim();
+ clearTimeout(cooldown);
+ if(!report.features.ask_insight){const b=foot.slots?.get('ask');if(b)b.hidden=true;foot.hidden=status.hidden;return}
+ if(wait&&!busy)cooldown=setTimeout(()=>{if(p.isConnected&&tab==='overview'&&report.features?.insight){notice='';insight(p)}},Math.min(86400000,info.next_at*1000-Date.now()+50));
+ const b=label(foot,'ask','Request report','','button');b.disabled=busy||wait;
  b.onclick=async()=>{
+  if(writing)return;
   writing=true;notice='';insight(p);const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),4500);
   try{
    const res=await fetch('api/insight',{method:'POST',signal:ctrl.signal});
-   if(res.status===401)locked();
+   if(res.status===401)locked(401);
    if(res.status!==202&&res.status!==429)throw res.status;
-   report.insight=await res.json();if(res.status===429)notice='Too soon. Try again later.';
-  }catch{notice='Could not request a report. Try again later.'}finally{clearTimeout(timer);writing=false;if(p.isConnected)insight(p)}
+   const next=await res.json();report.insight=next;
+   if(res.status===429)notice='Too soon.';
+   if(next.state==='writing'&&!paused&&!auth&&!document.hidden){
+    scheduleWriting();
+   }
+  }catch(e){notice=e===403?'This server does not allow requests.':'Could not request a report. Try again later.'}
+  finally{clearTimeout(timer);writing=false;if(tab==='overview'&&report.features?.insight)insight($('view'))}
  };
 }
 
@@ -1009,7 +1053,7 @@ function machines(r){
  peers.forEach((x,i)=>{
   const a=slot(menu,i,'a','peer');a.removeAttribute('href');a.referrerPolicy='no-referrer';
   try{const url=new URL(x.address);if(['http:','https:'].includes(url.protocol)&&!url.username&&!url.password)a.href=url.href}catch{}
-  dot(a,x.state);label(a,'name',x.name,'','strong');label(a,'state',x.state,'sub');label(a,'cpu','CPU '+pct(x.cpu_percent),'sub');label(a,'mem','Memory '+pct(x.memory_percent),'sub');
+  dot(a,x.state);label(a,'name',x.name,'','strong');label(a,'state',x.state,'sub');label(a,'cpu','CPU '+pct(x.cpu_percent),'sub').hidden=!known(x.cpu_percent);label(a,'mem','Memory '+pct(x.memory_percent),'sub').hidden=!known(x.memory_percent);
  });trim(menu,peers.length);
 }
 function closeMenu(){$('peers').hidden=true;$('switch').setAttribute('aria-expanded','false')}
@@ -1022,7 +1066,9 @@ function render(){
  revision++;const root=$('view');views[tab](root);
  for(const s of root.querySelectorAll('section'))if(s.rev!==revision)s.hidden=true;
  for(const [k,plot] of plots)if(plot.graph.closest('section').hidden)plots.delete(k);
- $('range').hidden=!plots.size;
+ $('range').hidden=!canChart()||!plots.size;
+ $('noHistory').hidden=canChart()||!['overview','storage','network','hardware'].includes(tab);
+ root.classList.toggle('no-history',!canChart());
 }
 function navigate(){
  if(!report)return;
@@ -1038,13 +1084,19 @@ function navigate(){
  $('filter').value=filters[tab]||'';$('filter').placeholder=tab==='processes'?'Program, user or PID…':'Container, image or state…';
  render();draw();save();
 }
+let absent=new Set();
+const platformFacts=r=>[r.memory_pressure,r.thermal_state,r.app_memory,r.wired_memory,r.compressed_memory].some(known);
 function show(r){
+ absent=new Set(arr(r.missing));
+ const change=report&&report.features?.history!==r.features?.history;
+ if(change){tab='';historyRows=[]}
+ if(r.features?.history===false)text($('historyError'),'');
  report=r;trackLinks(r.network,performance.now());openAlerts=arr(r.alerts).filter(a=>!known(a.ended));
  const levels=['critical','warning','careful'];openAlerts.sort((a,b)=>levels.indexOf(a.level)-levels.indexOf(b.level));
  const any=(...keys)=>keys.some(k=>has(r[k]));
  available={overview:true,processes:!!r.processes?.length||has(r.process_counts)||known(r.process_count),containers:!!r.containers?.length,
  storage:any('disks','filesystems','raids','drives','folders'),network:any('network','wireless','connections','probes','watches','public_ip'),
- hardware:any('machine','cpu_parts','core_percent','sensors','memory','pressure','fans','batteries','gpus','npus','video_engines','interrupts','vms','cloud')||known(r.cpu_percent)||r.load||r.host||r.cpu_name,
+ hardware:platformFacts(r)||any('machine','cpu_parts','core_percent','sensors','memory','pressure','fans','batteries','gpus','npus','video_engines','interrupts','vms','cloud')||known(r.cpu_percent)||r.load||r.host||r.cpu_name,
  alerts:r.alerts!=null||any('limits','exports')};
  const host=r.machine?.host||r.host||'hemovane';text($('host'),host);$('host').title=host;const title=host==='hemovane'?host:host+' · hemovane';if(document.title!==title)document.title=title;
  machines(r);text(badge,openAlerts.length);badge.hidden=!openAlerts.length;
@@ -1073,9 +1125,14 @@ function restart(){
  clearTimeout(timer);controller?.abort();
  if(!document.hidden&&!paused&&!auth)tick();
 }
-function locked(){
+function scheduleWriting(){
+ clearTimeout(timer);controller?.abort();controller=null;
+ timer=setTimeout(tick,900);
+}
+function locked(code){
  clearTimeout(timer);controller?.abort();auth=true;control('pause','Retry');text($('state'),'Sign in needed');$('state').className='warning';
- text($('error'),'The server needs a password. Retry to sign in.');
+ if(code===429)text($('state'),'Rate limited');
+ text($('error'),code===429?'Too many requests. Wait a minute, then retry.':'The server needs a password. Retry to sign in.');
 }
 async function tick(){
  const current=controller=new AbortController(),start=Date.now();let delay=5000,timeout;
@@ -1084,12 +1141,20 @@ async function tick(){
  try{
   timeout=setTimeout(()=>current.abort(),4500);
   const r=await request('api/report',current.signal);if(stale())return;
-  if(!report||!frozen()){notice='';show(r);lastGood=clock.format(Date.now())}
+  checkDrawer(r);
+  if(!report||!frozen()){
+   if(!writing){notice='';show(r);lastGood=clock.format(Date.now())}
+  }else if(report.insight?.state==='writing'&&r.insight?.state!=='writing'&&!writing&&getSelection()?.isCollapsed){
+   report.insight=r.insight;if(tab==='overview'&&r.features?.insight)insight($('view'));
+  }
   delay=Math.max(1000,(r.interval_seconds||5)*1000);
   text($('state'),'Live');$('state').className='ok';text($('error'),'');
+  // Only the report can change between samples while the provider is writing.
+  if(r.insight?.state==='writing'){timer=setTimeout(tick,900);return}
+  if(r.features?.history===false)return schedule();
  }catch(e){
   if(stale())return;
-  if(e===401){locked();return}
+  if(e===401||e===429){locked(e);return}
   text($('state'),'Retrying…');$('state').className='warning';
   text($('error'),(current.signal.aborted?'Request timed out.':'Could not read the report.')+(lastGood?' Last update: '+lastGood+'.':''));
   timer=setTimeout(tick,delay);return;
@@ -1108,7 +1173,7 @@ async function tick(){
 
  }catch(e){
   if(stale())return;
-  if(e===401){locked();return}
+  if(e===401||e===429){locked(e);return}
   text($('historyError'),'Could not update history. Retrying…');
  }finally{clearTimeout(timeout)}
  timer=setTimeout(tick,Math.max(250,delay-(Date.now()-start)));
@@ -1130,6 +1195,7 @@ for(const id of ['ten','hour','day']){
   text($('historyError'),paused?'Resume to load history.':'Loading…');restart();
  };
 }
+window.addEventListener('pageshow',e=>{if(e.persisted){try{const v=JSON.parse(localStorage.getItem('hemovane.view'))?.theme;if(themes.includes(v)){theme=v;applyTheme()}}catch{}restart()}});
 document.addEventListener('visibilitychange',restart);restart();
 </script></body></html>
 "##
