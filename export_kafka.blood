@@ -1,0 +1,184 @@
+namespace hemovane
+
+// Non-flexible headers: ApiVersions 0, SaslHandshake 1, SaslAuthenticate 0,
+// Metadata 4 and Produce 3. The request id is the expected next reply.
+priv fn kafka_request(mut k: Talk, api: u16, version: u16, body: std.bytes.Bytes) {
+    k.step += 1
+    k.outbox.push_u32_be((18 + body.len()).to_u32())
+    k.outbox.push_u16_be(api)
+    k.outbox.push_u16_be(version)
+    k.outbox.push_u32_be(k.step.to_u32())
+    wire_short(mut k.outbox, "hemovane")
+    k.outbox.push_bytes(body.view_of())
+}
+
+priv fn kafka_skip(p: [u8], at: u64) -> u64 {
+    let n = wire_be(p, at, 2)
+    if n == 65535 { return at + 2 }
+    if n > 32767 || at + 2 + n > p.len() { return WIRE_MAX + 1 }
+    at + 2 + n
+}
+
+priv fn kafka_leader(t: ExportTarget, v: std.bytes.Bytes) -> str {
+    let p = v.view_of()
+    let brokers = wire_be(p, 12, 4)
+    let bad = "bad Kafka metadata"
+    if brokers == 0 || brokers > 1024 { return bad }
+    let local = std.u64.MAX
+    let i = 16u64
+    for _ in 0..brokers {
+        let id = wire_be(p, i, 4)
+        let end = kafka_skip(p, i + 4)
+        if end > p.len() || end - i > 261 { return bad }
+        if brokers == 1 || ((v.to_str_range(i + 6, end) ?? "") == t.host && wire_be(p, end, 4) == t.port) { local = id }
+        i = kafka_skip(p, end + 4)
+    }
+    i = kafka_skip(p, i) + 4
+    if wire_be(p, i, 4) != 1 || wire_be(p, i+4, 2) != 0 { return "Kafka topic unavailable" }
+    let end = kafka_skip(p, i + 6)
+    if end > p.len() || (v.to_str_range(i+8, end) ?? "") != t.topic { return bad }
+    let parts = wire_be(p, end + 1, 4)
+    if parts == 0 || parts > 4096 { return bad }
+    i = end + 5
+    let leader = std.u64.MAX
+    for _ in 0..parts {
+        if wire_be(p, i+2, 4) == 0 && wire_be(p, i, 2) == 0 { leader = wire_be(p, i+6, 4) }
+        i += 10
+        for _ in 0..2 {
+            let n = wire_be(p, i, 4)
+            if n > 1024 { return bad }
+            i += 4 + n * 4
+        }
+    }
+    if i != p.len() || leader >= 4294967295 { return "Kafka partition zero unavailable" }
+    if leader != local { return "Kafka partition leader is another broker" }
+    ""
+}
+
+priv fn kafka_input(t: ExportTarget, mut k: Talk, v: std.bytes.Bytes) {
+    let p = v.view_of()
+    if wire_be(p, 4, 4) != k.step {
+        k.failed = "wrong Kafka reply"
+        return
+    }
+    let d = std.bytes.Bytes.new()
+    if k.step == 1 {
+        let n = wire_be(p, 10, 4)
+        if wire_be(p, 8, 2) != 0 || n > 1024 || 14 + 6*n != p.len() {
+            k.failed = "bad Kafka versions"
+            return
+        }
+        let produce = false
+        for i in 0..n {
+            let at = 14 + i*6
+            if wire_be(p, at, 2) == 0 && wire_be(p, at+2, 2) <= 3 && wire_be(p, at+4, 2) >= 3 { produce = true }
+        }
+        if !produce {
+            k.failed = "Kafka needs Produce 3"
+            return
+        }
+        if t.user != "" {
+            if !wire_plain(t) {
+                k.failed = "Kafka needs allow_plain = yes"
+                return
+            }
+            wire_short(mut d, "PLAIN")
+            kafka_request(mut k, 17, 1, d)
+            return
+        }
+        k.step = 3
+    } else if k.step == 2 {
+        let n = wire_be(p, 10, 4)
+        if wire_be(p, 8, 2) != 0 || n > 128 {
+            k.failed = "Kafka refused PLAIN"
+            return
+        }
+        let i = 14u64
+        let plain = false
+        for _ in 0..n {
+            let end = kafka_skip(p, i)
+            if end > p.len() {
+                k.failed = "bad Kafka sign-in reply"
+                return
+            }
+            if end == i + 7 && (v.to_str_range(i+2, end) ?? "") == "PLAIN" { plain = true }
+            i = end
+        }
+        if !plain || !wire_plain(t) {
+            k.failed = "Kafka refused PLAIN"
+            return
+        }
+        wire_long(mut d, "\0${t.user}\0${t.password}")
+        kafka_request(mut k, 36, 0, d)
+        return
+    } else if k.step == 3 {
+        let end = kafka_skip(p, 10)
+        if wire_be(p, 8, 2) != 0 || end + 4 > p.len() || wire_be(p, end, 4) != p.len() - end - 4 {
+            k.failed = "Kafka sign-in failed"
+            return
+        }
+    } else if k.step == 4 {
+        k.failed = kafka_leader(t, v)
+        k.ready = k.failed == ""
+        return
+    } else {
+        let end = kafka_skip(p, 12)
+        if k.ready || end + 30 != p.len() || wire_be(p, 8, 4) != 1 || (v.to_str_range(14, end) ?? "") != t.topic || wire_be(p, end, 4) != 1 || wire_be(p, end+4, 4) != 0 || wire_be(p, end+8, 2) != 0 {
+            k.failed = if wire_be(p, end+8, 2) == 6 { "Kafka partition leader is another broker" } else { "Kafka refused record" }
+            return
+        }
+        k.ready = true
+        return
+    }
+    d.push_u32_be(1)
+    wire_short(mut d, t.topic)
+    d.push_byte(1)
+    kafka_request(mut k, 3, 4, d)
+}
+
+priv fn kafka_length(mut d: std.bytes.Bytes, size: u64) {
+    let n = size * 2
+    while n >= 128 {
+        d.push_byte(((n & 127) | 128).to_u8())
+        n = n >> 7
+    }
+    d.push_byte(n.to_u8())
+}
+
+priv fn kafka_send(t: ExportTarget, mut k: Talk, b: Batch) {
+    let value = wire_json(b)
+    let rec = std.bytes.Bytes.new()
+    rec.push_u24_be(0)
+    kafka_length(mut rec, b.host.len())
+    rec.push_str(b.host)
+    kafka_length(mut rec, value.len())
+    rec.push_str(value)
+    rec.push_byte(0)
+    let batch = std.bytes.Bytes.new()
+    batch.push_u16_be(0)
+    batch.push_u32_be(0)
+    batch.push_u64_be(b.at * 1000)
+    batch.push_u64_be(b.at * 1000)
+    batch.push_u64_be(std.u64.MAX)
+    batch.push_u16_be(65535)
+    batch.push_u32_be(4294967295)
+    batch.push_u32_be(1)
+    kafka_length(mut batch, rec.len())
+    batch.push_bytes(rec.view_of())
+    let d = std.bytes.Bytes.new()
+    d.push_u16_be(65535)
+    d.push_u16_be(1)
+    d.push_u32_be(5000)
+    d.push_u32_be(1)
+    wire_short(mut d, t.topic)
+    d.push_u32_be(1)
+    d.push_u32_be(0)
+    d.push_u32_be((21 + batch.len()).to_u32())
+    d.push_u64_be(0)
+    d.push_u32_be((9 + batch.len()).to_u32())
+    d.push_u32_be(4294967295)
+    d.push_byte(2)
+    d.push_u32_be(std.hash.crc32c(batch.view_of()))
+    d.push_bytes(batch.view_of())
+    kafka_request(mut k, 0, 3, d)
+}
