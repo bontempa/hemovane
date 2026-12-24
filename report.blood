@@ -91,12 +91,19 @@ priv fn compare(before: Snapshot, after: Snapshot, page: u64, hz: u64, order: Or
 }
 
 /// What macOS and Windows keep to themselves or only offer to private interfaces.
-const MAC_MISSING: str = "raid smart irq wifi connections cpu.iowait cpu.irq cpu.steal cpu.guest cpu.pressure io.pressure memory.pressure mem.buffers mem.shared processlist.core processlist.shared processlist.swap"
-const WINDOWS_MISSING: str = "percpu load memswap network diskio fs sensors gpu raid smart irq wifi connections containers processlist processcount programlist ip cpu.iowait cpu.irq cpu.steal cpu.guest cpu.pressure io.pressure memory.pressure mem.buffers mem.shared"
+const MAC_MISSING: str = "raid smart irq wifi connections cpu.iowait cpu.irq cpu.steal cpu.guest cpu.pressure io.pressure memory.pressure mem.buffers mem.shared processlist.core processlist.shared processlist.swap cpu.ctx_switches cpu.interrupts cpu.soft_interrupts mem.slab processlist.cpu_num containers.cpu_percent containers.memory_usage containers.memory_limit containers.memory_percent containers.cpu_limit_percent containers.started_at containers.received containers.sent containers.read containers.written"
+const WINDOWS_MISSING: str = "percpu load memswap network diskio fs sensors gpu raid smart irq wifi connections containers processlist processcount programlist ip cpu.iowait cpu.irq cpu.steal cpu.guest cpu.pressure io.pressure memory.pressure mem.buffers mem.shared core cpu.nice cpu.cpucore cpu.ctx_switches cpu.interrupts cpu.soft_interrupts mem.free mem.active mem.inactive mem.cached mem.slab quicklook.cpu_log_core quicklook.swap"
 
 priv fn missing_readings(skip: Vec<str>) -> Vec<str> {
     let out = skip.clone()
     let system = if std.os.target() is .MacOs { MAC_MISSING } else if std.os.target() is .Windows { WINDOWS_MISSING } else { "" }
     for name in words(system) { if !out.contains(name) { out.push(name.clone()) } }
+    // The short summary and derived tables share sources with other readings.
+    for pair in [("cpu", "percpu"), ("cpu", "quicklook.cpu"), ("mem", "quicklook.mem"),
+                 ("mem", "memory.pressure"), ("memswap", "quicklook.swap"), ("diskio", "io.pressure"),
+                 ("percpu", "core"), ("percpu", "cpu.cpucore"), ("percpu", "load.cpucore"),
+                 ("percpu", "quicklook.cpu_log_core"), ("processlist", "processcount"), ("processlist", "programlist")] {
+        if out.contains(pair.0) && !out.contains(pair.1) { out.push(pair.1.clone()) }
+    }
     out
 }

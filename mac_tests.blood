@@ -44,3 +44,111 @@ test "Darwin reader: a disabled source never reaches the native reader" {
     assert unix_endpoint("unix:///example/socket", "") == "/example/socket"
     assert unix_endpoint("tcp://example.com:123", "/fallback").is_empty()
 }
+
+priv fn missing_sample() -> Served {
+    let s = api_sample()
+    s.report.missing = words(MAC_MISSING)
+    s.report.kernel.conditions = MacConditions { pressure: "warning", thermal: "fair", app: .Some(30), wired: .Some(11), compressed: .Some(7) }
+    s.history = History {}
+    remember(mut s.history, point_at(s.report, s.now))
+    s
+}
+
+test "missing report fields are null, not zero, and survive a remote round trip" {
+    let s = missing_sample()
+    let raw = served_report(s)
+    let root = std.json.Cursor.new(raw)
+    let .Some(back) = from_json(raw) else { assert false; return }
+    assert back.missing == s.report.missing
+    assert back.kernel.conditions.pressure == "warning" && back.kernel.conditions.thermal == "fair"
+    assert back.kernel.conditions.app == .Some(30) && back.kernel.conditions.wired == .Some(11) && back.kernel.conditions.compressed == .Some(7)
+    assert report_json(back, 100, false) == report_json(s.report, 100, false)
+    for pair in [("memory", "buffers shared slab"), ("cpu_parts", "iowait_percent irq_percent guest_percent steal_percent switches interrupts soft_interrupts"),
+                 ("pressure", "cpu_percent io_percent memory_percent"), ("connections", "listening opening established closing udp tracked tracked_max")] {
+        for field in words(pair.1) { assert root.field(pair.0)?.field(field)?.kind()? == .Null }
+    }
+    for key in words("cpu_percent memory memory_limit cpu_limit_percent age_seconds received sent read written") {
+        assert root.field("containers")?.index(0)?.field(key)?.kind()? == .Null
+    }
+    assert root.field("processes")?.index(0)?.field("core")?.kind()? == .Null
+    for key in words("interrupts wireless raids") { let rows = root.field(key)?; assert rows.next_elem()?.is_none() }
+    assert root.field("drives")?.kind()? == .Null
+    let omitted = raw.replace("\"core\":null,", "").replace("\"slab\":null,", "").replace("\"cpu_percent\":null,", "")
+    let .Some(again) = from_json(omitted) else { assert false; return }
+    assert report_json(again, 100, false) == report_json(back, 100, false)
+}
+
+test "all v5 readings, field selectors, histories, metrics and exports obey the Mac availability list" {
+    let s = missing_sample()
+    let raw = api_all(s)?
+    let all = std.json.Cursor.new(raw)
+    for name in words(READINGS) {
+        let response = api_route(s, Request { path: "/api/5/$name" })
+        if s.report.missing.contains(name) {
+            assert all.get_field(name)?.is_none() && response.status != "200 OK"
+            continue
+        }
+        if response.status != "200 OK" { assert all.get_field(name)?.is_none(); continue }
+        assert std.text.from_utf8_lossy(all.field(name)?.raw()?) == response.body
+        for key in s.report.missing {
+            if !key.starts_with("$name.") { continue }
+            let field = key[name.len() + 1..].clone()
+            let body = std.json.Cursor.new(response.body)
+            if body.opt_field("data")? is .Some(rows) {
+                let cursor = rows
+                while cursor.next_elem()? is .Some(row) { assert row.opt_field(field)?.is_none() }
+            } else { assert body.opt_field(field)?.is_none() }
+            assert api_route(s, Request { path: "/api/5/$name/$field" }).status != "200 OK"
+        }
+    }
+    assert api_route(s, Request { path: "/api/5/all" }).body == raw
+    assert api_msgpack(raw).len() > 1
+    for name in words("cpu containers") {
+        let history = api_route(s, Request { path: "/api/5/$name/history" })
+        let series = std.json.Cursor.new(history.body).field("series")?
+        for key in words(history_fields(name)) {
+            if is_missing(s.report, "$name.$key") { assert series.get_field(key)?.is_none() }
+        }
+    }
+    for item in s.history.items { assert item.kind != "containers" }
+    assert s.history.hour.rows[0].detail[2] < 0.0
+    let text = metrics(s.report)
+    assert !text.contains("hemovane_container_") && text.contains("hemovane_cpu_busy_ratio")
+    let batch = samples_at(s.report, s.now)
+    assert !batch.samples.is_empty()
+    for row in batch.samples {
+        assert !is_missing(s.report, row.table)
+        for f in row.fields { assert !is_missing(s.report, "${row.table}.${f.name}") }
+    }
+}
+
+test "task details use only the visible task; rates are not lifetime byte totals" {
+    let s = missing_sample()
+    let answer = task_detail(s, 49)
+    assert answer.status == "200 OK"
+    let data = std.json.Cursor.new(answer.body)
+    assert data.field("memory")?.field("resident")?.as_u64()? == 53
+    assert data.field("memory")?.field("shared")?.kind()? == .Null
+    assert data.field("io")?.field("read")?.kind()? == .Null
+    assert data.field("command")?.kind()? == .Null && data.field("folder")?.kind()? == .Null
+    s.reveal = true
+    assert std.json.Cursor.new(task_detail(s, 49).body).field("command")?.as_str()? == s.report.tasks[0].command
+    assert task_detail(s, 99).status == "404 Not Found"
+}
+
+test "Windows and disabled sources leave gaps, not false samples" {
+    let s = api_sample()
+    s.report.missing = words(WINDOWS_MISSING)
+    let json = served_report(s)
+    let .Some(r) = from_json(json) else { assert false; return }
+    assert r.missing == s.report.missing && r.tasks.is_empty() && r.containers.is_none()
+    let data = metrics(r)
+    assert !data.contains("hemovane_processes ") && !data.contains("hemovane_swap_total_bytes")
+    assert std.json.Cursor.new(api_all(s)?).field("quicklook")?.get_field("swap")?.is_none()
+    s.report.missing = missing_readings(["cpu", "mem", "memswap", "load", "uptime", "processlist", "network", "diskio", "fs", "sensors", "gpu", "containers"])
+    let p = point_at(s.report, 2)
+    for value in p.values { assert value < 0.0 }
+    for value in p.detail { assert value < 0.0 }
+    assert p.items.is_empty()
+    assert from_json(served_report(s)).is_some()
+}

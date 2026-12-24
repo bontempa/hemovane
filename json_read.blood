@@ -27,79 +27,118 @@ priv fn from_json(text: str) -> Option<Report> {
     parsed
 }
 
+/// A placeholder belongs only in the in-memory model. Preserve the absence even
+/// when a peer sent null or omitted the field without listing it in `missing`.
+priv fn absent_value(mut missing: Vec<str>, key: str) -> u64 {
+    if !unavailable(missing, key) { missing.push(key.clone()) }
+    0
+}
+
+priv fn wire_count(obj: std.json.Cursor, field: str, mut missing: Vec<str>, key: str) -> u64 fails { std.json.Bad } {
+    obj.opt_u64(field)? ?? absent_value(mut missing, key)
+}
+
+priv fn wire_share(obj: std.json.Cursor, field: str, mut missing: Vec<str>, key: str) -> u64 fails { std.json.Bad } {
+    let .Some(value) = obj.opt_f64(field)? else { return absent_value(mut missing, key) }
+    scaled(value, 10.0)?
+}
+
+priv fn read_missing(root: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    let .Some(list) = root.opt_field("missing")? else { return names }
+    while list.next_elem()? is .Some(entry) {
+        let name = entry.as_str()?
+        if names.len() >= 256 || name.len() > 128 { fail invalid_report() }
+        names.push(name)
+    }
+    names
+}
+
+priv fn read_conditions(root: std.json.Cursor) -> MacConditions fails { std.json.Bad } {
+    MacConditions {
+        pressure: root.str_or("memory_pressure", "")?
+        thermal: root.str_or("thermal_state", "")?
+        app: root.opt_u64("app_memory")?
+        wired: root.opt_u64("wired_memory")?
+        compressed: root.opt_u64("compressed_memory")?
+    }
+}
+
 priv fn parse_report(text: str) -> Report fails { std.json.Bad } {
     let stream = std.json.Cursor.new(text)
     stream.skip_value()?
     let root = std.json.Cursor.new(text)
     if !stream.at_end() { fail invalid_report() }
+    let missing = read_missing(root)?
     let hidden = root.field("commands_hidden")?.as_bool()?
-    let mem = root.field("memory")?
-    let obj_counts = root.field("process_counts")?
-    let obj_parts = root.field("cpu_parts")?
-    let obj_connections = root.field("connections")?
-    let obj_pressure = root.field("pressure")?
+    let mem = root.opt_field("memory")? ?? std.json.Cursor.new("{}")
+    let obj_counts = root.opt_field("process_counts")? ?? std.json.Cursor.new("{}")
+    let obj_parts = root.opt_field("cpu_parts")? ?? std.json.Cursor.new("{}")
+    let obj_connections = root.opt_field("connections")? ?? std.json.Cursor.new("{}")
+    let obj_pressure = root.opt_field("pressure")? ?? std.json.Cursor.new("{}")
     let obj_machine = root.field("machine")?
     Report {
-        cpu: scaled(root.field("cpu_percent")?.as_f64()?, 10.0)?
+        cpu: wire_share(root, "cpu_percent", mut missing, "cpu.total")?
         cores: read_json_cores(root.field("core_percent")?)?
         memory: Memory {
-            total: mem.field("total")?.as_u64()?
-            available: mem.field("available")?.as_u64()?
-            swap_total: mem.field("swap_total")?.as_u64()?
-            swap_free: mem.field("swap_free")?.as_u64()?
-            free: mem.field("free")?.as_u64()?
-            buffers: mem.field("buffers")?.as_u64()?
-            cached: mem.field("cached")?.as_u64()?
-            active: mem.field("active")?.as_u64()?
-            inactive: mem.field("inactive")?.as_u64()?
-            shared: mem.field("shared")?.as_u64()?
-            slab: mem.field("slab")?.as_u64()?
+            total: wire_count(mem, "total", mut missing, "mem.total")?
+            available: wire_count(mem, "available", mut missing, "mem.available")?
+            swap_total: wire_count(mem, "swap_total", mut missing, "memswap.total")?
+            swap_free: wire_count(mem, "swap_free", mut missing, "memswap.free")?
+            free: wire_count(mem, "free", mut missing, "mem.free")?
+            buffers: wire_count(mem, "buffers", mut missing, "mem.buffers")?
+            cached: wire_count(mem, "cached", mut missing, "mem.cached")?
+            active: wire_count(mem, "active", mut missing, "mem.active")?
+            inactive: wire_count(mem, "inactive", mut missing, "mem.inactive")?
+            shared: wire_count(mem, "shared", mut missing, "mem.shared")?
+            slab: wire_count(mem, "slab", mut missing, "mem.slab")?
         }
-        load: root.field("load")?.as_str()?
-        uptime: root.field("uptime_seconds")?.as_u64()?
+        load: root.str_or("load", "")?
+        uptime: if root.field("uptime_seconds")?.kind()? is .Null { absent_value(mut missing, "uptime.seconds") } else { root.field("uptime_seconds")?.as_u64()? }
         network: read_json_network(root.field("network")?)?
         disks: read_json_disks(root.field("disks")?)?
         filesystems: read_json_filesystems(root.field("filesystems")?)?
         sensors: read_json_sensors(root.field("sensors")?)?
-        task_count: root.field("process_count")?.as_u64()?
-        tasks: read_json_tasks(root.field("processes")?, hidden)?
-        containers: read_json_containers(root.field("containers")?, hidden)?
+        task_count: wire_count(root, "process_count", mut missing, "processcount.total")?
+        tasks: read_json_tasks(root.field("processes")?, hidden, mut missing)?
+        containers: read_json_containers(root.field("containers")?, hidden, mut missing)?
         counts: TaskCounts {
-            running: obj_counts.field("running")?.as_u64()?
-            sleeping: obj_counts.field("sleeping")?.as_u64()?
-            other: obj_counts.field("other")?.as_u64()?
-            threads: obj_counts.field("threads")?.as_u64()?
+            running: wire_count(obj_counts, "running", mut missing, "processcount.running")?
+            sleeping: wire_count(obj_counts, "sleeping", mut missing, "processcount.sleeping")?
+            other: wire_count(obj_counts, "other", mut missing, "processcount.other")?
+            threads: wire_count(obj_counts, "threads", mut missing, "processcount.thread")?
         }
         kernel: Kernel {
+            conditions: read_conditions(root)?
             parts: CpuParts {
-                user: scaled(obj_parts.field("user_percent")?.as_f64()?, 10.0)?
-                system: scaled(obj_parts.field("system_percent")?.as_f64()?, 10.0)?
-                nice: scaled(obj_parts.field("nice_percent")?.as_f64()?, 10.0)?
-                iowait: scaled(obj_parts.field("iowait_percent")?.as_f64()?, 10.0)?
-                irq: scaled(obj_parts.field("irq_percent")?.as_f64()?, 10.0)?
-                steal: scaled(obj_parts.field("steal_percent")?.as_f64()?, 10.0)?
-                guest: scaled(obj_parts.field("guest_percent")?.as_f64()?, 10.0)?
-                switches: obj_parts.field("switches")?.as_u64()?
-                interrupts: obj_parts.field("interrupts")?.as_u64()?
-                soft_interrupts: obj_parts.field("soft_interrupts")?.as_u64()?
+                user: wire_share(obj_parts, "user_percent", mut missing, "cpu.user")?
+                system: wire_share(obj_parts, "system_percent", mut missing, "cpu.system")?
+                nice: wire_share(obj_parts, "nice_percent", mut missing, "cpu.nice")?
+                iowait: wire_share(obj_parts, "iowait_percent", mut missing, "cpu.iowait")?
+                irq: wire_share(obj_parts, "irq_percent", mut missing, "cpu.irq")?
+                steal: wire_share(obj_parts, "steal_percent", mut missing, "cpu.steal")?
+                guest: wire_share(obj_parts, "guest_percent", mut missing, "cpu.guest")?
+                switches: wire_count(obj_parts, "switches", mut missing, "cpu.ctx_switches")?
+                interrupts: wire_count(obj_parts, "interrupts", mut missing, "cpu.interrupts")?
+                soft_interrupts: wire_count(obj_parts, "soft_interrupts", mut missing, "cpu.soft_interrupts")?
             }
-            swap_in: mem.field("swap_in")?.as_u64()?
-            swap_out: mem.field("swap_out")?.as_u64()?
+            swap_in: wire_count(mem, "swap_in", mut missing, "memswap.sin")?
+            swap_out: wire_count(mem, "swap_out", mut missing, "memswap.sout")?
             connections: Connections {
-                listening: obj_connections.field("listening")?.as_u64()?
-                opening: obj_connections.field("opening")?.as_u64()?
-                established: obj_connections.field("established")?.as_u64()?
-                closing: obj_connections.field("closing")?.as_u64()?
-                udp: obj_connections.field("udp")?.as_u64()?
-                tracked: obj_connections.field("tracked")?.as_u64()?
-                tracked_max: obj_connections.field("tracked_max")?.as_u64()?
+                listening: wire_count(obj_connections, "listening", mut missing, "connections.listening")?
+                opening: wire_count(obj_connections, "opening", mut missing, "connections.opening")?
+                established: wire_count(obj_connections, "established", mut missing, "connections.established")?
+                closing: wire_count(obj_connections, "closing", mut missing, "connections.closing")?
+                udp: wire_count(obj_connections, "udp", mut missing, "connections.udp")?
+                tracked: wire_count(obj_connections, "tracked", mut missing, "connections.tracked")?
+                tracked_max: wire_count(obj_connections, "tracked_max", mut missing, "connections.tracked_max")?
             }
             wireless: read_json_wireless(root.field("wireless")?)?
             interrupts: read_json_interrupts(root.field("interrupts")?)?
             pressure: Pressure {
-                cpu: scaled(obj_pressure.field("cpu_percent")?.as_f64()?, 10.0)?
-                memory: scaled(obj_pressure.field("memory_percent")?.as_f64()?, 10.0)?
-                io: scaled(obj_pressure.field("io_percent")?.as_f64()?, 10.0)?
+                cpu: wire_share(obj_pressure, "cpu_percent", mut missing, "cpu.pressure")?
+                memory: wire_share(obj_pressure, "memory_percent", mut missing, "memory.pressure")?
+                io: wire_share(obj_pressure, "io_percent", mut missing, "io.pressure")?
             }
             machine: Machine {
                 host: obj_machine.field("host")?.as_str()?
@@ -124,6 +163,7 @@ priv fn parse_report(text: str) -> Report fails { std.json.Bad } {
         }
         extras: read_extras(root)?
         alerts: read_json_alerts(root.field("alerts")?)?
+        missing: move missing
     }
 }
 
@@ -214,7 +254,7 @@ priv fn read_json_sensors(c: std.json.Cursor) -> Vec<Sensor> fails { std.json.Ba
     rows
 }
 
-priv fn read_json_tasks(c: std.json.Cursor, hidden: bool) -> Vec<Task> fails { std.json.Bad } {
+priv fn read_json_tasks(c: std.json.Cursor, hidden: bool, mut missing: Vec<str>) -> Vec<Task> fails { std.json.Bad } {
     let rows: Vec<Task> = []
     let cursor = c
     while cursor.next_elem()? is .Some(x) {
@@ -229,7 +269,7 @@ priv fn read_json_tasks(c: std.json.Cursor, hidden: bool) -> Vec<Task> fails { s
             user: x.field("user")?.as_str()?
             command: visible_command(x.field("command")?.as_str()?, hidden)
             nice: x.field("nice")?.as_i64()?
-            core: x.field("core")?.as_u64()?
+            core: wire_count(x, "core", mut missing, "processlist.core")?
             virtual_memory: x.field("virtual_memory")?.as_u64()?
             seconds: x.field("cpu_seconds")?.as_u64()?
             read: if x.field("read")?.kind()? is .Null { .None } else { .Some(x.field("read")?.as_u64()?) }
@@ -239,7 +279,7 @@ priv fn read_json_tasks(c: std.json.Cursor, hidden: bool) -> Vec<Task> fails { s
     rows
 }
 
-priv fn read_json_containers(c: std.json.Cursor, hidden: bool) -> Option<Vec<Crate>> fails { std.json.Bad } {
+priv fn read_json_containers(c: std.json.Cursor, hidden: bool, mut missing: Vec<str>) -> Option<Vec<Crate>> fails { std.json.Bad } {
     if c.kind()? is .Null { return .None }
     let rows: Vec<Crate> = []
     let cursor = c
@@ -249,19 +289,19 @@ priv fn read_json_containers(c: std.json.Cursor, hidden: bool) -> Option<Vec<Cra
             name: x.field("name")?.as_str()?
             image: x.field("image")?.as_str()?
             status: x.field("status")?.as_str()?
-            cpu: scaled(x.field("cpu_percent")?.as_f64()?, 10.0)?
-            memory: x.field("memory")?.as_u64()?
-            age: x.field("age_seconds")?.as_u64()?
+            cpu: wire_share(x, "cpu_percent", mut missing, "containers.cpu_percent")?
+            memory: wire_count(x, "memory", mut missing, "containers.memory_usage")?
+            age: wire_count(x, "age_seconds", mut missing, "containers.started_at")?
             id: x.field("id")?.as_str()?
             engine: x.field("engine")?.as_str()?
             command: visible_command(x.field("command")?.as_str()?, hidden)
             ports: x.field("ports")?.as_str()?
-            memory_limit: x.field("memory_limit")?.as_u64()?
-            cpu_limit: scaled(x.field("cpu_limit_percent")?.as_f64()?, 10.0)?
-            received: x.field("received")?.as_u64()?
-            sent: x.field("sent")?.as_u64()?
-            read: x.field("read")?.as_u64()?
-            written: x.field("written")?.as_u64()?
+            memory_limit: wire_count(x, "memory_limit", mut missing, "containers.memory_limit")?
+            cpu_limit: wire_share(x, "cpu_limit_percent", mut missing, "containers.cpu_limit_percent")?
+            received: wire_count(x, "received", mut missing, "containers.received")?
+            sent: wire_count(x, "sent", mut missing, "containers.sent")?
+            read: wire_count(x, "read", mut missing, "containers.read")?
+            written: wire_count(x, "written", mut missing, "containers.written")?
         })
     }
     .Some(rows)

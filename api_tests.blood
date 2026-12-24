@@ -78,6 +78,8 @@ test "history aligns sparse items, decodes keys once and keeps summary columns i
 
 test "route examples use declared operations, reading names and valid JSON" {
     let s = api_sample()
+    // On platforms without /proc the example pid must be in the sample.
+    s.report.tasks[0].pid = 1
     let schema = openapi_json(s)
     let paths = std.json.Cursor.new(schema).field("paths")?
     for row in ROUTE_BOOK.lines() {
