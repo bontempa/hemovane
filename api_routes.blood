@@ -3,7 +3,7 @@ namespace hemovane
 priv fn api_all(s: Served) -> str fails { std.json.Bad } {
     let j = std.json.Writer.new()
     j.begin_object()
-    for name in words(READINGS) {
+    for name in api_readings(s) {
         if reading(s, name) is .Some(body) { j.field_raw(name, body)? }
     }
     j.end_object()
@@ -38,72 +38,151 @@ priv fn api_field(body: str, key: str) -> str fails { std.json.Bad } {
     j.finish()
 }
 
-priv fn api_series(mut j: std.json.Writer, h: HistoryRing, now: u64, limit: u64, key: str, index: u64, grouped: bool) {
-    j.key(key)
-    if grouped { j.begin_object(); j.key("total") }
-    j.begin_array()
-    let n = h.rows.len()
-    for i in growth(limit, n)..n {
-        let p = h.rows[(h.start + i) % n]
-        if growth(p.at, now) >= 3600 { continue }
-        if index == 9 { j.u64(p.at) } else { summary_value(mut j, p.values[index]) }
+/// Split before decoding: an encoded slash belongs to a mount name, never to the route.
+priv fn api_decode(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == '%' {
+            if i + 2 >= raw.len() || raw.byte(i + 1) >= 128 || raw.byte(i + 2) >= 128 { return .None }
+            let _ = out.push_hex_decoded(raw[i + 1..i + 3].clone()) ?? return .None
+            i += 3
+        } else { out.push_byte(raw.byte(i)); i += 1 }
+        let b = out.byte(out.len() - 1)
+        if b < 32 || b == 127 { return .None }
     }
-    j.end_array()
-    if grouped { j.end_object() }
+    let decoded = out.into_str() ?? return .None
+    .Some(decoded)
 }
 
-priv fn api_history(s: Served, name: str, limit: u64) -> Option<str> {
+priv fn api_key(name: str) -> str {
+    if name == "processlist" { return "pid" }
+    if name == "network" { return "interface_name" }
+    if name == "fs" { return "mnt_point" }
+    if name == "sensors" { return "label" }
+    if name == "percpu" { return "cpu_number" }
+    if name == "diskio" { return "disk_name" }
+    if name == "gpu" { return "gpu_id" }
+    if name == "wifi" { return "ssid" }
+    if name == "ports" { return "indice" }
+    if name == "folders" { return "path" }
+    if name == "alert" { return "subject" }
+    "name"
+}
+
+priv fn api_equal(c: std.json.Cursor, text: str) -> bool fails { std.json.Bad } {
+    if c.kind()? == .Str { return c.as_str()? == text }
+    std.text.from_utf8_lossy(c.raw()?) == text
+}
+
+priv fn api_rows(body: str, parts: Vec<str>) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let rows = if c.kind()? == .Array { c } else { c.field("data")? }
+    let j = std.json.Writer.new()
+    let key = parts[1].clone()
+    if key == "top" && parts.len() == 3 {
+        let n = std.num.parse_u64(parts[2]) ?? fail invalid_report()
+        j.begin_array()
+        let i: u64 = 0
+        while i < n && rows.next_elem()? is .Some(row) { j.raw(std.text.from_utf8_lossy(row.raw()?))?; i += 1 }
+        j.end_array()
+        return j.finish()
+    }
+    j.begin_object()
+    if parts.len() == 3 {
+        let primary = api_key(parts[0])
+        while rows.next_elem()? is .Some(row) {
+            if api_equal(row.field(primary)?, parts[2])? {
+                j.field_raw(key, std.text.from_utf8_lossy(row.field(key)?.raw()?))?
+                j.end_object()
+                return j.finish()
+            }
+        }
+        fail invalid_report()
+    }
+    if parts[2] != "value" { fail invalid_report() }
+    j.key(parts[3])
+    j.begin_array()
+    while rows.next_elem()? is .Some(row) {
+        if row.get_field(key)? is .Some(x) && api_equal(x, parts[3])? { j.raw(std.text.from_utf8_lossy(row.raw()?))? }
+    }
+    j.end_array()
+    j.end_object()
+    j.finish()
+}
+
+priv fn api_status() -> Reply {
+    json_reply("{\"status\":\"ok\",\"version\":\"5\",\"glances_version\":\"$VERSION\",\"history\":true}")
+}
+
+priv fn api_misc(s: Served, name: str) -> Option<str> {
+    if name == "pluginslist" { return .Some(std.json.encode(api_readings(s))) }
     let j = std.json.Writer.new()
     j.begin_object()
-    j.key("series")
-    j.begin_object()
-    let h = s.history.hour
-    if name == "cpu" {
-        api_series(mut j, h, s.now, limit, "total", 0, false)
-    } else if name == "mem" || name == "memswap" {
-        api_series(mut j, h, s.now, limit, "percent", if name == "mem" { 1 } else { 2 }, false)
-    } else if name == "load" {
-        api_series(mut j, h, s.now, limit, "min1", 3, false)
-    } else if name == "quicklook" {
-        api_series(mut j, h, s.now, limit, "cpu", 0, false)
-        api_series(mut j, h, s.now, limit, "mem", 1, false)
-        api_series(mut j, h, s.now, limit, "swap", 2, false)
-    } else if name == "network" {
-        api_series(mut j, h, s.now, limit, "bytes_recv", 4, true)
-        api_series(mut j, h, s.now, limit, "bytes_sent", 5, true)
-    } else if name == "diskio" {
-        api_series(mut j, h, s.now, limit, "read_bytes", 6, true)
-        api_series(mut j, h, s.now, limit, "write_bytes", 7, true)
-    } else if name == "sensors" {
-        api_series(mut j, h, s.now, limit, "value", 8, false)
+    if name == "theme" { j.field_str("theme", "auto") }
+    else if name == "config" || name == "args" {
+        j.field_u64("interval_seconds", s.interval)
+        j.field_bool("page", s.page)
+        j.field_bool("mcp", s.mcp)
+        if name == "config" { j.field_u64("hold", s.rules.hold); j.field_u64("skip", s.rules.skip) }
     } else { return .None }
-    j.end_object()
-    api_series(mut j, h, s.now, limit, "timestamps", 9, false)
     j.end_object()
     .Some(j.finish())
 }
 
-/// Everything below `/api/5/`.
 priv fn api_route(s: Served, q: Request) -> Reply {
-    let query = q.query.clone()
-    let rest = q.path[7..].clone()
-    let parts = rest.split("/")
-    if parts.len() > 2 { return refuse("404 Not Found") }
-    let name = parts[0].clone()
-    if name == "pluginslist" && parts.len() == 1 { return json_reply(std.json.encode(words(READINGS))) }
-    if name == "all" && parts.len() == 1 {
-        if (try api_all(s)) is .Ok(body) { return json_reply(body) }
-        return refuse("503 Service Unavailable")
+    let parts: Vec<str> = []
+    for raw in q.path[7..].clone().split("/") {
+        if parts.len() >= 4 || raw.is_empty() { return refuse("404 Not Found") }
+        let .Some(part) = api_decode(raw) else { return refuse("400 Bad Request") }
+        parts.push(part.clone())
     }
-    if !words(READINGS).contains(name) { return refuse("404 Not Found") }
+    if parts.len() == 0 { return refuse("404 Not Found") }
+    let name = api_name(parts[0])
+    if parts.len() == 1 && api_misc(s, name) is .Some(data) { return json_reply(data) }
+    if name != "all" && !api_readings(s).contains(name) { return refuse("404 Not Found") }
+    if parts.len() == 2 && (parts[1] == "info" || parts[1] == "limits") { return json_reply(api_meta(s, name, parts[1] == "info")) }
+    if name == "all" {
+        if parts.len() > 2 || (parts.len() == 2 && parts[1] != "msgpack") { return refuse("404 Not Found") }
+        let data = api_all(s) ?? return refuse("503 Service Unavailable")
+        if parts.len() == 2 { return Reply { status: "200 OK", kind: "application/msgpack", body: data } }
+        return json_reply(data)
+    }
     if parts.len() == 2 && parts[1] == "history" {
-        let limit = if query.starts_with("nb=") { std.num.parse_u64(query[3..]) ?? 0 } else { 3600 }
-        if limit == 0 { return refuse("400 Bad Request") }
-        if api_history(s, name, limit) is .Some(body) { return json_reply(body) }
-        return refuse("503 Service Unavailable")
+        let .Some(filter) = history_filter(q.query) else { return refuse("400 Bad Request") }
+        if filtered_history(s, name, filter) is .Some(data) { return json_reply(data) }
+        return refuse(if history_fields(name).is_empty() { "503 Service Unavailable" } else { "404 Not Found" })
     }
+    if name == "alert" && parts.len() == 2 && parts[1] == "incidents" { return json_reply(api_incidents(s)) }
     let .Some(body) = reading(s, name) else { return refuse("503 Service Unavailable") }
     if parts.len() == 1 { return json_reply(body) }
-    if (try api_field(body, parts[1])) is .Ok(field) { return json_reply(field) }
+    if parts.len() == 2 {
+        if (try api_field(body, parts[1])) is .Ok(field) { return json_reply(field) }
+    } else if (try api_rows(body, parts)) is .Ok(rows) { return json_reply(rows) }
     refuse("404 Not Found")
+}
+
+/// The monitor already combines consecutive samples at one level. Join level changes too.
+priv fn api_incidents(s: Served) -> str {
+    let rows: Vec<Alert> = []
+    for x in s.report.alerts {
+        let joined = false
+        for y in mut rows {
+            if y.subject != x.subject { continue }
+            if x.ended is .Some(end) && end == y.began {
+                y.began = x.began
+                joined = true
+            } else if y.ended is .Some(stop) && stop == x.began {
+                y.ended = x.ended
+                joined = true
+            }
+            if joined {
+                if x.level == .Critical || (x.level == .Warning && y.level == .Careful) { y.level = x.level; y.value = x.value.clone() }
+                break
+            }
+        }
+        if !joined { rows.push(x.clone()) }
+    }
+    let initial = growth(s.started, s.now) < s.rules.hold
+    "{\"incidents\":${api_alerts(rows)},\"is_initializing\":$initial}"
 }

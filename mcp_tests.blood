@@ -1,0 +1,47 @@
+namespace hemovane
+
+priv fn api_rpc(s: Served, body: str, extra: str) -> Reply {
+    mcp_route(s, new_request("POST", "/mcp", "POST /mcp HTTP/1.1\r\nHost: box\r\nContent-Type: application/json\r\n$extra\r\n", body))
+}
+
+test "MCP checks origin, version mirrors, method, notifications and bounded output" {
+    let s = api_sample()
+    let body = r#"{"jsonrpc":"2.0","method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}},"id":42}"#
+    let modern = "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: ping\r\n"
+    let ok = api_rpc(s, body, modern)
+    assert ok.status == "200 OK"
+    assert std.json.Cursor.new(ok.body).field("result")?.field("resultType")?.as_str()? == "complete"
+    let bad = api_rpc(s, body, modern.replace("ping", "tools/list"))
+    assert bad.status == "400 Bad Request"
+    assert std.json.Cursor.new(bad.body).field("error")?.field("code")?.as_i64()? == -32020
+    assert api_rpc(s, body, "Origin: https://example.com\r\n").status == "403 Forbidden"
+    assert mcp_route(s, new_request("GET", "/mcp", "", "")).status == "405 Method Not Allowed"
+    assert api_rpc(s, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "").status == "202 Accepted"
+    let query = r#"{"jsonrpc":"2.0","method":"tools/call","id":"a","params":{"name":"get_reading","arguments":{"plugin":"containers"}}}"#
+    let data = api_rpc(s, query, "")
+    assert !std.json.Cursor.new(data.body).field("result")?.field("isError")?.as_bool()?
+    assert !data.body.contains("command\\\\")
+    let long = ""
+    for _ in 0..65536 { long.push("x") }
+    s.report.extras.insight = .Some(Insight { text: long })
+    let large = api_rpc(s, query.replace("containers", "insight"), "")
+    assert large.body.len() <= 65536
+    assert std.json.Cursor.new(large.body).field("result")?.field("isError")?.as_bool()?
+}
+
+test "MCP lists a schema for every tool and returns all static resources" {
+    let s = api_sample()
+    let list = mcp_tools(s)
+    let tools = std.json.Cursor.new(list).field("tools")?
+    let n: u64 = 0
+    while tools.next_elem()? is .Some(tool) {
+        assert tool.field("annotations")?.field("readOnlyHint")?.as_bool()?
+        assert tool.field("inputSchema")?.field("properties")?.kind()? == .Object
+        n += 1
+    }
+    assert n == 7
+    let data = mcp_resources(false)
+    let rows = std.json.Cursor.new(data).field("resources")?
+    while rows.next_elem()? is .Some(item) { assert mcp_resource(s, item.field("uri")?.as_str()?).is_some() }
+    assert mcp_resource(s, "file:///example").is_none()
+}

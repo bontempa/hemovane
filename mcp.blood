@@ -1,4 +1,280 @@
-/// Read-only tools for assistants, over the Model Context Protocol at `/mcp`.
+/// Stateless JSON-RPC. Legacy initialize and modern per-request metadata share read-only tools.
 namespace hemovane
 
-priv fn mcp_route(_s: Served, _q: Request) -> Reply { refuse("404 Not Found") }
+const MCP_VERSIONS: str = "2026-07-28 2025-11-25 2025-06-18 2025-03-26"
+const MCP_TOOLS: str = r#"get_reading|Latest reading or a single field of it.|plugin! field item
+get_plugin_field|One field, optionally for one item.|plugin! field! item
+get_plugin_history|Recent samples. Set nb to zero for all retained points.|plugin! nb field item
+open_alerts|Alerts still open.|
+top_processes|Processes using the most CPU.|n
+top_containers|Containers using the most CPU.|n
+limits|Alert thresholds for one reading or all readings.|plugin"#
+
+priv fn mcp_tools(s: Served) -> str {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.key("tools")
+    j.begin_array()
+    for line in MCP_TOOLS.lines() {
+        let f = line.split("|")
+        j.begin_object()
+        j.field_str("name", f[0])
+        j.field_str("description", f[1])
+        j.key("annotations")
+        j.begin_object()
+        j.field_bool("readOnlyHint", true)
+        j.field_bool("openWorldHint", false)
+        j.end_object()
+        j.key("inputSchema")
+        j.begin_object()
+        j.field_str("type", "object")
+        j.field_bool("additionalProperties", false)
+        j.key("properties")
+        j.begin_object()
+        let required: Vec<str> = []
+        for arg in words(f[2]) {
+            let key = arg.replace("!", "")
+            if arg.ends_with("!") { required.push(key.clone()) }
+            j.key(key)
+            j.begin_object()
+            if key == "nb" || key == "n" {
+                j.field_str("type", "integer")
+                j.field_u64("minimum", if key == "nb" { 0 } else { 1 })
+                j.field_u64("maximum", if key == "nb" { 3600 } else { 100 })
+            } else {
+                j.field_str("type", "string")
+                j.field_u64("minLength", 1)
+                if key == "plugin" { j.field("enum", api_readings(s)) }
+            }
+            j.end_object()
+        }
+        j.end_object()
+        j.field("required", required)
+        j.end_object()
+        j.end_object()
+    }
+    j.end_array()
+    j.end_object()
+    j.finish()
+}
+
+priv fn mcp_alerts(r: Report) -> str {
+    let rows: Vec<Alert> = []
+    for x in r.alerts { if x.ended.is_none() { rows.push(x.clone()) } }
+    api_alerts(rows)
+}
+
+priv fn mcp_query(s: Served, tool: str, schema: str, args: std.json.Cursor) -> str fails { std.json.Bad } {
+    let fields = args
+    let allowed = words(schema.replace("!", ""))
+    while fields.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_lossy(f.key_raw)
+        if !allowed.contains(key) { fail invalid_report() }
+        if key != "n" && key != "nb" && f.value.as_str()?.is_empty() { fail invalid_report() }
+    }
+    if tool == "open_alerts" { if s.history.skip.contains("alert") { fail invalid_report() }; return mcp_alerts(s.report) }
+    if tool == "top_processes" || tool == "top_containers" {
+        let n = args.u64_or("n", 10)?
+        if n == 0 || n > 100 { fail invalid_report() }
+        let name = if tool == "top_processes" { "processlist" } else { "containers" }
+        let .Some(body) = reading(s, name) else { fail invalid_report() }
+        let parts: Vec<str> = [name.clone(), "top", "$n"]
+        return api_rows(body, parts)?
+    }
+    let name = api_name(args.str_or("plugin", "all")?)
+    if name == "all" && tool == "limits" && args.get_field("plugin")?.is_none() { return api_meta(s, name, false) }
+    if !api_readings(s).contains(name) { fail invalid_report() }
+    if tool == "limits" { return api_meta(s, name, false) }
+    let field = args.str_or("field", "")?
+    let item = args.str_or("item", "")?
+    if tool == "get_plugin_history" {
+        let n = args.u64_or("nb", 30)?
+        if n > 3600 { fail invalid_report() }
+        let filter = HistoryFilter { nb: n, field: field.clone(), item: item.clone() }
+        let .Some(text) = filtered_history(s, name, filter) else { fail invalid_report() }
+        return text.clone()
+    }
+    let .Some(body) = reading(s, name) else { fail invalid_report() }
+    if field.is_empty() {
+        if tool == "get_plugin_field" || !item.is_empty() { fail invalid_report() }
+        return body.clone()
+    }
+    if item.is_empty() { return api_field(body, field)? }
+    // Avoid treating a field called 'top' as a collection request.
+    if field == "top" { fail invalid_report() }
+    let parts: Vec<str> = [name, field, item]
+    api_rows(body, parts)?
+}
+
+priv fn mcp_resources(templates: bool) -> str {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.key(if templates { "resourceTemplates" } else { "resources" })
+    j.begin_array()
+    for id in ["plugins", "alerts", "limits", "stats/{plugin}", "stats/{plugin}/history", "limits/{plugin}", "info/{plugin}"] {
+        if templates != id.contains("{") { continue }
+        j.begin_object()
+        j.field_str(if templates { "uriTemplate" } else { "uri" }, "hemovane://$id")
+        j.field_str("name", id)
+        j.field_str("mimeType", "application/json")
+        j.end_object()
+    }
+    j.end_array()
+    j.end_object()
+    j.finish()
+}
+
+priv fn mcp_resource(s: Served, uri: str) -> Option<str> {
+    if uri == "hemovane://plugins" { return .Some(std.json.encode(api_readings(s))) }
+    if uri == "hemovane://alerts" && !s.history.skip.contains("alert") { return .Some(mcp_alerts(s.report)) }
+    if uri == "hemovane://limits" { return .Some(api_meta(s, "all", false)) }
+    if !uri.starts_with("hemovane://") { return .None }
+    let f = uri[11..].clone().split("/")
+    if f.len() < 2 || !api_readings(s).contains(f[1]) { return .None }
+    if f.len() == 3 && f[0] == "stats" && f[2] == "history" { return filtered_history(s, f[1], HistoryFilter {}) }
+    if f.len() != 2 { return .None }
+    if f[0] == "stats" { return reading(s, f[1]) }
+    if f[0] == "limits" || f[0] == "info" { return .Some(api_meta(s, f[1], f[0] == "info")) }
+    .None
+}
+
+priv fn mcp_header(head: str, key: str) -> str {
+    let out = ""
+    let seen = false
+    for line in head.split("\r\n") {
+        if line.is_empty() { break }
+        let colon = line.find(":") ?? continue
+        if std.text.lower(line[0..colon].clone()) != key { continue }
+        if seen { return "\0" }
+        seen = true
+        out = line[colon + 1..].trim().clone()
+        if out.is_empty() { return "\0" }
+    }
+    out
+}
+
+priv fn rpc_error(id: str, code: i64, message: str, status: str) -> Reply {
+    let extra = if code == -32022 { ",\"data\":{\"supported\":${std.json.encode(words(MCP_VERSIONS))},\"requested\":${std.json.encode(message)}}" } else { "" }
+    let note = if code == -32022 { "Unsupported protocol version" } else { message.clone() }
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(note)}$extra}}"
+    Reply { status: status.clone(), kind: "application/json", body: body }
+}
+
+priv fn rpc_result(id: str, result: str, modern: bool) -> Reply {
+    let data = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{"
+    if modern {
+        data.push("\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"hemovane\",\"version\":\"$VERSION\"}}")
+        if result.len() > 2 { data.push(",") }
+    }
+    data.push(result[1..])
+    data.push("}")
+    if data.len() > 65536 { return rpc_error(id, -32603, "Result exceeds 64 KiB. Select fewer rows or one field.", "200 OK") }
+    json_reply(data)
+}
+
+priv fn rpc_tool(id: str, text: str, failed: bool, modern: bool) -> Reply {
+    let result = "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$failed}"
+    if result.len() > 65200 - std.num.min(65000, id.len()) {
+        return rpc_result(id, r#"{"content":[{"type":"text","text":"Over 64 KiB. Ask for fewer rows or one field."}],"isError":true}"#, modern)
+    }
+    rpc_result(id, result, modern)
+}
+
+priv fn rpc_invoke(s: Served, id: str, method: str, params: std.json.Cursor, modern: bool) -> Reply fails { std.json.Bad } {
+    if method == "ping" { return rpc_result(id, "{}", modern) }
+    if (method == "initialize" && !modern) || method == "server/discover" {
+        let j = std.json.Writer.new()
+        j.begin_object()
+        j.key("capabilities")
+        j.begin_object()
+        j.key("tools"); j.begin_object(); j.end_object()
+        j.key("resources"); j.begin_object(); j.end_object()
+        j.end_object()
+        if method == "initialize" {
+            let v = params.field("protocolVersion")?.as_str()?
+            j.field_str("protocolVersion", if words(MCP_VERSIONS).contains(v) && v != "2026-07-28" { v.clone() } else { "2025-11-25" })
+            j.key("serverInfo")
+        } else {
+            j.field("supportedVersions", words(MCP_VERSIONS))
+        }
+        if method == "initialize" {
+            j.begin_object()
+            j.field_str("name", "hemovane")
+            j.field_str("version", VERSION)
+            j.end_object()
+        }
+        j.end_object()
+        return rpc_result(id, j.finish(), modern)
+    }
+    if method == "tools/list" { return rpc_result(id, mcp_tools(s), modern) }
+    if method == "resources/list" || method == "resources/templates/list" { return rpc_result(id, mcp_resources(method == "resources/templates/list"), modern) }
+    if method == "resources/read" {
+        let uri = params.field("uri")?.as_str()?
+        let .Some(data) = mcp_resource(s, uri) else { return rpc_error(id, if modern { -32602 } else { -32002 }, "Resource not found", "200 OK") }
+        if data.len() > 65536 { return rpc_error(id, -32603, "Resource exceeds 64 KiB. Select a field with get_reading.", "200 OK") }
+        return rpc_result(id, "{\"contents\":[{\"uri\":${std.json.encode(uri)},\"mimeType\":\"application/json\",\"text\":${std.json.encode(data)}}]}", modern)
+    }
+    if method == "tools/call" {
+        let tool = params.field("name")?.as_str()?
+        let args = params.get_field("arguments")? ?? std.json.Cursor.new("{}")
+        if args.kind()? != .Object { fail invalid_report() }
+        for line in MCP_TOOLS.lines() {
+            let parts = line.split("|")
+            if parts[0] != tool { continue }
+            let data = mcp_query(s, tool, parts[2], args) ?? return rpc_tool(id, "Check the reading, field, item and count. This data may be unavailable.", true, modern)
+            if data.len() > 65536 { return rpc_tool(id, "Over 64 KiB. Select fewer rows or one field.", true, modern) }
+            return rpc_tool(id, data, false, modern)
+        }
+        return rpc_error(id, -32602, "Unknown tool", "200 OK")
+    }
+    rpc_error(id, -32601, "Method not found", if modern { "404 Not Found" } else { "200 OK" })
+}
+
+priv fn rpc_request(s: Served, q: Request, root: std.json.Cursor) -> Reply fails { std.json.Bad } {
+    if root.field("jsonrpc")?.as_str()? != "2.0" { fail invalid_report() }
+    let method = root.field("method")?.as_str()?
+    let params = root.get_field("params")? ?? std.json.Cursor.new("{}")
+    if params.kind()? != .Object { fail invalid_report() }
+    let meta = params.get_field("_meta")? ?? std.json.Cursor.new("{}")
+    let version = mcp_header(q.head, "mcp-protocol-version")
+    let declared = meta.str_or("io.modelcontextprotocol/protocolVersion", "")?
+    let modern = version == "2026-07-28" || !declared.is_empty() || method == "server/discover"
+    let id = "null"
+    if root.get_field("id")? is .Some(x) {
+        if x.kind()? != .Str && x.kind()? != .Number { fail invalid_report() }
+        id = std.text.from_utf8_lossy(x.raw()?)
+        if id.len() > 4096 { fail invalid_report() }
+        if x.kind()? == .Number && (id.contains(".") || id.contains("E") || id.contains("e")) { fail invalid_report() }
+    }
+    if version.len() > 128 || version == "\0" { return rpc_error(id, -32020, "Malformed protocol version", "400 Bad Request") }
+    if !version.is_empty() && !words(MCP_VERSIONS).contains(version) { return rpc_error(id, -32022, version, "400 Bad Request") }
+    if modern {
+        if declared != version || method != mcp_header(q.head, "mcp-method") || version.is_empty() {
+            return rpc_error(id, -32020, "Missing or mismatched MCP headers", "400 Bad Request")
+        }
+        if meta.get_field("io.modelcontextprotocol/clientCapabilities")? is .Some(capabilities) {
+            if capabilities.kind()? != .Object { return rpc_error(id, -32602, "Invalid client capabilities", "400 Bad Request") }
+        } else { return rpc_error(id, -32602, "Missing client capabilities", "400 Bad Request") }
+        if method == "tools/call" || method == "resources/read" || method == "prompts/get" {
+            let name = params.field(if method == "resources/read" { "uri" } else { "name" })?.as_str()?
+            let mirror = mcp_header(q.head, "mcp-name")
+            let encoded = "=?base64?${std.enc.base64_str(name, .Standard)}?="
+            if mirror != encoded && (mirror != name || mirror.starts_with("=?base64?")) { return rpc_error(id, -32020, "MCP-Name does not match the request", "400 Bad Request") }
+        }
+    }
+    if id == "null" { return Reply { status: "202 Accepted", kind: "application/json", body: "" } }
+    rpc_invoke(s, id, method, params, modern) ?? rpc_error(id, -32602, "Invalid parameters", "200 OK")
+}
+
+priv fn mcp_route(s: Served, q: Request) -> Reply {
+    // The HTTP layer also checks Host and the scheme against its TLS setting.
+    let origin = std.text.lower(mcp_header(q.head, "origin"))
+    let host = std.text.lower(mcp_header(q.head, "host"))
+    if !origin.is_empty() && (host.is_empty() || (origin != "http://$host" && origin != "https://$host")) { return refuse("403 Forbidden") }
+    if q.method != "POST" { return refuse("405 Method Not Allowed") }
+    let media = std.text.lower(mcp_header(q.head, "content-type")).split(";")
+    if media[0].trim() != "application/json" { return refuse("415 Unsupported Media Type") }
+    let stream = std.json.Cursor.new(q.body)
+    if (try stream.skip_value()).is_err() || !stream.at_end() { return rpc_error("null", -32700, "Parse error", "400 Bad Request") }
+    rpc_request(s, q, std.json.Cursor.new(q.body)) ?? rpc_error("null", -32600, "Invalid request", "400 Bad Request")
+}

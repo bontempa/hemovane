@@ -122,6 +122,7 @@ priv fn parse_report(text: str) -> Report fails { std.json.Bad } {
             probes: read_json_probes(root.field("probes")?)?
             watches: read_json_watches(root.field("watches")?)?
         }
+        extras: read_extras(root)?
         alerts: read_json_alerts(root.field("alerts")?)?
     }
 }
@@ -445,4 +446,144 @@ priv fn read_json_alerts(c: std.json.Cursor) -> Vec<Alert> fails { std.json.Bad 
         })
     }
     rows
+}
+/// Older monitors do not send these members. Keep service-only facts separate from sampled data.
+priv fn read_extras(root: std.json.Cursor) -> Extras fails { std.json.Bad } {
+    let e = Extras {}
+    if root.opt_field("vms")? is .Some(c) {
+        let rows: Vec<Vm> = []
+        let cursor = c
+        while cursor.next_elem()? is .Some(x) {
+            if rows.len() >= 100000 { fail invalid_report() }
+            rows.push(Vm {
+                name: x.field("name")?.as_str()?
+                engine: x.field("engine")?.as_str()?
+                status: x.field("status")?.as_str()?
+                cpu: if x.opt_f64("cpu_percent")? is .Some(v) { .Some(scaled(v, 10.0)?) } else { .None }
+                cores: x.opt_u64("cores")?
+                memory: x.opt_u64("memory")?
+                memory_total: x.opt_u64("memory_total")?
+                load: x.field("load")?.as_str()?
+                release: x.field("release")?.as_str()?
+            })
+        }
+        e.vms = .Some(rows)
+    }
+    if root.opt_field("cloud")? is .Some(c) {
+        let x = c
+        e.cloud = .Some(Cloud {
+            provider: x.field("provider")?.as_str()?
+            kind: x.field("kind")?.as_str()?
+            zone: x.field("zone")?.as_str()?
+            id: x.field("id")?.as_str()?
+            name: x.field("name")?.as_str()?
+        })
+    }
+    if root.opt_field("npus")? is .Some(c) {
+        let rows: Vec<Npu> = []
+        let cursor = c
+        while cursor.next_elem()? is .Some(x) {
+            if rows.len() >= 100000 { fail invalid_report() }
+            rows.push(Npu {
+                name: x.field("name")?.as_str()?
+                driver: x.field("driver")?.as_str()?
+                busy: if x.opt_f64("busy_percent")? is .Some(v) { .Some(scaled(v, 10.0)?) } else { .None }
+                mhz: x.opt_u64("mhz")?
+                mhz_max: x.opt_u64("mhz_max")?
+                memory_used: x.opt_u64("memory_used")?
+                memory_total: x.opt_u64("memory_total")?
+                milli: if x.opt_f64("celsius")? is .Some(v) { .Some(scaled(v, 1000.0)?) } else { .None }
+            })
+        }
+        e.npus = rows
+    }
+    if root.opt_field("video_engines")? is .Some(c) {
+        let rows: Vec<VideoEngine> = []
+        let cursor = c
+        while cursor.next_elem()? is .Some(x) {
+            if rows.len() >= 100000 { fail invalid_report() }
+            rows.push(VideoEngine {
+                name: x.field("name")?.as_str()?
+                kind: x.field("kind")?.as_str()?
+                busy: if x.opt_f64("busy_percent")? is .Some(v) { .Some(scaled(v, 10.0)?) } else { .None }
+                used: if x.opt_f64("used_percent")? is .Some(v) { .Some(scaled(v, 10.0)?) } else { .None }
+                sessions: x.opt_u64("sessions")?
+            })
+        }
+        e.video = rows
+    }
+    if root.opt_field("public_ip")? is .Some(c) {
+        let x = c
+        e.public_ip = .Some(PublicIp {
+            address: x.field("address")?.as_str()?
+            place: x.field("place")?.as_str()?
+        })
+    }
+    if root.opt_field("peers")? is .Some(c) {
+        let rows: Vec<Peer> = []
+        let cursor = c
+        while cursor.next_elem()? is .Some(x) {
+            if rows.len() >= 100000 { fail invalid_report() }
+            rows.push(Peer {
+                name: x.field("name")?.as_str()?
+                address: x.field("address")?.as_str()?
+                state: x.field("state")?.as_str()?
+                cpu: if x.opt_f64("cpu_percent")? is .Some(v) { .Some(scaled(v, 10.0)?) } else { .None }
+                memory: if x.opt_f64("memory_percent")? is .Some(v) { .Some(scaled(v, 10.0)?) } else { .None }
+                load: x.field("load")?.as_str()?
+                alerts: x.field("alerts")?.as_u64()?
+                version: x.field("version")?.as_str()?
+                found: x.field("found")?.as_bool()?
+            })
+        }
+        e.peers = rows
+    }
+    if root.opt_field("insight")? is .Some(c) {
+        let x = c
+        e.insight = .Some(Insight {
+            state: x.field("state")?.as_str()?
+            status: x.field("status")?.as_str()?
+            text: x.field("text")?.as_str()?
+            at: x.field("at")?.as_u64()?
+            model: x.field("model")?.as_str()?
+            error: x.field("error")?.as_str()?
+            next_at: x.field("next_at")?.as_u64()?
+        })
+    }
+    if root.opt_field("exports")? is .Some(c) {
+        let rows: Vec<Outlet> = []
+        let cursor = c
+        while cursor.next_elem()? is .Some(x) {
+            if rows.len() >= 100000 { fail invalid_report() }
+            rows.push(Outlet {
+                name: x.field("name")?.as_str()?
+                kind: x.field("kind")?.as_str()?
+                state: x.field("state")?.as_str()?
+                sent: x.field("sent")?.as_u64()?
+                at: x.field("at")?.as_u64()?
+                error: x.field("error")?.as_str()?
+            })
+        }
+        e.outlets = rows
+    }
+    if root.opt_field("features")? is .Some(features) {
+        for field in ["docs", "process_details", "mcp", "insight", "ask_insight"] { let _ = features.field(field)?.as_bool()? }
+        if e.insight is .Some(x) {
+            let insight = x.clone()
+            insight.open = features.field("ask_insight")?.as_bool()?
+            e.insight = .Some(insight)
+        }
+    }
+    let _ = root.opt_str("version")?
+    let _ = root.opt_u64("started")?
+    if root.opt_field("limits")? is .Some(obj) {
+        let fields = obj
+        while fields.next_field()? is .Some(f) {
+            for i in 0..3 {
+                let v = f.value.index(i)?
+                if v.kind()? != .Null { let _ = v.as_f64()? }
+            }
+        }
+    }
+    e
 }

@@ -1,5 +1,159 @@
-/// More about one process than a table row holds, read only when someone asks.
+/// Extra process facts are collected on demand and never cached by PID.
 namespace hemovane
 
-/// Answers `GET /api/process/PID`.
-priv fn process_reply(_s: Served, _q: Request) -> Reply needs { std.sys.Fs, Native } { refuse("404 Not Found") }
+@derive(Copy)
+priv struct DetailFiles {
+    count: Option<u64> = .None
+    tcp: Option<u64> = .None
+    udp: Option<u64> = .None
+}
+
+priv fn detail_field(status: str, key: str) -> str {
+    for line in status.lines() {
+        if line.starts_with("$key:") { return line[key.len() + 1..].trim().clone() }
+    }
+    ""
+}
+
+priv fn detail_number(status: str, key: str, factor: u64) -> Option<u64> {
+    let f = words(detail_field(status, key))
+    if f.len() == 0 { return .None }
+    let n = std.num.parse_u64(f[0]) ?? return .None
+    if n > std.u64.MAX / factor { return .None }
+    .Some(n * factor)
+}
+
+priv fn detail_text(mut j: std.json.Writer, key: str, value: str) {
+    if value.is_empty() { j.field_null(key) } else { j.field_str(key, value) }
+}
+
+priv fn detail_count(mut j: std.json.Writer, key: str, value: Option<u64>) {
+    if value is .Some(n) { j.field_u64(key, n) } else { j.field_null(key) }
+}
+
+/// Network tables describe the namespace, not the process. Only count its socket inodes.
+priv fn detail_sockets(path: str, proto: str, sockets: Set<str>) -> Option<u64> needs { std.sys.Fs } {
+    if sockets.len() == 0 { return .Some(0) }
+    let count: u64 = 0
+    for suffix in ["", "6"] {
+        let fd = std.sys.Fs.open("$path/net/$proto$suffix", .ReadNonBlockNoFollow) ?? return .None
+        defer std.sys.Fs.close_quiet(move fd)
+        let data = std.bytes.Bytes.new()
+        loop {
+            if data.len() > 8192 { return .None }
+            if (std.sys.Fs.read_some(fd, mut data) ?? return .None) == 0 { break }
+        }
+        let text = data.into_str_lossy()
+        for line in text.lines() {
+            let f = words(line)
+            if f.len() > 9 && sockets.contains(f[9]) { count += 1 }
+        }
+    }
+    .Some(count)
+}
+
+priv fn detail_files(path: str) -> DetailFiles needs { std.sys.Fs, Native } {
+    let result = DetailFiles {}
+    let fd = std.sys.Fs.open("$path/fd", .ReadNonBlockNoFollow) ?? return result
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.buf.filled(8192, 0u8)
+    let data = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let links: Vec<str> = []
+    while n < 4096 {
+        let got = Native.check_entries(fd.borrow().raw_fd(), mut buf.view_of_mut())
+        if got < 0 { return result }
+        if got == 0 { break }
+        data.clear()
+        data.push_bytes(buf.slice(0, got.to_u64()))
+        let cursor = std.os.DirCursor.over(data.len(), 0)
+        while n < 4096 {
+            let entry = cursor.next_in_chunk(data) ?? return result
+            let .Some(e) = entry else { break }
+            if n < 128 { links.push(std.text.from_utf8_lossy(data.view_of()[e.name_off..e.name_off + e.name_len])) }
+            n += 1
+        }
+    }
+    result.count = .Some(n)
+    if n > links.len() { return result }
+    let sockets: Set<str> = Set.new()
+    for link in links {
+        let target = std.sys.Fs.read_link("$path/fd/$link") ?? return result
+        if target.starts_with("socket:[") && target.ends_with("]") { let _ = sockets.insert(target[8..target.len() - 1].clone()) }
+    }
+    result.udp = detail_sockets(path, "udp", sockets)
+    result.tcp = detail_sockets(path, "tcp", sockets)
+    result
+}
+
+priv fn process_detail(s: Served, pid: u64) -> Reply needs { std.sys.Fs, Native } {
+    let path = "/proc/$pid"
+    let .Some(x) = parse_process(slurp("$path/stat")) else { return refuse("404 Not Found") }
+    let status = slurp("$path/status")
+    let uid = effective_uid(status)
+    let users = passwd_names(slurp("/etc/passwd"))
+    let io = process_io(slurp("$path/io"))
+    let group = slurp("$path/cgroup")
+    let container = ""
+    if s.report.containers is .Some(rows) {
+        for row in rows { if row.id.len() >= 12 && group.contains(row.id) { container = row.name.clone(); break } }
+    }
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_u64("pid", pid)
+    j.field_str("name", x.name)
+    j.field_str("state", x.state)
+    detail_text(mut j, "user", users.lookup(uid) ?? uid)
+    detail_count(mut j, "parent", detail_number(status, "PPid", 1))
+    let hz = Native.clock_ticks()
+    if hz > 0 && s.now >= s.report.uptime { j.field_u64("started", s.now - s.report.uptime + x.started / hz) } else { j.field_null("started") }
+    if s.reveal {
+        detail_text(mut j, "command", read_command("$path/cmdline"))
+        detail_text(mut j, "folder", std.sys.Fs.read_link("$path/cwd") ?? "")
+    } else { j.field_null("command"); j.field_null("folder") }
+    j.field_u64("threads", x.threads)
+    let files = detail_files(path)
+    detail_count(mut j, "open_files", files.count)
+    j.key("memory")
+    j.begin_object()
+    detail_count(mut j, "resident", resident_bytes(status))
+    let file = detail_number(status, "RssFile", 1024)
+    let shmem = detail_number(status, "RssShmem", 1024)
+    if file is .Some(a) && shmem is .Some(b) { j.field_u64("shared", a + b) } else { j.field_null("shared") }
+    detail_count(mut j, "private", detail_number(status, "RssAnon", 1024))
+    detail_count(mut j, "swap", detail_number(status, "VmSwap", 1024))
+    j.end_object()
+    j.key("io")
+    j.begin_object()
+    detail_count(mut j, "read", io.read)
+    detail_count(mut j, "written", io.write)
+    j.end_object()
+    j.key("sockets")
+    j.begin_object()
+    detail_count(mut j, "tcp", files.tcp)
+    detail_count(mut j, "udp", files.udp)
+    j.end_object()
+    j.field_i64("nice", x.nice)
+    // /proc does not expose the class returned by ioprio_get.
+    j.field_null("io_class")
+    detail_text(mut j, "cores_allowed", detail_field(status, "Cpus_allowed_list"))
+    j.key("switches")
+    j.begin_object()
+    detail_count(mut j, "voluntary", detail_number(status, "voluntary_ctxt_switches", 1))
+    detail_count(mut j, "forced", detail_number(status, "nonvoluntary_ctxt_switches", 1))
+    j.end_object()
+    detail_text(mut j, "container", container)
+    j.end_object()
+    let .Some(last) = parse_process(slurp("$path/stat")) else { return refuse("404 Not Found") }
+    if last.started != x.started || last.pid != pid { return refuse("404 Not Found") }
+    json_reply(j.finish())
+}
+
+priv fn process_reply(s: Served, q: Request) -> Reply needs { std.sys.Fs, Native } {
+    let prefix = if q.path.starts_with("/api/process/") { "/api/process/" } else { "/api/5/processes/extended/" }
+    if !q.path.starts_with(prefix) { return refuse("404 Not Found") }
+    let .Some(id) = api_decode(q.path[prefix.len()..].clone()) else { return refuse("400 Bad Request") }
+    let pid = std.num.parse_u64(id) ?? 0
+    if !is_number(id) || pid == 0 || pid > 2147483647 { return refuse("400 Bad Request") }
+    process_detail(s, pid)
+}

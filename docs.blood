@@ -1,4 +1,142 @@
-/// The API's description of itself: `/docs` for people, `/api/openapi.json` for programs.
+/// One route list drives the human reference, OpenAPI and request examples in the tests.
 namespace hemovane
 
-priv fn docs_route(_s: Served, _path: str) -> Reply { refuse("404 Not Found") }
+// Method, path template, example, media type, summary.
+const ROUTE_BOOK: str = r#"GET|/health|/health|text/plain|Plain health check
+GET|/healthz|/healthz|text/plain|Plain health check for probes
+GET|/status|/status|application/json|Server and API versions
+GET|/api/report|/api/report|application/json|Most recent sample and active features
+GET|/api/history|/api/history?span=hour|application/json|One hour of samples or one day of minute averages
+GET|/api/process/{pid}|/api/process/1|application/json|Process details. open_files counts at most 4,096 descriptors. Unreadable values are null.
+GET|/api/5/processes/extended/{pid}|/api/5/processes/extended/1|application/json|Read process details once, without pinning the process
+GET|/metrics|/metrics|text/plain|Prometheus metrics
+GET|/api/5/pluginslist|/api/5/pluginslist|application/json|Names to use in reading paths
+GET|/api/5/all|/api/5/all|application/json|All available readings
+GET|/api/5/all/msgpack|/api/5/all/msgpack|application/msgpack|All available readings as MessagePack
+GET|/api/5/all/info|/api/5/all/info|application/json|Fields and units for every reading
+GET|/api/5/all/limits|/api/5/all/limits|application/json|Alert levels for every reading
+GET|/api/5/alert/incidents|/api/5/alert/incidents|application/json|Alert episodes, including those still open
+GET|/api/5/serverslist|/api/5/serverslist|application/json|Known peers
+GET|/api/5/config|/api/5/config|application/json|Public settings only
+GET|/api/5/args|/api/5/args|application/json|Public startup options only
+GET|/api/5/theme|/api/5/theme|application/json|Page color preference
+GET|/api/5/{name}|/api/5/quicklook|application/json|One reading. Collections have a data list.
+GET|/api/5/{name}/info|/api/5/cpu/info|application/json|Field names, meaning, units and counting method
+GET|/api/5/{name}/limits|/api/5/cpu/limits|application/json|Careful, warning and critical levels
+GET|/api/5/{name}/history|/api/5/cpu/history?nb=5&field=total|application/json|Latest points. Use nb=0 for all. Per item: at most 256 samples within the hour.
+GET|/api/5/{name}/top/{n}|/api/5/processlist/top/3|application/json|First n rows, in reading order
+GET|/api/5/{name}/{field}|/api/5/mem/available|application/json|One field, across all rows for a collection
+GET|/api/5/{name}/{field}/value/{value}|/api/5/percpu/cpu_number/value/0|application/json|Rows matching a field value
+GET|/api/5/{name}/{field}/{key}|/api/5/percpu/total/0|application/json|One field by row key. Encode slashes as %2F.
+GET|/api/openapi.json|/api/openapi.json|application/json|OpenAPI document
+GET|/docs|/docs|text/html|This guide
+POST|/api/5/token|/api/5/token|application/json|Sign in with Basic credentials when a password is set
+POST|/api/insight|/api/insight|application/json|Ask for a health report when enabled
+POST|/mcp|/mcp|application/json|Read-only assistant tools when enabled"#
+
+priv fn doc_param(mut j: std.json.Writer, s: Served, key: str, location: str) {
+    j.begin_object()
+    j.field_str("name", key)
+    j.field_str("in", location)
+    j.field_bool("required", location == "path")
+    j.key("schema")
+    j.begin_object()
+    let integer = key == "n" || key == "pid" || key == "nb"
+    j.field_str("type", if integer { "integer" } else { "string" })
+    if integer { j.field_u64("minimum", if key == "pid" { 1 } else { 0 }) }
+    if key == "name" { j.field("enum", api_readings(s)) }
+    if key == "span" { j.field("enum", words("hour day")) }
+    j.end_object()
+    j.end_object()
+}
+
+priv fn openapi_json(s: Served) -> str {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_str("openapi", "3.1.0")
+    j.key("info")
+    j.begin_object()
+    j.field_str("title", "hemovane")
+    j.field_str("version", VERSION)
+    j.end_object()
+    j.key("servers")
+    j.begin_array()
+    j.begin_object()
+    j.field_str("url", "../")
+    j.end_object()
+    j.end_array()
+    j.key("paths")
+    j.begin_object()
+    for row in ROUTE_BOOK.lines() {
+        let f = row.split("|")
+        j.key(f[1]); j.begin_object()
+        j.key(std.text.lower(f[0])); j.begin_object()
+        j.field_str("summary", f[4])
+        j.field_str("x-example", f[2])
+        j.key("parameters"); j.begin_array()
+        for part in f[1].split("/") {
+            if part.starts_with("{") { doc_param(mut j, s, part[1..part.len() - 1].clone(), "path") }
+        }
+        if f[1] == "/api/history" { doc_param(mut j, s, "span", "query") }
+        else if f[1].ends_with("/history") { for key in ["nb", "field", "item"] { doc_param(mut j, s, key, "query") } }
+        j.end_array()
+        if f[1] == "/mcp" {
+            j.key("requestBody"); j.begin_object()
+            j.field_bool("required", true)
+            j.key("content"); j.begin_object()
+            j.key("application/json"); j.begin_object()
+            j.key("schema"); j.begin_object(); j.field_str("type", "object"); j.end_object()
+            j.end_object(); j.end_object(); j.end_object()
+        }
+        j.key("responses"); j.begin_object()
+        j.key(if f[1] == "/api/insight" { "202" } else { "200" }); j.begin_object()
+        j.field_str("description", f[4])
+        j.key("content"); j.begin_object()
+        j.key(f[3]); j.begin_object()
+        j.key("schema"); j.begin_object()
+        if f[3] != "application/json" { j.field_str("type", "string") }
+        if f[3] == "application/msgpack" { j.field_str("format", "binary") }
+        j.end_object(); j.end_object(); j.end_object(); j.end_object()
+        j.key("default"); j.begin_object()
+        j.field_str("description", "Invalid request, access denied or reading unavailable")
+        j.end_object(); j.end_object(); j.end_object(); j.end_object()
+    }
+    j.end_object(); j.end_object()
+    j.finish()
+}
+
+priv fn docs_route(s: Served, path: str) -> Reply {
+    if path == "/api/openapi.json" { return json_reply(openapi_json(s)) }
+    if path != "/docs" { return refuse("404 Not Found") }
+    let names = ""
+    for name in api_readings(s) { names.push("$name ") }
+    let html = DOC_PAGE.replace("@routes@", std.json.encode(ROUTE_BOOK)).replace("@readings@", names).replace("@version@", VERSION)
+    Reply { status: "200 OK", kind: "text/html; charset=utf-8", body: html }
+}
+
+const DOC_PAGE: str = r##"<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>hemovane · API</title><link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light dark;--paper:#faf9f5;--ink:#202421;--dim:#5f665f;--accent:#a43134;--line:#d9dbd3;--card:#fff}
+@media(prefers-color-scheme:dark){:root{--paper:#161a1a;--ink:#f2efe6;--dim:#b5bcb6;--accent:#ff988c;--line:#383e3d;--card:#202626}}
+body{background:var(--paper);color:var(--ink);margin:auto;padding:4vw;max-width:76rem;font:1rem/1.5 system-ui,sans-serif}a,strong{color:var(--accent)}header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:2px solid var(--ink)}h1{font:600 clamp(2rem,6vw,4.5rem)/1.1 Georgia,serif;letter-spacing:-.04em;margin:.4em 0}small,p{color:var(--dim)}main{display:grid;grid-template-columns:1.1fr 1fr;gap:3vw;align-items:start}section,aside{min-width:0}aside{position:sticky;top:1rem;padding:1rem;background:var(--card);border:1px solid var(--line);border-radius:.7rem}button,input,code,pre{font: .88rem/1.6 ui-monospace,monospace}input{min-width:0;background:transparent;padding:.6rem;color:inherit;border:1px solid var(--line);flex:1;border-radius:.35rem}button{cursor:pointer;color:inherit;background:none;border:0;text-align:left;padding:0;overflow-wrap:anywhere}button:hover{text-decoration:underline}form{display:flex;gap:.5rem}form button{background:var(--ink);color:var(--paper);border-radius:.35rem;padding:.5rem .9rem}article{padding:.7rem 0;border-top:1px solid var(--line)}article small{display:block;margin-top:.2rem}pre{overflow:auto;max-height:54vh;white-space:pre-wrap;overflow-wrap:anywhere}#readings{word-spacing:.5em} @media(max-width:800px){main{display:flex;flex-direction:column-reverse;align-items:stretch}aside{position:static}pre{max-height:40vh}}
+</style>
+<header><h1>hemovane <strong>API</strong></h1><a href="api/openapi.json">OpenAPI ↗</a></header>
+<p>Version @version@ · Choose a GET to fill the address, edit it, then press Send. POST routes are listed for reference only.</p>
+<main><section><h2>Routes</h2><div id="routes"></div></section><aside id="try"><form><input aria-label="GET path" value="/api/5/quicklook" spellcheck="false"><button>Send GET</button></form><p role="status">No request yet.</p><pre></pre><details><summary>Reading names</summary><code id="readings">@readings@</code></details></aside></main>
+<script>
+const $=s=>document.querySelector(s),input=$('input'),output=$('pre'),statusLine=$('[role=status]');
+for(const line of (@routes@).trim().split('\n')){
+ const [method,path,sample,,note]=line.split('|'),row=document.createElement('article'),verb=document.createElement('strong'),label=document.createElement(method==='GET'?'button':'code'),help=document.createElement('small');
+ verb.textContent=method+' ';label.textContent=path;help.textContent=note;
+ if(method==='GET')label.onclick=()=>{input.value=sample;input.focus();$('#try').scrollIntoView({block:'nearest'})};
+ row.append(verb,label,help);$('#routes').append(row);
+}
+$('form').onsubmit=async event=>{event.preventDefault();output.textContent='';try{
+ const path=input.value,base=new URL('.',location.href),url=new URL('.'+path,base);
+ if(!/^\/(api\/|metrics$|healthz?$|status$|docs$)/.test(path)||url.origin!==base.origin||!url.pathname.startsWith(base.pathname)||path.includes('\\')||path.includes('..'))throw Error('Use a local API path.');
+ statusLine.textContent='Reading…';const response=await fetch(url,{redirect:'error'}),body=await response.arrayBuffer();
+ statusLine.textContent=response.status+' · '+body.byteLength.toLocaleString()+' bytes';const type=response.headers.get('Content-Type')||'',text=new TextDecoder().decode(body);
+ output.textContent=type.includes('msgpack')?'MessagePack · binary data':type.includes('json')?JSON.stringify(JSON.parse(text),null,2):text;
+ }catch(error){statusLine.textContent=error.message}};
+</script></html>"##

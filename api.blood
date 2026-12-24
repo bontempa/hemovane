@@ -1,7 +1,19 @@
 /// Read-only compatibility routes. Keep v0.1 dashboard units (including network rates).
 namespace hemovane
 
-const READINGS: str = "version quicklook mem uptime load sensors network fs containers cpu percpu memswap diskio gpu processcount processlist programlist connections alert folders ports amps ip system wifi raid smart irq now"
+const READINGS: str = "version quicklook mem uptime load sensors network fs containers cpu percpu memswap diskio gpu processcount processlist programlist connections alert folders ports amps ip system wifi raid smart irq now vms cloud npu mpp public_ip peers insight export core"
+
+priv fn api_name(raw: str) -> str {
+    if raw == "llm_reporter" { return "insight" }
+    if raw == "serverslist" { return "peers" }
+    raw.clone()
+}
+
+priv fn api_readings(s: Served) -> Vec<str> {
+    let names: Vec<str> = []
+    for name in words(READINGS) { if !s.history.skip.contains(name) { names.push(name.clone()) } }
+    names
+}
 
 priv fn prefixed(prefix: str, path: str) -> str {
     if prefix.is_empty() { return path.clone() }
@@ -9,9 +21,29 @@ priv fn prefixed(prefix: str, path: str) -> str {
 }
 
 /// Answers the routes a dashboard polls, using the field names those clients already read.
-priv fn reading(s: Served, name: str) -> Option<str> {
+priv fn reading(s: Served, raw: str) -> Option<str> {
+    let name = api_name(raw)
+    if s.history.skip.contains(name) { return .None }
     let r = s.report
     if name == "alert" { return .Some(api_alerts(r.alerts)) }
+    if name == "core" { return .Some("{\"log\":${r.cores.len()}}") }
+    if words("vms cloud npu mpp public_ip peers insight export").contains(name) {
+        let extras = std.json.Writer.new()
+        let e = r.extras
+        if name == "cloud" { write_cloud(mut extras, e.cloud); return .Some(extras.finish()) }
+        if name == "peers" { write_peers(mut extras, e.peers); return .Some(extras.finish()) }
+        if name == "public_ip" { write_public_ip(mut extras, e.public_ip); return .Some(extras.finish()) }
+        if name == "insight" { write_insight(mut extras, e.insight); return .Some(extras.finish()) }
+        extras.begin_object()
+        extras.field_str("_key", "name")
+        extras.key("data")
+        if name == "vms" { write_vms(mut extras, e.vms) }
+        if name == "npu" { write_npus(mut extras, e.npus) }
+        if name == "mpp" { write_video(mut extras, e.video) }
+        if name == "export" { write_outlets(mut extras, e.outlets) }
+        extras.end_object()
+        return .Some(extras.finish())
+    }
     let used = growth(r.memory.available, r.memory.total)
     let swapped = growth(r.memory.swap_free, r.memory.swap_total)
     let j = std.json.Writer.new()
@@ -76,8 +108,11 @@ priv fn reading(s: Served, name: str) -> Option<str> {
             j.field_u64("tracked_max", x.tracked_max)
         }
     } else if name == "ip" {
-        if r.kernel.machine.addresses.len() == 0 { return .None }
-        j.field_str("address", r.kernel.machine.addresses[0])
+        if r.kernel.machine.addresses.len() > 0 { j.field_str("address", r.kernel.machine.addresses[0]) }
+        if !s.history.skip.contains("public_ip") && r.extras.public_ip is .Some(ip) {
+            j.field_str("public_address", ip.address)
+            j.field_str("public_info_human", ip.place)
+        } else if r.kernel.machine.addresses.len() == 0 { return .None }
     } else if name == "system" {
         let x = r.kernel.machine
         j.field_str("hostname", s.host)

@@ -1,0 +1,173 @@
+namespace hemovane
+
+priv fn api_sample() -> Served {
+    let s = Served { report: wire_fixture(), host: "box", cpu_name: "cpu", interval: 5, prefix: "", now: 1800000000, started: 1799990000, mcp: true }
+    s.report.extras = Extras {
+        vms: .Some([Vm { name: "demo", engine: "libvirt", status: "running", cpu: .Some(42), cores: .Some(2), memory: .Some(12), memory_total: .Some(20), load: "1 2 3", release: "test" }])
+        cloud: .Some(Cloud { provider: "test", kind: "server", zone: "east", id: "123", name: "sample" })
+        npus: [Npu { name: "n", driver: "test", busy: .Some(1), milli: .Some(33001), memory_used: .Some(3), mhz: .Some(500) }]
+        video: [VideoEngine { name: "v", kind: "decode", busy: .Some(3), used: .Some(5), sessions: .Some(2) }]
+        public_ip: .Some(PublicIp { address: "192.0.2.1", place: "test" })
+        peers: [Peer { name: "sample", address: "192.0.2.2", found: true, memory: .Some(88), cpu: .Some(12) }]
+        insight: .Some(Insight { state: "ready", text: "test", status: "ok", model: "demo", at: 2, next_at: 9 })
+        outlets: [Outlet { name: "test\"\\\n", kind: "csv", state: "sent", at: 4, sent: 1 }]
+    }
+    remember(mut s.history, point_at(s.report, s.now))
+    s
+}
+
+test "remote reports preserve optional devices and remain compatible with 0.2" {
+    let s = api_sample()
+    let data = served_report(s)
+    let .Some(back) = from_json(data) else { assert false; return }
+    assert report_json(back, 100, false) == report_json(s.report, 100, false)
+    let root = std.json.Cursor.new(data)
+    assert root.field("limits")?.field("temperature")?.index(0)?.as_f64()? == 70.0
+    assert !root.field("features")?.field("ask_insight")?.as_bool()?
+    let old = report_json(s.report, 10, false)
+    let cut = old.find(",\"vms\":")?
+    let prior = old[0..cut].clone()
+    prior.push("}")
+    let .Some(before) = from_json(prior) else { assert false; return }
+    assert before.extras.cloud.is_none()
+    assert before.cpu == s.report.cpu
+}
+
+test "nine dashboard readings retain fields and units including rates in bytes per second" {
+    let s = api_sample()
+    s.report.memory.available = 3
+    s.report.memory.swap_free = 2
+    s.report.sensors[0].milli = 33700
+    let cases = [
+        ("version", "{\"version\":\"$VERSION\"}"),
+        ("quicklook", r#"{"cpu":0.4,"mem":50.0,"swap":75.0,"cpu_log_core":1,"cpu_name":"cpu"}"#),
+        ("mem", r#"{"total":6,"available":3,"used":3,"percent":50.0,"active":13,"inactive":14,"free":10,"buffers":11,"cached":12,"shared":15,"slab":16}"#),
+        ("uptime", r#"{"seconds":18}"#),
+        ("load", r#"{"min1":1.25,"min5":0.4,"min15":0.3,"cpucore":1}"#),
+        ("sensors", r#"{"data":[{"label":"name\"λ","value":34,"unit":"C","warning":0.046,"critical":0.047}]}"#),
+        ("network", r#"{"data":[{"interface_name":"name\"λ","bytes_recv":20,"bytes_sent":21,"bytes_recv_cumul":22,"bytes_sent_cumul":23,"is_up":false,"bytes_speed_rate_per_sec":3}]}"#),
+        ("fs", r#"{"data":[{"mnt_point":"path\"λ","fs_type":"kind\"λ","size":40,"used":41,"free":42,"percent":49.4}]}"#),
+        ("containers", r#"{"data":[{"name":"name\"λ","status":"status\"λ","image":["image\"λ"],"cpu_percent":6.6,"memory_usage":67,"id":"id\"λ","command":"","ports":"ports\"λ","memory_limit":73,"memory_percent":91.8,"started_at":1799999932}]}"#)
+    ]
+    for (name, expected) in cases {
+        let .Some(body) = reading(s, name) else { assert false; return }
+        assert body == expected
+    }
+}
+
+test "history aligns sparse items, decodes keys once and keeps summary columns in order" {
+    let s = api_sample()
+    s.now += 5
+    s.report.network = []
+    s.report.filesystems[0].read_only = false
+    remember(mut s.history, point_at(s.report, s.now))
+    let answer = api_route(s, new_request("GET", "/api/5/network/history?field=bytes_recv&item=name%22%CE%BB&nb=0", "", ""))
+    let obj = std.json.Cursor.new(answer.body)
+    let series = obj.field("series")?
+    assert series.get_field("bytes_sent")?.is_none()
+    let items = series.field("bytes_recv")?.field("name\"λ")?
+    assert items.index(0)?.as_f64()? == 20.0
+    assert items.index(1)?.kind()? == .Null
+    assert words(SUMMARY_KEYS).len() == 11
+    assert s.history.hour.rows[1].values[9] == 49.4
+    assert s.history.hour.rows[1].values[10] >= 0.0
+    for bad in ["%", "%0", "%00", "%ff", "%ca%", "%0d", "%zz"] { assert api_decode(bad).is_none() }
+    assert (api_decode("%252F") ?? "") == "%2F"
+    assert api_route(s, new_request("GET", "/api/5/network/history?nb=1&nb=2", "", "")).status == "400 Bad Request"
+}
+
+test "route examples use declared operations, reading names and valid JSON" {
+    let s = api_sample()
+    let schema = openapi_json(s)
+    let paths = std.json.Cursor.new(schema).field("paths")?
+    for row in ROUTE_BOOK.lines() {
+        let f = row.split("|")
+        let method = std.text.lower(f[0])
+        assert paths.field(f[1])?.field(method)?.field("x-example")?.as_str()? == f[2]
+        let q = new_request(f[0], f[2], "Content-Type: application/json\r\n", r#"{"jsonrpc":"2.0","method":"ping","id":1}"#)
+        if q.path == "/api/insight" || q.path == "/api/5/token" { continue }
+        let reply = if q.path == "/status" { api_status() }
+            else if q.path == "/healthz" { route(s, new_request("GET", "/health", "", "")) }
+            else if q.path == "/mcp" { mcp_route(s, q) }
+            else if q.path.starts_with("/api/process/") || q.path.starts_with("/api/5/processes/extended/") {
+                provide { Native, std.sys.SystemFs } { process_reply(s, q) }
+            } else { route(s, q) }
+        assert reply.status == "200 OK"
+        assert reply.kind.starts_with(f[3])
+        if f[3] == "application/json" {
+            let c = std.json.Cursor.new(reply.body)
+            c.skip_value()?
+            assert c.at_end()
+        }
+        if f[3] == "application/msgpack" { assert api_msgpack(reply.body).len() > 1 }
+    }
+    let spec = api_meta(s, "all", true)
+    for key in words(READINGS) { assert std.json.Cursor.new(spec).field(key)?.kind()? == .Object }
+}
+
+test "all per-item histories keep a bounded window and retain aligned timestamps" {
+    let s = api_sample()
+    s.report.filesystems[0].path = "/demo/disk"
+    let p = point_at(s.report, s.now)
+    for i in 1..270 {
+        p.at += 5
+        for item in mut p.items { item.point.at = p.at }
+        remember(mut s.history, p)
+    }
+    s.now = p.at
+    for name in words("fs diskio network sensors gpu containers percpu") {
+        let .Some(body) = filtered_history(s, name, HistoryFilter {}) else { assert false; return }
+        let top = std.json.Cursor.new(body)
+        assert top.field("timestamps")?.index(255)?.as_u64()? == s.now
+        assert top.field("timestamps")?.index(0)?.as_u64()? == s.now - 255 * 5
+        let field = words(history_fields(name))
+        assert top.field("series")?.field(field[0])?.kind()? == .Object
+    }
+    let sample = api_route(s, new_request("GET", "/api/5/fs/used/%2Fdemo%2Fdisk", "", ""))
+    assert std.json.Cursor.new(sample.body).field("used")?.as_u64()? == 41
+    let hist = api_route(s, new_request("GET", "/api/5/fs/history?item=%2Fdemo%2Fdisk&field=percent&nb=2", "", ""))
+    assert std.json.Cursor.new(hist.body).field("series")?.field("percent")?.field("/demo/disk")?.index(1)?.as_f64()? == 49.4
+}
+
+test "configuration projections never include command arguments, endpoint values or credentials" {
+    let s = api_sample()
+    s.rules.entries = [Entry { section: "server", key: "key_file", value: "private-file", line: 1 }, Entry { section: "peer", key: "url", value: "private-url", line: 2 }]
+    s.rules.hooks = [Hook { key: "cpu", args: ["private-hook"] }]
+    s.rules.thresholds = [Threshold { key: "fs.private-mount", limits: Limits { low: 42 } }]
+    s.token = [1]
+    for path in ["/api/5/config", "/api/5/args", "/api/5/all/limits"] {
+        let reply = api_route(s, new_request("GET", path, "", ""))
+        assert reply.status == "200 OK"
+        assert !reply.body.contains("private-")
+    }
+    let report = served_report(s)
+    assert !report.contains("private-")
+    assert std.json.Cursor.new(report).field("features")?.field("ask_insight")?.as_bool()?
+    let data = metrics(s.report)
+    assert data.contains("hemovane_export_batches_total{")
+    assert data.contains("hemovane_npu_busy_ratio{")
+    assert data.contains("hemovane_alerts{level=\"warning\"} 0")
+    assert !data.contains("command")
+}
+
+test "disabled readings and their aliases leave no entry in lists, summaries or history" {
+    let s = api_sample()
+    for alias in ["llm_reporter", "serverslist"] {
+        let other = api_route(s, new_request("GET", "/api/5/$alias", "", ""))
+        assert other.status == "200 OK"
+        assert other.body == (reading(s, api_name(alias)) ?? "")
+    }
+    assert (reading(s, "ip") ?? "").contains("public_info_human")
+    s.history.skip = ["public_ip", "insight", "peers", "network"]
+    for name in ["public_ip", "insight", "peers", "network", "serverslist", "llm_reporter"] {
+        assert api_route(s, new_request("GET", "/api/5/$name", "", "")).status == "404 Not Found"
+        assert !api_readings(s).contains(name)
+        assert mcp_resource(s, "hemovane://stats/$name").is_none()
+        for suffix in ["", "/info", "/limits"] {
+            let data = api_route(s, new_request("GET", "/api/5/all$suffix", "", ""))
+            assert std.json.Cursor.new(data.body).get_field(name)?.is_none()
+        }
+    }
+    assert api_route(s, new_request("GET", "/api/5/network/history", "", "")).status == "404 Not Found"
+    assert !(reading(s, "ip") ?? "").contains("public_address")
+}

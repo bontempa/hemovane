@@ -318,6 +318,171 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
         j.end_object()
     }
     j.end_array()
+    j.key("vms")
+    write_vms(mut j, r.extras.vms)
+    j.key("cloud")
+    write_cloud(mut j, r.extras.cloud)
+    j.key("npus")
+    write_npus(mut j, r.extras.npus)
+    j.key("video_engines")
+    write_video(mut j, r.extras.video)
+    j.key("public_ip")
+    write_public_ip(mut j, r.extras.public_ip)
+    j.key("peers")
+    write_peers(mut j, r.extras.peers)
+    j.key("insight")
+    write_insight(mut j, r.extras.insight)
+    j.key("exports")
+    write_outlets(mut j, r.extras.outlets)
     j.end_object()
     j.finish()
+}
+priv fn write_vms(mut j: std.json.Writer, val: Option<Vec<Vm>>) {
+    let .Some(rows) = val else { j.null(); return }
+    j.begin_array()
+    for x in rows {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_str("engine", x.engine)
+        j.field_str("status", x.status)
+        if x.cpu is .Some(v) { j.field_f64("cpu_percent", v.to_f64() / 10.0) } else { j.field_null("cpu_percent") }
+        if x.cores is .Some(v) { j.field_u64("cores", v) } else { j.field_null("cores") }
+        if x.memory is .Some(v) { j.field_u64("memory", v) } else { j.field_null("memory") }
+        if x.memory_total is .Some(v) { j.field_u64("memory_total", v) } else { j.field_null("memory_total") }
+        j.field_str("load", x.load)
+        j.field_str("release", x.release)
+        j.end_object()
+    }
+    j.end_array()
+}
+
+priv fn write_cloud(mut j: std.json.Writer, val: Option<Cloud>) {
+    let .Some(x) = val else { j.null(); return }
+    j.begin_object()
+    j.field_str("provider", x.provider)
+    j.field_str("kind", x.kind)
+    j.field_str("zone", x.zone)
+    j.field_str("id", x.id)
+    j.field_str("name", x.name)
+    j.end_object()
+}
+
+priv fn write_npus(mut j: std.json.Writer, val: Vec<Npu>) {
+    j.begin_array()
+    for x in val {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_str("driver", x.driver)
+        if x.busy is .Some(v) { j.field_f64("busy_percent", v.to_f64() / 10.0) } else { j.field_null("busy_percent") }
+        if x.mhz is .Some(v) { j.field_u64("mhz", v) } else { j.field_null("mhz") }
+        if x.mhz_max is .Some(v) { j.field_u64("mhz_max", v) } else { j.field_null("mhz_max") }
+        if x.memory_used is .Some(v) { j.field_u64("memory_used", v) } else { j.field_null("memory_used") }
+        if x.memory_total is .Some(v) { j.field_u64("memory_total", v) } else { j.field_null("memory_total") }
+        if x.milli is .Some(v) { j.field_f64("celsius", v.to_f64() / 1000.0) } else { j.field_null("celsius") }
+        j.end_object()
+    }
+    j.end_array()
+}
+
+priv fn write_video(mut j: std.json.Writer, val: Vec<VideoEngine>) {
+    j.begin_array()
+    for x in val {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_str("kind", x.kind)
+        if x.busy is .Some(v) { j.field_f64("busy_percent", v.to_f64() / 10.0) } else { j.field_null("busy_percent") }
+        if x.used is .Some(v) { j.field_f64("used_percent", v.to_f64() / 10.0) } else { j.field_null("used_percent") }
+        if x.sessions is .Some(v) { j.field_u64("sessions", v) } else { j.field_null("sessions") }
+        j.end_object()
+    }
+    j.end_array()
+}
+
+priv fn write_public_ip(mut j: std.json.Writer, val: Option<PublicIp>) {
+    let .Some(x) = val else { j.null(); return }
+    j.begin_object()
+    j.field_str("address", x.address)
+    j.field_str("place", x.place)
+    j.end_object()
+}
+
+priv fn write_peers(mut j: std.json.Writer, val: Vec<Peer>) {
+    j.begin_array()
+    for x in val {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_str("address", x.address)
+        j.field_str("state", x.state)
+        if x.cpu is .Some(v) { j.field_f64("cpu_percent", v.to_f64() / 10.0) } else { j.field_null("cpu_percent") }
+        if x.memory is .Some(v) { j.field_f64("memory_percent", v.to_f64() / 10.0) } else { j.field_null("memory_percent") }
+        j.field_str("load", x.load)
+        j.field_u64("alerts", x.alerts)
+        j.field_str("version", x.version)
+        j.field_bool("found", x.found)
+        j.end_object()
+    }
+    j.end_array()
+}
+
+priv fn write_insight(mut j: std.json.Writer, val: Option<Insight>) {
+    let .Some(x) = val else { j.null(); return }
+    j.begin_object()
+    j.field_str("state", x.state)
+    j.field_str("status", x.status)
+    j.field_str("text", x.text)
+    j.field_u64("at", x.at)
+    j.field_str("model", x.model)
+    j.field_str("error", x.error)
+    j.field_u64("next_at", x.next_at)
+    j.end_object()
+}
+
+priv fn write_outlets(mut j: std.json.Writer, val: Vec<Outlet>) {
+    j.begin_array()
+    for x in val {
+        j.begin_object()
+        j.field_str("name", x.name)
+        j.field_str("kind", x.kind)
+        j.field_str("state", x.state)
+        j.field_u64("sent", x.sent)
+        j.field_u64("at", x.at)
+        j.field_str("error", x.error)
+        j.end_object()
+    }
+    j.end_array()
+}
+
+priv fn insight_json(x: Insight) -> str {
+    let j = std.json.Writer.new()
+    write_insight(mut j, .Some(x.clone()))
+    j.finish()
+}
+
+/// Add service metadata here, not to reports printed without a server.
+priv fn served_report(s: Served) -> str {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_str("host", s.host)
+    j.field_str("cpu_name", s.cpu_name)
+    j.field_u64("interval_seconds", s.interval)
+    j.field_str("version", VERSION)
+    j.field_u64("started", s.started)
+    j.key("features")
+    j.begin_object()
+    let ask = if s.report.extras.insight is .Some(x) { x.open || !s.token.is_empty() } else { false }
+    j.field_bool("insight", s.report.extras.insight.is_some() || has_section(s.rules, "ai"))
+    j.field_bool("ask_insight", ask)
+    j.field_bool("docs", true)
+    j.field_bool("process_details", true)
+    j.field_bool("mcp", s.mcp)
+    j.end_object()
+    j.key("limits")
+    write_limits(mut j, s.rules, "")
+    j.end_object()
+    let meta = j.finish()
+    let out = meta[0..meta.len() - 1].clone()
+    out.push(",")
+    let body = report_json(s.report, 100000, s.reveal)
+    out.push(body[1..])
+    out
 }
