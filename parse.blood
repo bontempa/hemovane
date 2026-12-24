@@ -8,15 +8,6 @@ pub struct CpuTimes {
     pub total: u64
 }
 
-/// Memory figures in bytes.
-@derive(Copy, Eq)
-pub struct Memory {
-    pub total: u64 = 0
-    pub available: u64 = 0
-    pub swap_total: u64 = 0
-    pub swap_free: u64 = 0
-}
-
 /// Two running byte counters for a named device.
 pub struct Counter {
     pub name: str
@@ -31,17 +22,6 @@ pub struct Mount {
     pub kind: str
     /// False when an earlier line already mounted the same device somewhere else.
     pub first: bool
-}
-
-/// What `/proc/PID/stat` says about a process.
-pub struct ProcStat {
-    pub pid: u64
-    pub name: str
-    pub state: str
-    pub ticks: u64
-    pub threads: u64
-    pub started: u64
-    pub rss_pages: u64
 }
 
 /// Splits on runs of spaces and tabs, dropping empty pieces.
@@ -142,26 +122,6 @@ priv fn parse_mounts(text: str) -> Vec<Mount> {
         }
     }
     out
-}
-
-/// `/proc/PID/stat`. The name sits in parentheses and may itself hold spaces and parentheses,
-/// so the last `)` ends it.
-priv fn parse_process(text: str) -> Option<ProcStat> {
-    let open = text.find("(") ?? 0
-    let close = std.text.rfind(text, ")") ?? 0
-    if open == 0 || close <= open { return .None }
-    let pid = std.num.parse_u64(text[0..open].trim()) ?? 0
-    let f = words(text[close + 1..].trim())
-    if pid == 0 || f.len() < 22 { return .None }
-    .Some(ProcStat {
-        pid: pid
-        name: text[open + 1..close].clone()
-        state: f[0].clone()
-        ticks: number_at(f, 11) + number_at(f, 12)
-        threads: number_at(f, 17)
-        started: number_at(f, 19)
-        rss_pages: number_at(f, 21)
-    })
 }
 
 /// The processor's marketing name from `/proc/cpuinfo`, or an empty string.

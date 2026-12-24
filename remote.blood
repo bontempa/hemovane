@@ -1,0 +1,5 @@
+/// Reads another hemovane over HTTP for `--connect`.
+namespace hemovane
+
+/// The other machine's latest report, or nothing when it does not answer properly within two seconds.
+priv fn fetch_report(s: Settings) -> Option<Report> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } { .None }

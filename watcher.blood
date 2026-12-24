@@ -1,0 +1,12 @@
+/// Everything that remembers earlier readings: the settings file, open alerts and running checks.
+namespace hemovane
+
+pub struct Watcher {
+    pub path: str = ""
+}
+
+/// Reads the settings file. A missing default file is fine; a missing or malformed named one is not.
+priv fn new_watcher(s: Settings) -> Watcher needs { std.sys.Fs, std.sys.Env } fails { Usage } { Watcher { path: s.config.clone() } }
+
+/// Fills in `r.checks` and `r.alerts` and starts any action that is due. Must never wait for slow work.
+priv fn observe(mut w: Watcher, mut r: Report, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns } {}

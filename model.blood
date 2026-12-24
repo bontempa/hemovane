@@ -1,0 +1,345 @@
+/// Every shape that crosses between reading the machine, working out rates and showing them.
+/// Shares are tenths of a percent, sizes are bytes, rates are per second.
+namespace hemovane
+
+/// Which column orders the process table.
+@derive(Copy, Eq)
+pub enum Order {
+    Cpu
+    Memory
+    Pid
+    Name
+    User
+    Time
+    Io
+}
+
+/// What the command line asked for.
+pub struct Settings {
+    pub once: bool = false
+    pub json: bool = false
+    pub help: bool = false
+    pub version: bool = false
+    pub interval: u64 = 2
+    pub top: u64 = 15
+    pub order: Order = Order.Cpu
+    pub serve: bool = false
+    pub bind: str = "127.0.0.1"
+    pub port: u64 = 61209
+    /// Put before mount paths on the dashboard routes.
+    pub prefix: str = ""
+    /// Settings file; empty means the usual places.
+    pub config: str = ""
+    /// File holding `name:password` for the web server; empty means no password.
+    pub password_file: str = ""
+    /// Serve full command lines even without a password.
+    pub show_commands: bool = false
+    /// Address of another hemovane to watch instead of this machine.
+    pub connect: str = ""
+    /// File that gains one line per reading: `.csv`, otherwise JSON lines.
+    pub export: str = ""
+}
+
+/// Memory figures in bytes.
+@derive(Copy, Eq)
+pub struct Memory {
+    pub total: u64 = 0
+    pub available: u64 = 0
+    pub swap_total: u64 = 0
+    pub swap_free: u64 = 0
+    pub free: u64 = 0
+    pub buffers: u64 = 0
+    pub cached: u64 = 0
+    pub active: u64 = 0
+    pub inactive: u64 = 0
+    pub shared: u64 = 0
+    pub slab: u64 = 0
+}
+
+/// Where CPU time went, and how often the kernel was interrupted.
+pub struct CpuParts {
+    pub user: u64 = 0
+    pub system: u64 = 0
+    pub nice: u64 = 0
+    pub iowait: u64 = 0
+    pub irq: u64 = 0
+    pub steal: u64 = 0
+    pub guest: u64 = 0
+    pub switches: u64 = 0
+    pub interrupts: u64 = 0
+    pub soft_interrupts: u64 = 0
+}
+
+/// One network interface or disk. `input` is received or read, `output` sent or written.
+pub struct Flow {
+    pub name: str
+    pub input: u64
+    pub output: u64
+    /// Running totals since the device appeared.
+    pub input_total: u64 = 0
+    pub output_total: u64 = 0
+    /// Interfaces only. Speed is in bits per second, zero when unknown.
+    pub up: bool = true
+    pub speed: u64 = 0
+    pub errors_in: u64 = 0
+    pub errors_out: u64 = 0
+    /// Disks only: operations per second, and mean wait in microseconds.
+    pub reads: u64 = 0
+    pub writes: u64 = 0
+    pub read_wait: u64 = 0
+    pub write_wait: u64 = 0
+}
+
+/// Socket counts. Tracked figures are zero when the firewall does not track connections.
+@derive(Copy)
+pub struct Connections {
+    pub listening: u64 = 0
+    pub opening: u64 = 0
+    pub established: u64 = 0
+    pub closing: u64 = 0
+    pub udp: u64 = 0
+    pub tracked: u64 = 0
+    pub tracked_max: u64 = 0
+}
+
+/// One wireless interface. `weakness` is the signal in dBm without its minus sign.
+pub struct Wireless {
+    pub name: str
+    pub weakness: u64
+}
+
+/// One interrupt source and its rate.
+pub struct Interrupt {
+    pub name: str
+    pub rate: u64
+}
+
+/// Share of the last ten seconds in which some task waited for each resource.
+@derive(Copy)
+pub struct Pressure {
+    pub cpu: u64 = 0
+    pub memory: u64 = 0
+    pub io: u64 = 0
+}
+
+/// Facts that do not change while the machine runs, apart from its addresses.
+pub struct Machine {
+    pub host: str = ""
+    pub os: str = ""
+    pub kernel: str = ""
+    pub arch: str = ""
+    pub cpu_name: str = ""
+    pub addresses: Vec<str> = []
+}
+
+/// Readings that come from the kernel's general counters.
+pub struct Kernel {
+    pub parts: CpuParts = CpuParts {}
+    pub swap_in: u64 = 0
+    pub swap_out: u64 = 0
+    pub connections: Connections = Connections {}
+    pub wireless: Vec<Wireless> = []
+    pub interrupts: Vec<Interrupt> = []
+    pub pressure: Pressure = Pressure {}
+    pub machine: Machine = Machine {}
+}
+
+/// How full one filesystem is, in bytes.
+pub struct Filesystem {
+    pub path: str
+    pub kind: str
+    pub first: bool
+    pub total: u64
+    pub used: u64
+    pub available: u64
+    pub read_only: bool = false
+}
+
+/// One temperature sensor, in thousandths of a degree Celsius. Limits are zero when unknown.
+pub struct Sensor {
+    pub name: str
+    pub milli: u64
+    pub high: u64 = 0
+    pub critical: u64 = 0
+}
+
+pub struct Fan {
+    pub name: str
+    pub rpm: u64
+}
+
+pub struct Battery {
+    pub name: str
+    pub charge: u64
+    pub charging: bool
+}
+
+/// One graphics processor. Nothing means the driver does not say, or not to this user.
+pub struct Gpu {
+    pub name: str
+    pub driver: str
+    pub busy: Option<u64> = .None
+    pub memory_used: Option<u64> = .None
+    pub memory_total: Option<u64> = .None
+    pub mhz: Option<u64> = .None
+    pub mhz_max: Option<u64> = .None
+    pub milli: Option<u64> = .None
+}
+
+/// One software RAID array. `rebuilt` is set while it resyncs.
+pub struct Raid {
+    pub name: str
+    pub level: str
+    pub running: bool
+    pub present: u64
+    pub expected: u64
+    pub rebuilt: Option<u64> = .None
+}
+
+/// One drive's own health report.
+pub struct Drive {
+    pub name: str
+    pub model: str
+    pub healthy: Option<bool> = .None
+    pub celsius: Option<u64> = .None
+    pub hours: Option<u64> = .None
+    pub reallocated: Option<u64> = .None
+    pub pending: Option<u64> = .None
+}
+
+/// Readings about physical parts, apart from temperatures.
+pub struct Hardware {
+    pub fans: Vec<Fan> = []
+    pub batteries: Vec<Battery> = []
+    pub gpus: Vec<Gpu> = []
+    pub raids: Vec<Raid> = []
+    /// Nothing when drive health could not be read, which usually needs root.
+    pub drives: Option<Vec<Drive>> = .None
+}
+
+/// A process row. `cpu` is a share of one core.
+pub struct Task {
+    pub pid: u64
+    pub name: str
+    pub state: str
+    pub cpu: u64
+    pub memory: u64
+    pub threads: u64
+    pub user: str = ""
+    /// The full command line. It can hold secrets: see `Settings.show_commands`.
+    pub command: str = ""
+    pub nice: i64 = 0
+    pub core: u64 = 0
+    pub virtual_memory: u64 = 0
+    /// CPU time used so far, in seconds.
+    pub seconds: u64 = 0
+    /// Disk rates; nothing for other users' processes unless hemovane runs as root.
+    pub read: Option<u64> = .None
+    pub write: Option<u64> = .None
+}
+
+/// How many processes are in each state.
+@derive(Copy)
+pub struct TaskCounts {
+    pub running: u64 = 0
+    pub sleeping: u64 = 0
+    pub other: u64 = 0
+    pub threads: u64 = 0
+}
+
+/// A container row. `cpu` is a share of one core, as for a process. Limits are zero when unset.
+pub struct Crate {
+    pub name: str
+    pub image: str
+    pub status: str
+    pub cpu: u64
+    pub memory: u64
+    pub age: u64
+    pub id: str = ""
+    pub engine: str = "docker"
+    pub command: str = ""
+    pub ports: str = ""
+    pub memory_limit: u64 = 0
+    pub cpu_limit: u64 = 0
+    pub received: u64 = 0
+    pub sent: u64 = 0
+    pub read: u64 = 0
+    pub written: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Level {
+    Fine
+    Careful
+    Warning
+    Critical
+}
+
+/// Something that crossed a limit. `ended` is nothing while it lasts. Times are Unix seconds.
+pub struct Alert {
+    /// Such as `cpu.iowait` or `fs./home`.
+    pub subject: str
+    pub level: Level
+    pub value: str
+    pub began: u64
+    pub ended: Option<u64> = .None
+    /// The busiest processes when it began.
+    pub culprits: Vec<str> = []
+}
+
+/// A folder the settings file asks to measure.
+pub struct Folder {
+    pub path: str
+    /// Nothing when it cannot be read.
+    pub size: Option<u64> = .None
+    pub level: Level = Level.Fine
+}
+
+/// A port or web address the settings file asks to try.
+pub struct Probe {
+    pub name: str
+    /// Milliseconds to answer; nothing when it did not.
+    pub millis: Option<u64> = .None
+    pub note: str = ""
+    pub level: Level = Level.Fine
+}
+
+/// A group of processes the settings file asks to watch.
+pub struct Watch {
+    pub name: str
+    pub count: u64 = 0
+    pub cpu: u64 = 0
+    pub memory: u64 = 0
+    pub note: str = ""
+    pub level: Level = Level.Fine
+}
+
+/// What the settings file asks for beyond the machine's own readings.
+pub struct Checks {
+    pub folders: Vec<Folder> = []
+    pub probes: Vec<Probe> = []
+    pub watches: Vec<Watch> = []
+}
+
+/// One finished reading.
+pub struct Report {
+    pub cpu: u64
+    pub cores: Vec<u64>
+    pub memory: Memory
+    pub load: str
+    pub uptime: u64
+    pub network: Vec<Flow>
+    pub disks: Vec<Flow>
+    pub filesystems: Vec<Filesystem>
+    pub sensors: Vec<Sensor>
+    pub task_count: u64
+    pub tasks: Vec<Task>
+    /// Nothing when no container engine could be asked.
+    pub containers: Option<Vec<Crate>>
+    pub counts: TaskCounts = TaskCounts {}
+    pub kernel: Kernel = Kernel {}
+    pub hardware: Hardware = Hardware {}
+    pub checks: Checks = Checks {}
+    /// Open alerts first, then the latest closed ones.
+    pub alerts: Vec<Alert> = []
+}

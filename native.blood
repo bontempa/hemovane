@@ -1,0 +1,9 @@
+/// What only libc can answer or do.
+namespace hemovane
+
+/// Facts only libc can answer; see `native/host.c`.
+pub extern service Native {
+    fn page_size() -> u64 = "hemovane_page_size";
+    fn clock_ticks() -> u64 = "hemovane_clock_ticks";
+    fn fs_usage(path: [u8], mut out: [u64]) -> i32 = "hemovane_fs_usage";
+}

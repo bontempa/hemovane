@@ -1,0 +1,85 @@
+/// Processes: reading them, working out their rates and ordering them.
+namespace hemovane
+
+/// What `/proc/PID/stat` says about a process.
+pub struct ProcStat {
+    pub pid: u64
+    pub name: str
+    pub state: str
+    pub ticks: u64
+    pub threads: u64
+    pub started: u64
+    pub rss_pages: u64
+}
+
+/// `/proc/PID/stat`. The name sits in parentheses and may itself hold spaces and parentheses,
+/// so the last `)` ends it.
+priv fn parse_process(text: str) -> Option<ProcStat> {
+    let open = text.find("(") ?? 0
+    let close = std.text.rfind(text, ")") ?? 0
+    if open == 0 || close <= open { return .None }
+    let pid = std.num.parse_u64(text[0..open].trim()) ?? 0
+    let f = words(text[close + 1..].trim())
+    if pid == 0 || f.len() < 22 { return .None }
+    .Some(ProcStat {
+        pid: pid
+        name: text[open + 1..close].clone()
+        state: f[0].clone()
+        ticks: number_at(f, 11) + number_at(f, 12)
+        threads: number_at(f, 17)
+        started: number_at(f, 19)
+        rss_pages: number_at(f, 21)
+    })
+}
+
+priv fn read_processes() -> Vec<ProcStat> needs { std.sys.Fs } {
+    let out: Vec<ProcStat> = []
+    for name in names_in("/proc") {
+        if is_number(name) {
+            if parse_process(slurp("/proc/$name/stat")) is .Some(p) { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+/// Process rows. A pid counts as the same process only if its start time matches, so a reused
+/// pid never inherits another process's CPU time.
+priv fn tasks(before: Vec<ProcStat>, after: Vec<ProcStat>, elapsed_ns: u64, page: u64, hz: u64) -> Vec<Task> {
+    let earlier: Map<u64, (u64, u64)> = Map.new()
+    for b in before { earlier.insert(b.pid, (b.started, b.ticks)) }
+    let out: Vec<Task> = []
+    for a in after {
+        let old = earlier.lookup(a.pid) ?? (a.started, a.ticks)
+        let spent = if old.0 == a.started { growth(old.1, a.ticks) } else { 0 }
+        out.push(Task {
+            pid: a.pid
+            name: a.name.clone()
+            state: a.state.clone()
+            cpu: per_second(spent * 1000, elapsed_ns) / std.num.max(hz, 1)
+            memory: a.rss_pages * page
+            threads: a.threads
+        })
+    }
+    out
+}
+
+priv fn task_io(t: Task) -> u64 { (t.read ?? 0) + (t.write ?? 0) }
+
+/// Orders busiest or largest first; ties fall back to the lower pid so rows do not jump around.
+priv fn sort_tasks(mut rows: Vec<Task>, order: Order) {
+    rows.sort_by { a, b =>
+        let first = match order {
+            .Cpu => b.cpu.cmp(a.cpu)
+            .Memory => b.memory.cmp(a.memory)
+            .Pid => a.pid.cmp(b.pid)
+            .Name => a.name.cmp(b.name)
+            .User => a.user.cmp(b.user)
+            .Time => b.seconds.cmp(a.seconds)
+            .Io => task_io(b).cmp(task_io(a))
+        }
+        if first is .Equal { a.pid.cmp(b.pid) } else { first }
+    }
+}
+
+/// How many processes are in each state.
+priv fn count_tasks(rows: Vec<ProcStat>) -> TaskCounts { TaskCounts {} }

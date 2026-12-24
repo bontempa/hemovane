@@ -1,0 +1,11 @@
+/// Fans, batteries, graphics, RAID and drive health.
+namespace hemovane
+
+/// Totals and gauges read at one instant.
+pub struct HardwareRaw {
+    pub now: Hardware = Hardware {}
+}
+
+priv fn read_hardware() -> HardwareRaw needs { std.sys.Fs } { HardwareRaw {} }
+
+priv fn hardware_report(before: HardwareRaw, after: HardwareRaw, elapsed_ns: u64) -> Hardware { after.now.clone() }

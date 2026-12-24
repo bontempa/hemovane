@@ -110,3 +110,27 @@ priv fn read_containers(hz: u64) -> Option<Vec<Container>> needs { std.sys.Fs, s
     }
     .Some(list)
 }
+
+/// Container rows, busiest first. One that restarted has a smaller total and reads as idle once.
+priv fn crates(before: Vec<Container>, after: Vec<Container>, elapsed_ns: u64, uptime: u64) -> Vec<Crate> {
+    let earlier: Map<str, u64> = Map.new()
+    for b in before { earlier.insert(b.id.clone(), b.cpu_usec) }
+    let out: Vec<Crate> = []
+    for a in after {
+        let old = earlier.lookup(a.id) ?? a.cpu_usec
+        out.push(Crate {
+            name: a.name.clone()
+            image: a.image.clone()
+            status: a.status.clone()
+            // microseconds of work per second, in tenths of a percent
+            cpu: per_second(growth(old, a.cpu_usec), elapsed_ns) / 1000
+            memory: a.memory
+            age: growth(a.started, uptime)
+        })
+    }
+    out.sort_by { a, b =>
+        let first = b.cpu.cmp(a.cpu)
+        if first is .Equal { b.memory.cmp(a.memory) } else { first }
+    }
+    out
+}

@@ -1,0 +1,13 @@
+/// The kernel's general counters: CPU split, swap traffic, sockets, interrupts, pressure, identity.
+namespace hemovane
+
+/// Running totals and gauges read at one instant.
+pub struct KernelRaw {
+    pub machine: Machine = Machine {}
+}
+
+priv fn read_kernel() -> KernelRaw needs { std.sys.Fs, std.sys.Net, std.sys.Env } { KernelRaw {} }
+
+priv fn kernel_report(before: KernelRaw, after: KernelRaw, elapsed_ns: u64) -> Kernel {
+    Kernel { machine: after.machine.clone() }
+}

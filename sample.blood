@@ -1,29 +1,6 @@
 /// Reads one snapshot of the machine through `std.sys.Fs` and the small C shim.
 namespace hemovane
 
-/// Facts only libc can answer; see `native/host.c`.
-pub extern service Native {
-    fn page_size() -> u64 = "hemovane_page_size";
-    fn clock_ticks() -> u64 = "hemovane_clock_ticks";
-    fn fs_usage(path: [u8], mut out: [u64]) -> i32 = "hemovane_fs_usage";
-}
-
-/// How full one filesystem is, in bytes.
-pub struct Filesystem {
-    pub path: str
-    pub kind: str
-    pub first: bool
-    pub total: u64
-    pub used: u64
-    pub available: u64
-}
-
-/// One temperature sensor, in thousandths of a degree Celsius.
-pub struct Sensor {
-    pub name: str
-    pub milli: u64
-}
-
 /// Everything read from the machine at one instant. Counters are running totals.
 pub struct Snapshot {
     pub at_ns: u64
@@ -38,6 +15,8 @@ pub struct Snapshot {
     pub processes: Vec<ProcStat>
     /// Nothing when Docker could not be asked.
     pub containers: Option<Vec<Container>>
+    pub kernel: KernelRaw = KernelRaw {}
+    pub hardware: HardwareRaw = HardwareRaw {}
 }
 
 /// A file's text, or nothing when it is unreadable: processes and devices come and go mid-read.
@@ -100,16 +79,6 @@ priv fn read_sensors() -> Vec<Sensor> needs { std.sys.Fs } {
     out
 }
 
-priv fn read_processes() -> Vec<ProcStat> needs { std.sys.Fs } {
-    let out: Vec<ProcStat> = []
-    for name in names_in("/proc") {
-        if is_number(name) {
-            if parse_process(slurp("/proc/$name/stat")) is .Some(p) { out.push(p.clone()) }
-        }
-    }
-    out
-}
-
 priv fn read_filesystems() -> Vec<Filesystem> needs { std.sys.Fs, Native } {
     let out: Vec<Filesystem> = []
     for m in parse_mounts(slurp("/proc/mounts")) {
@@ -129,7 +98,7 @@ priv fn read_filesystems() -> Vec<Filesystem> needs { std.sys.Fs, Native } {
 }
 
 /// Reads the whole machine once.
-priv fn take_snapshot() -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, Native } {
+priv fn take_snapshot() -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Env, Native } {
     let containers = read_containers(Native.clock_ticks())
     let load = words(slurp("/proc/loadavg"))
     let load_text = ""
@@ -151,5 +120,7 @@ priv fn take_snapshot() -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.U
         sensors: read_sensors()
         processes: read_processes()
         containers: containers
+        kernel: read_kernel()
+        hardware: read_hardware()
     }
 }

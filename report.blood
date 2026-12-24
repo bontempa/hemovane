@@ -1,57 +1,6 @@
 /// Turns two snapshots into the rates a person wants to read.
 namespace hemovane
 
-/// Which column orders the process table.
-@derive(Copy, Eq)
-pub enum Order {
-    Cpu
-    Memory
-    Pid
-}
-
-/// Bytes per second in each direction for one device.
-pub struct Flow {
-    pub name: str
-    pub input: u64
-    pub output: u64
-}
-
-/// A process row. `cpu` is in tenths of a percent of one core.
-pub struct Task {
-    pub pid: u64
-    pub name: str
-    pub state: str
-    pub cpu: u64
-    pub memory: u64
-    pub threads: u64
-}
-
-/// A container row. `cpu` is in tenths of a percent of one core, as for a process.
-pub struct Crate {
-    pub name: str
-    pub image: str
-    pub status: str
-    pub cpu: u64
-    pub memory: u64
-    pub age: u64
-}
-
-/// One finished reading. Percentages are in tenths, sizes in bytes.
-pub struct Report {
-    pub cpu: u64
-    pub cores: Vec<u64>
-    pub memory: Memory
-    pub load: str
-    pub uptime: u64
-    pub network: Vec<Flow>
-    pub disks: Vec<Flow>
-    pub filesystems: Vec<Filesystem>
-    pub sensors: Vec<Sensor>
-    pub task_count: u64
-    pub tasks: Vec<Task>
-    pub containers: Option<Vec<Crate>>
-}
-
 /// `part` of `whole` in tenths of a percent, never above 100.0%.
 priv fn share(part: u64, whole: u64) -> u64 {
     if whole == 0 { return 0 }
@@ -89,63 +38,6 @@ priv fn flows(before: Vec<Counter>, after: Vec<Counter>, elapsed_ns: u64) -> Vec
     out
 }
 
-/// Process rows. A pid counts as the same process only if its start time matches, so a reused
-/// pid never inherits another process's CPU time.
-priv fn tasks(before: Vec<ProcStat>, after: Vec<ProcStat>, elapsed_ns: u64, page: u64, hz: u64) -> Vec<Task> {
-    let earlier: Map<u64, (u64, u64)> = Map.new()
-    for b in before { earlier.insert(b.pid, (b.started, b.ticks)) }
-    let out: Vec<Task> = []
-    for a in after {
-        let old = earlier.lookup(a.pid) ?? (a.started, a.ticks)
-        let spent = if old.0 == a.started { growth(old.1, a.ticks) } else { 0 }
-        out.push(Task {
-            pid: a.pid
-            name: a.name.clone()
-            state: a.state.clone()
-            cpu: per_second(spent * 1000, elapsed_ns) / std.num.max(hz, 1)
-            memory: a.rss_pages * page
-            threads: a.threads
-        })
-    }
-    out
-}
-
-/// Container rows, busiest first. One that restarted has a smaller total and reads as idle once.
-priv fn crates(before: Vec<Container>, after: Vec<Container>, elapsed_ns: u64, uptime: u64) -> Vec<Crate> {
-    let earlier: Map<str, u64> = Map.new()
-    for b in before { earlier.insert(b.id.clone(), b.cpu_usec) }
-    let out: Vec<Crate> = []
-    for a in after {
-        let old = earlier.lookup(a.id) ?? a.cpu_usec
-        out.push(Crate {
-            name: a.name.clone()
-            image: a.image.clone()
-            status: a.status.clone()
-            // microseconds of work per second, in tenths of a percent
-            cpu: per_second(growth(old, a.cpu_usec), elapsed_ns) / 1000
-            memory: a.memory
-            age: growth(a.started, uptime)
-        })
-    }
-    out.sort_by { a, b =>
-        let first = b.cpu.cmp(a.cpu)
-        if first is .Equal { b.memory.cmp(a.memory) } else { first }
-    }
-    out
-}
-
-/// Orders busiest or largest first; ties fall back to the lower pid so rows do not jump around.
-priv fn sort_tasks(mut rows: Vec<Task>, order: Order) {
-    rows.sort_by { a, b =>
-        let first = match order {
-            .Cpu => b.cpu.cmp(a.cpu)
-            .Memory => b.memory.cmp(a.memory)
-            .Pid => a.pid.cmp(b.pid)
-        }
-        if first is .Equal { a.pid.cmp(b.pid) } else { first }
-    }
-}
-
 /// Compares two snapshots.
 priv fn compare(before: Snapshot, after: Snapshot, page: u64, hz: u64, order: Order) -> Report {
     let elapsed = growth(before.at_ns, after.at_ns)
@@ -175,5 +67,8 @@ priv fn compare(before: Snapshot, after: Snapshot, page: u64, hz: u64, order: Or
         task_count: rows.len()
         tasks: rows
         containers: now_running
+        counts: count_tasks(after.processes)
+        kernel: kernel_report(before.kernel, after.kernel, elapsed)
+        hardware: hardware_report(before.hardware, after.hardware, elapsed)
     }
 }

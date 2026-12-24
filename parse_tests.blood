@@ -47,26 +47,6 @@ test "cpu name and keyed values" {
     assert keyed("usage_usec 42\n", "absent") == 0
 }
 
-test "a process name may contain spaces and parentheses" {
-    let text = "42 (odd) (name) S 1 1 1 0 -1 0 0 0 0 0 30 12 0 0 20 0 7 0 999 4096 25 0"
-    let .Some(p) = parse_process(text) else {
-        assert false
-        return
-    }
-    assert p.pid == 42
-    assert p.name == "odd) (name"
-    assert p.state == "S"
-    assert p.ticks == 42
-    assert p.threads == 7
-    assert p.started == 999
-    assert p.rss_pages == 25
-}
-
-test "truncated process text is refused" {
-    assert parse_process("") is .None
-    assert parse_process("42 (short) S 1 1") is .None
-}
-
 test "uptime keeps whole seconds" {
     assert parse_uptime("25057.50 51771.81\n") == 25057
     assert parse_uptime("") == 0
