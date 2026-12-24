@@ -44,6 +44,7 @@ section,.notice,#overview:not(:empty),#history:not([hidden]),#breakdown:not([hid
 .tablebox{overflow:auto;max-height: min(65vh,660px);margin:9px -4px 0;padding:0 4px 4px;scroll-padding-top:52px}
 table{width:100%;border-spacing:0;font-size:13px}th,td{padding:9px 10px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--line)}tr:last-child td{border:0}
 th{position:sticky;top:0;color:var(--dim);background:var(--card);font-weight:550;z-index:1}th:first-child,td:first-child,.left{text-align:left}td.left,td:first-child{white-space:normal;min-width:8em;max-width:24em;unicode-bidi:plaintext}
+#read-containers td:not(:last-child){white-space:nowrap;max-width:none}
 th:first-child,td:first-child{padding-left:3px}th:last-child,td:last-child{padding-right:3px}td:first-child{font-weight:550}
 .tablebox:not(.counts) :is(th,td):first-child{position:sticky;left:0;background:var(--card);max-width:min(33vw,20em);z-index:1}
 .tablebox:not(.counts) th:first-child{z-index:2}.tablebox:not(.counts) tr:hover td:first-child{background:var(--wash)}
@@ -128,7 +129,7 @@ $('breakdown').ontoggle=save;
 function overview(r){
  const m=r.memory||{},c=r.cpu_parts||{},cores=r.core_percent||[],p=r.pressure||{},machine=r.machine||{};
  text($('host'),machine.host||r.host||'');text($('up'),known(r.uptime_seconds)?'Up '+age(r.uptime_seconds):'');
- text($('identity'),[machine.os,machine.kernel,machine.arch,machine.cpu_name||r.cpu_name,...(machine.addresses||[])].filter(Boolean).join('  ·  '));
+ text($('identity'),[machine.os,machine.kernel,machine.arch,machine.cpu_name||r.cpu_name,...(machine.addresses||[]).filter(a=>!/^fe80:/i.test(a))].filter(Boolean).join('  ·  '));
  const tiles=[],parts=[],coreScroll=$('parts').querySelector('.cores')?.scrollTop;
  function tile(title,value,percent,entries){
   const t=node('div',null,'tile'),notes=node('div',null,'facts');facts(notes,entries);
@@ -295,7 +296,7 @@ function readings(r){
  for(const [key,label] of Object.entries({containers:'the container engine',drives:'drive health',network:'network interfaces',disks:'disk activity',filesystems:'storage',processes:'processes',sensors:'temperatures',pressure:'resource pressure',memory:'memory',connections:'connections',interrupts:'interrupts',wireless:'Wi-Fi',fans:'fan speeds',batteries:'batteries',gpus:'graphics',raids:'RAID',folders:'folders',probes:'probes',watches:'watches',cpu_parts:'CPU time',machine:'machine details',alerts:'alerts'}))if(r[key]===null)problems.push(label);
  text($('sources'),problems.length?'Could not read '+new Intl.ListFormat('en').format(problems)+'.':'');
  $('privacy').hidden=!r.commands_hidden;
- table('containers','Containers',r.containers,[nameCol,['status','Status',raw,true],cpu,mem,['cpu_limit_percent','CPU limit',n=>n?pct(n):dash],['memory_limit','Memory limit',n=>n?size(n):dash],['age_seconds','Age',age],['engine','Engine',raw,true],['ports','Ports',raw,true],['received','Received',rate],['sent','Sent',rate],['read','Read',rate],['written','Written',rate],['image','Image',raw,true],['id','ID',raw,true],...r.commands_hidden?[]:[['command','Command',raw,true]]]);
+ table('containers','Containers',r.containers,[nameCol,['status','Status',raw,true],cpu,mem,['cpu_limit_percent','CPU limit',n=>n?pct(n):dash],['memory_limit','Memory limit',n=>n?size(n):dash],['age_seconds','Age',age],['engine','Engine',raw,true],['ports','Ports',raw,true],['received','Received',rate],['sent','Sent',rate],['read','Read',rate],['written','Written',rate],['image','Image',raw,true],['id','ID',v=>known(v)?v.slice(0,12):dash,true],...r.commands_hidden?[]:[['command','Command',raw,true]]]);
  table('network','Network',r.network,[nameCol,['in','In',rate],['out','Out',rate],['up','Link',yes('Up','Down')],['speed','Speed',speed],['in_total','Received',size],['out_total','Sent',size],['errors_in','In errors',num],['errors_out','Out errors',num]]);
  const c=r.connections;
  table('connections','Connections',c&&Object.values(c).some(known)?[c]:[],Object.entries({listening:'Listening',opening:'Opening',established:'Established',closing:'Closing',udp:'UDP',tracked:'Tracked',tracked_max:'Tracking limit'}).map(([k,l])=>[k,l,num]));

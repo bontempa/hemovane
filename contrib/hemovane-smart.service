@@ -1,0 +1,13 @@
+[Unit]
+Description=Drive health reports for hemovane
+
+[Service]
+Type=oneshot
+RuntimeDirectory=hemovane/smart
+RuntimeDirectoryPreserve=yes
+UMask=0022
+ExecStart=/usr/local/bin/hemovane-smart
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateNetwork=yes

@@ -1,0 +1,18 @@
+#!/bin/sh
+# Leaves one report per drive where hemovane looks for them. Needs root and smartctl.
+out=${RUNTIME_DIRECTORY:-/run/hemovane/smart}
+mkdir -p "$out" || exit 1
+smartctl --scan | while read -r dev flag type rest; do
+    name=${dev##*/}
+    # The list calls ordinary SATA drives "scsi" too, so let smartctl find out for itself.
+    if [ "$type" = scsi ]; then set -- "$dev"; else set -- "$flag" "$type" "$dev"; fi
+    # A sleeping drive is left asleep and keeps its last report. smartctl's exit status also
+    # reports failing drives, so only the report itself is checked. Serial numbers are removed.
+    smartctl --json -n standby -a "$@" |
+        sed 's/"serial_number": "[^"]*"/"serial_number": ""/' > "$out/$name.new"
+    if grep -q '"smart_status"' "$out/$name.new"; then
+        mv "$out/$name.new" "$out/$name.json"
+    else
+        rm -f "$out/$name.new"
+    fi
+done
