@@ -13,6 +13,9 @@ pub struct Screen {
     pub max_cpu: u64 = 0
     pub min_mem: u64 = std.u64.MAX
     pub max_mem: u64 = 0
+    pub clock_label: str = ""
+    pub health: Option<Insight> = .None
+    pub absent: Vec<str> = []
     pub light: bool = false
     pub fahrenheit: bool = false
     pub mean_gpu: bool = false
@@ -279,6 +282,7 @@ priv fn keypress(mut ui: Screen, k: str, count: u64) {
             return
         }
     }
+    if ui.panel == "health" && (k == "q" || k == "H") { ui.panel = ""; return }
     if k == "escape" {
         if !ui.panel.is_empty() { ui.panel = "" }
         else if !ui.filter.is_empty() {
@@ -303,6 +307,7 @@ priv fn keypress(mut ui: Screen, k: str, count: u64) {
         return
     }
     if ui.panel == "sections" && k.len() == 1 && SECTION_KEYS.contains(k) {
+        if hidden_keys(ui.absent).contains(k) { ui.note = "Not available on this machine"; return }
         if ui.disabled.contains(k) { ui.note = "Disabled on the command line"; return }
         if ui.hidden.contains(k) { ui.hidden = ui.hidden.replace(k, "") } else { ui.hidden.push(k) }
         ui.offset = 0
@@ -381,10 +386,11 @@ priv fn keypress(mut ui: Screen, k: str, count: u64) {
     if k == "end" { ui.cursor = count }
     ui.cursor = std.num.min(ui.cursor, growth(1, count))
     if ui.cursor != prior { ui.shift = 0 }
-    if k == "enter" && !ui.light && count > 0 && !ui.hidden.contains("x") {
+    if k == "enter" && !ui.light && count > 0 && !ui.hidden.contains("x") && !ui.absent.contains("processlist") {
         ui.panel = "details"
         ui.panel_offset = 0
     }
+    if k == "o" && ui.absent.contains("processlist.core") { ui.note = "Core numbers are unavailable"; return }
     if k.len() == 1 && "cmpnutioA".contains(k) {
         ui.by_core = k == "o"
         ui.automatic = k == "A"
@@ -413,13 +419,18 @@ priv fn initial_screen(s: Settings) -> Screen {
         disk: if s.disk_unit == "operations" { 1 } else if s.disk_unit == "latency" { 2 } else { 0 }
     }
     if !s.focus.is_empty() { for name in s.focus.split(",") { ui.focus.push(name.trim().clone()) } }
-    let mapping = ["cpu", "mem", "memswap", "load", "pressure", "network", "diskio", "connections", "sensors", "sensors", "sensors", "gpu", "raid", "smart", "fs", "containers", "folders", "ports", "amps", "alert", "system", "irq", "wifi", "processlist", "vms", "cloud", "npu", "mpp", "public_ip", "export", "peers", "insight"]
-    for i in 0..mapping.len() {
-        if s.skip.contains(mapping[i]) { ui.hidden.push(SECTION_KEYS[i..i + 1]) }
-    }
+    ui.hidden = hidden_keys(s.skip)
     if s.skip.contains("percpu") { ui.cores = false }
     if s.skip.contains("programlist") { ui.grouped = false }
     if s.skip.contains("quicklook") && !ui.hidden.contains("e") { ui.hidden.push("e") }
     ui.disabled = ui.hidden.clone()
     ui
+}
+priv fn hidden_keys(skip: Vec<str>) -> str {
+    let hidden = ""
+    let mapping = ["cpu", "mem", "memswap", "load", "pressure", "network", "diskio", "connections", "sensors", "sensors", "sensors", "gpu", "raid", "smart", "fs", "containers", "folders", "ports", "amps", "alert", "system", "irq", "wifi", "processlist", "vms", "cloud", "npu", "mpp", "public_ip", "export", "peers", "insight"]
+    for i in 0..mapping.len() {
+        if skip.contains(mapping[i]) { hidden.push(SECTION_KEYS[i..i + 1]) }
+    }
+    hidden
 }

@@ -129,7 +129,7 @@ priv fn paint_cell(mut p: Page, s: Section, row: GridLine, width: u64) {
     if row.heading {
         if s.key == "p" {
             let status = if more.is_empty() { "status" } else { more.trim().clone() }
-            let labels = container_columns(width, ContainerLine { status: status })
+            let labels = container_columns(width, ContainerLine { status: status, cpu: if s.hide_cpu { "" } else { "cpu%" } })
             put(mut p, fit_fields(labels, width), .Title)
         } else { put(mut p, "${s.title}$more", .Title) }
         return
@@ -149,6 +149,7 @@ priv fn paint_cell(mut p: Page, s: Section, row: GridLine, width: u64) {
 
 priv fn screen_grid(r: Report, ui: Screen, width: u64, pinned: u64) -> Grid {
     let g = new_grid(ui, width)
+    if is_missing(r, "containers.cpu_percent") { g.sections[3].hide_cpu = true }
     machine_tiles(mut g, r, ui)
     hardware_tiles(mut g, r, ui)
     extra_tiles(mut g, r.extras, ui)

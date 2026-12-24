@@ -10,9 +10,9 @@ priv fn help_text() -> str {
       --once              one report and exit
       --json              one JSON report
       --fetch             summary with bars; --template FILE for custom text
-      --lines LIST        print one value per line on each beat
+      --lines LIST        print one line per value
       --lines-csv LIST    print a table with fixed columns
-      --lines-json LIST   print a JSON object per beat
+      --lines-json LIST   print one JSON object per reading
                           e.g. cpu.user,memory.percent,network.eth0.in
       --export FILE       append CSV (.csv) or JSON lines
       --quiet             run checks and exports without drawing
@@ -36,7 +36,7 @@ priv fn help_text() -> str {
       --serve             run a web page and API on 127.0.0.1:61209
       --connect ADDRESS   watch another hemovane, read only
       --browse            choose a machine from the peer list
-      --password-file FILE  read name:password for a connection or server
+      --password-file FILE  viewer: name:password; server: plain or hashed
 
     More
       --completion SHELL  bash, zsh, fish, tcsh or powershell
@@ -56,12 +56,13 @@ priv fn full_help() -> str {
       --json               one JSON report
       --fetch              short summary with bars
       --template FILE      with --fetch: replace {host}, {cpu.percent}, etc.
-      --lines LIST         one value per line on each beat
-      --lines-json LIST    one JSON object per beat
-      --lines-csv LIST     fixed columns; name one item, e.g. network.eth0
+      --lines LIST         one line per value
+      --lines-json LIST    one JSON object per reading
+      --lines-csv LIST     fixed columns; name one item for lists
                            e.g. cpu.user,memory.percent,network.eth0.in,load
       --export FILE        append CSV (.csv) or JSON lines to a file
-
+                           In [export NAME], set programs = editor,worker to
+                           export just those programs.
       --export-overwrite   replace the export file at startup
       --quiet              run checks and exports without a screen
       --memory-test        measure resident memory after warming up
@@ -80,7 +81,7 @@ priv fn full_help() -> str {
       --top N              process rows (default 15; 0 hides the table)
       --sort KEY           cpu, memory, pid, name, user, time, io or core
       --programs           group processes by name
-      --filter TEXT        substring, * wildcard or /expression/ in a name, user or command
+      --filter TEXT        match names, users or commands: text, * or /expression/
       --light              show only the top bar and gauges
       --cores              show each core
       --fahrenheit         show temperatures in degrees Fahrenheit
@@ -93,7 +94,7 @@ priv fn full_help() -> str {
       --free               show free rather than used disk space
       --whole              divide CPU and load by the number of cores
       --mean-graphics      show the mean load of graphics cards
-      --clock FORMAT       UTC time: %Y %m %d %H %M %S %F %T %%
+      --clock FORMAT       local time: %Y %m %d %H %M %S %F %T %%
       --ascii              draw with ASCII only
       --no-bold            avoid bold type
       --no-cursor          turn off process selection and actions
@@ -103,8 +104,8 @@ priv fn full_help() -> str {
       --connect ADDRESS    watch another hemovane, read only
       --user NAME          ask for a password with --connect
       --browse             choose a machine from the peer list
-      --password-file FILE read name:password for a connection or server
-      --hash-password      ask twice on the terminal and print a password hash
+      --password-file FILE viewer: name:password; server: plain or hashed
+      --hash-password      ask for a name, then a password twice; print a hash
 
     Server
       --serve              run the web page and API
@@ -116,7 +117,8 @@ priv fn full_help() -> str {
       --open               open the page in a browser when listening
       --no-docs            do not serve the API guide
       --no-history         do not keep past samples
-      --mcp                enable the assistant endpoint at /mcp
+      --mcp                let assistants read the API at /mcp
+      --mcp-path PATH      use this path with --mcp instead of the configured path
 
     Shell
       --completion SHELL   print a script for bash, zsh, fish, tcsh or powershell
@@ -164,12 +166,19 @@ priv fn check_options(mut s: Settings) fails { Usage } {
     }
     if modes > 1 { fail Usage { message: "choose one output mode at a time" } }
     if !s.template.is_empty() && !s.fetch { fail Usage { message: "--template needs --fetch" } }
+    if !s.mcp_path.is_empty() {
+        if !s.mcp { fail Usage { message: "--mcp-path needs --mcp" } }
+        let v = s.mcp_path
+        if !valid_prefix(v) || v == "/" || v == "/health" || v == "/healthz" || v == "/metrics" || v == "/docs" || v == "/api" || v.starts_with("/api/") {
+            fail Usage { message: "--mcp-path needs an unused path such as /tools/read" }
+        }
+    }
     if (s.no_page || s.mcp) && !s.serve { fail Usage { message: "--no-page and --mcp need --serve" } }
     if !s.completion.is_empty() && s.completion != "bash" && s.completion != "zsh" && s.completion != "fish" && s.completion != "tcsh" && s.completion != "powershell" {
         fail Usage { message: "--completion takes bash, zsh, fish, tcsh or powershell" }
     }
     if !s.connect.is_empty() && (s.browse || s.self_test || s.hash_password || s.list || !s.completion.is_empty()) { fail Usage { message: "--connect needs a report, lines or the live screen" } }
-    if s.stop_after > 0 && modes > 0 && !s.serve && !streaming(s) && !s.browse && !s.quiet && !s.memory_test { fail Usage { message: "--stop-after needs lines, a live screen or --serve" } }
+    if s.stop_after > 0 && modes > 0 && !s.serve && !streaming(s) && !s.browse && !s.quiet && !s.memory_test { fail Usage { message: "--stop-after needs repeated readings or --memory-test" } }
     if s.open_page && s.no_page { fail Usage { message: "--open needs a web page" } }
     if !s.user.is_empty() && (s.connect.is_empty() || !s.password_file.is_empty() || s.user.contains(":")) { fail Usage { message: "--user needs --connect, a name without a colon and no --password-file" } }
     if s.overwrite && (s.export.is_empty() || s.export == s.config || s.export == s.password_file || s.export == s.template || s.self_test || s.memory_test) { fail Usage { message: "--export-overwrite needs a separate --export FILE" } }
@@ -236,7 +245,7 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
         } else if a == "--connect" {
             i += 1
             s.connect = text_arg(args, i)?
-            if s.connect.contains("@") { fail Usage { message: "use --password-file instead of credentials in --connect" } }
+            if s.connect.contains("@") { fail Usage { message: "use --user or --password-file instead of putting a password in --connect" } }
         } else if a == "--bind" {
             i += 1
             s.bind = text_arg(args, i)?
@@ -290,6 +299,9 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
             s.browse = true
         } else if a == "--no-page" {
             s.no_page = true
+        } else if a == "--mcp-path" {
+            i += 1
+            s.mcp_path = text_arg(args, i)?
         } else if a == "--mcp" {
             s.mcp = true
         } else if a == "--list" {
@@ -389,7 +401,18 @@ priv fn core_sort(args: Vec<str>) -> bool {
 priv fn clock_text(format: str, now: u64) -> str fails { Usage } {
     if format.is_empty() { return "" }
     if format.len() > 128 { fail Usage { message: "--clock takes at most 128 bytes" } }
-    let date = std.time.format_rfc3339(std.time.Timestamp { ns: now.to_i64() * 1000000000 })
+    clock_parts(format, std.time.format_rfc3339(std.time.Timestamp { ns: now.to_i64() * 1000000000 }))?
+}
+
+priv fn screen_clock(format: str, now: u64) -> str needs { std.sys.Clock } {
+    let stamp = std.time.Timestamp { ns: now.to_i64() * 1000000000 }
+    if (try std.time.local(stamp)) is .Ok(local) {
+        return clock_parts(format, std.time.format_datetime_utc(local)) ?? "-"
+    }
+    "${clock_text(format, now) ?? "-"} UTC"
+}
+
+priv fn clock_parts(format: str, date: str) -> str fails { Usage } {
     let out = ""
     let directive = false
     for c in format.chars() {

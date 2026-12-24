@@ -16,3 +16,14 @@ test "address selection skips link local and repeats on the same link" {
     let visible = fetch_addresses(ips, routes, "")
     assert visible.len() == 2 && visible[0] == "192.0.2.1" && visible[1] == "2001:db8::1"
 }
+
+test "fetch skips absent groups even when the report carries placeholder values" {
+    let r = view_fixture()
+    r.missing = words(MAC_MISSING)
+    for key in ["cpu", "processlist", "fs", "mem", "uptime"] { r.missing.push(key.clone()) }
+    let p = new_page(100, false, false)
+    provide { std.sys.MemFs() } { fetch_page(mut p, r, Rules {}, Settings {}) }
+    let text = p.out.to_str()?
+    assert text.contains("here")
+    for label in ["Processor", "Programs", "/home", "Memory", "    up "] { assert !text.contains(label) }
+}

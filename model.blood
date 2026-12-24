@@ -62,6 +62,7 @@ pub struct Settings {
     /// Serve the API without the web page, and the tool endpoint for assistants at `/mcp`.
     pub no_page: bool = false
     pub mcp: bool = false
+    pub mcp_path: str = ""
     /// One-shot helpers: list readings, print a shell completion script, a self-test, a password hash.
     pub list: bool = false
     pub completion: str = ""
