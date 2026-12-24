@@ -1,0 +1,62 @@
+namespace hemovane
+
+test "output modes and settings are checked together" {
+    let s = parse_args(["--serve", "--mcp", "--no-page", "--stop-after", "2", "--disable", "all", "--enable", "cpu,memory"])?
+    assert s.stop_after == 2 && s.mcp && s.no_page && s.skip.contains("network")
+    assert s.want.contains("mem") && !s.skip.contains("mem")
+    assert (try parse_args(["--lines", "cpu", "--fetch"])).is_err()
+    assert (try parse_args(["--disable", "mystery"])).is_err()
+    assert (try parse_args(["--disable", "cpu", "--enable", "cpu"])).is_err()
+    assert (try parse_args(["--lines-json", "cpu,,network"])).is_err()
+    assert (try parse_args(["--template", "file"])).is_err()
+    assert (try parse_args(["--completion", "unknown"])).is_err()
+    assert (try parse_args(["--stop-after", "0"])).is_err()
+    assert (try parse_args(["--no-page"])).is_err()
+    assert (try parse_args(["--mcp"])).is_err()
+    assert (try parse_args(["--browse", "--connect", "example.com"])).is_err()
+}
+
+test "the first frame respects all starting switches" {
+    let s = parse_args(["--programs", "--bits", "--light", "--fahrenheit", "--cores", "--filter", "xyz", "--disable", "memory,network,vms"])?
+    let ui = initial_screen(s)
+    assert ui.grouped && ui.bits && ui.cores && ui.light && ui.fahrenheit && ui.filter == "xyz"
+    assert ui.hidden.contains("b") && ui.hidden.contains("f") && ui.hidden.contains("y")
+    keypress(mut ui, "v", 0)
+    keypress(mut ui, "f", 0)
+    assert ui.hidden.contains("f")
+}
+test "canonical names and advanced startup options" {
+    let s = parse_args(["--disable", "npus,video_engines,exports", "--enable", "peers,cloud,vms", "--disk", "operations", "--focus", "one,two", "--commands", "--no-kernel-threads", "--whole", "--clock", "%F %T", "--ascii", "--no-bold", "--no-cursor", "--arrow-sort", "--free", "--mean-graphics"])?
+    assert s.skip.contains("npu") && s.skip.contains("mpp") && s.skip.contains("export")
+    let ui = initial_screen(s)
+    assert ui.commands && ui.no_cursor && ui.hide_kernel && ui.arrow_sort && ui.free
+    assert ui.focus.len() == 2 && ui.whole && ui.mean_gpu && ui.disk == 1 && s.ascii && s.no_bold
+    assert clock_text(ui.clock, 0)? == "1970-01-01 00:00:00"
+    assert (try parse_args(["--open"])).is_err()
+    assert (try parse_args(["--serve", "--open", "--no-page"])).is_err()
+    assert (try parse_args(["--disk", "unknown"])).is_err()
+    assert (try parse_args(["--clock", "%q"])).is_err()
+    assert (try parse_args(["--export-overwrite"])).is_err()
+    assert (try parse_args(["--user", "reader"])).is_err()
+    let server = parse_args(["--serve", "--open", "--no-docs", "--no-history"])?
+    assert server.open_page && server.no_docs && server.no_history
+    assert core_sort(["--sort", "core"])
+    assert help_text().split("\n").len() <= 45
+}
+
+test "pinned tasks, whole CPU, range reset and cursor off" {
+    let r = view_fixture()
+    r.tasks.push(Task { name: "pinned", pid: 88, cpu: 2, memory: 1, state: "S", threads: 1 })
+    let ui = initial_screen(Settings { focus: "pinned", whole: true, no_cursor: true, filter: "/pinned|a/" })
+    let rows = screen_rows(r.tasks, ui)
+    assert rows[0].name == "pinned"
+    keypress(mut ui, "down", 2)
+    keypress(mut ui, "enter", 2)
+    assert ui.cursor == 0 && ui.panel.is_empty()
+    let p = new_page(98, false, false)
+    draw(mut p, r, rows, mut ui)
+    assert p.out.to_str()?.contains("* pinned") && p.out.to_str()?.contains("CPU 2.6%")
+    assert ui.min_cpu == 52 && ui.max_mem == 901
+    keypress(mut ui, "M", 2)
+    assert ui.max_mem == 0 && ui.min_cpu == std.u64.MAX
+}

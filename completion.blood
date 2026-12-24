@@ -1,0 +1,56 @@
+namespace hemovane
+
+priv fn completions_for(flag: str, names: str) -> str {
+    if flag == "--sort" { return "cpu memory pid name user time io core" }
+    if flag == "--completion" { return "bash zsh fish tcsh powershell" }
+    if flag == "--disk" { return "bytes operations latency" }
+    if flag == "--disable" { return "all $names" }
+    if flag == "--enable" { return names.clone() }
+    if flag == "--help" { return "all" }
+    ""
+}
+
+/// Option names come from the full synopsis. No settings or user data go
+/// into the scripts. Replace the marker only after Blood interpolation.
+priv fn completion_script(shell: str) -> str {
+    let names = ""
+    for n in reading_names() { names.push(" $n") }
+    let flags = ""
+    let fish = ""
+    let tcsh = "complete hemovane"
+    let bash = "_hemovane() {\n  local cur=\"@{COMP_WORDS[COMP_CWORD]}\" prev=\"@{COMP_WORDS[COMP_CWORD-1]}\" choices\n  case @prev in\n"
+    let zsh = "#compdef hemovane\n_hemovane() {\n  case @words[CURRENT-1] in\n"
+    let ps = "Register-ArgumentCompleter -Native -CommandName hemovane -ScriptBlock {\n  param(@wordToComplete, @commandAst, @cursorPosition)\n  @parts = @commandAst.CommandElements\n  @prev = if (@wordToComplete) { @parts[-2].Extent.Text } else { @parts[-1].Extent.Text }\n  @choices = switch (@prev) {\n"
+    for row in full_help().split("\n") {
+        let parts = words(row)
+        if parts.is_empty() || !parts[0].starts_with("--") { continue }
+        let flag = parts[0].replace(",", "")
+        flags.push(" $flag")
+        let files = parts.len() > 1 && parts[1] == "FILE"
+        let values = completions_for(flag, names)
+        fish.push("complete -c hemovane -l ${flag[2..]}")
+        if files {
+            fish.push(" -r -F")
+            tcsh.push(" 'n/$flag/f/'")
+            bash.push("    $flag) compopt -o filenames 2>/dev/null || :; mapfile -t COMPREPLY < <(compgen -f -- \"@cur\"); return ;;\n")
+            zsh.push("    $flag) _files ;;\n")
+            ps.push("    '$flag' { return [System.Management.Automation.CompletionCompleters]::CompleteFilename(@wordToComplete) }\n")
+        } else if !values.is_empty() {
+            fish.push(" -x -a '$values'")
+            tcsh.push(" 'n/$flag/($values)/'")
+            bash.push("    $flag) choices='$values' ;;\n")
+            zsh.push("    $flag) compadd -- $values ;;\n")
+            ps.push("    '$flag' { '$values' }\n")
+        }
+        fish.push("\n")
+    }
+    if shell == "fish" { return fish }
+    if shell == "tcsh" { return "$tcsh 'p/*/($flags)/'\n" }
+    if shell == "zsh" { return "${zsh}    *) compadd --$flags ;;\n  esac\n}\ncompdef _hemovane hemovane\n".replace("@", std.text.from_scalar(36)) }
+    if shell == "powershell" {
+        ps.push("    default { '$flags' }\n  }\n  @choices -split ' +' | Where-Object { @_ -and @_.StartsWith(@wordToComplete) }\n}\n")
+        return ps.replace("@", std.text.from_scalar(36))
+    }
+    bash.push("    *) choices='$flags' ;;\n  esac\n  COMPREPLY=( @(compgen -W \"@choices\" -- \"@cur\") )\n}\ncomplete -F _hemovane hemovane\n")
+    bash.replace("@", std.text.from_scalar(36))
+}

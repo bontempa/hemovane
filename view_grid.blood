@@ -22,11 +22,11 @@ pub struct Grid {
     pub width: u64
 }
 
-const DISPLAY_KEYS: str = "fgopijklmnwehbaxqrstvu"
+const DISPLAY_KEYS: str = "fgopijklmnwehbaxqrstuvyzABCDEF"
 
 priv fn new_grid(ui: Screen, width: u64) -> Grid {
     let g = Grid { hidden: ui.hidden.clone(), width: width }
-    let titles = ["network", "disks", "storage", "containers", "temperature", "fans", "battery", "graphics", "raid", "drives", "wireless", "pressure", "sockets", "memory", "cpu", "tasks", "folders", "probes", "watches", "alerts", "interrupts", "machine"]
+    let titles = ["network", "disks", "storage", "containers", "temperature", "fans", "battery", "graphics", "raid", "drives", "wireless", "pressure", "sockets", "memory", "cpu", "tasks", "folders", "probes", "watches", "alerts", "machine", "interrupts", "VMs", "cloud", "neural", "video", "public IP", "exports", "peers", "health"]
     for i in 0..DISPLAY_KEYS.len() {
         g.sections.push(Section { key: DISPLAY_KEYS[i..i + 1].clone(), title: titles[i].clone() })
     }
@@ -99,13 +99,25 @@ priv fn flow_tiles(mut g: Grid, all: Vec<Flow>, net: bool, ui: Screen) {
                 let field: u64 = if g.width >= 75 { 20 } else { 14 }
                 let link = left("${shorten(f.name, field - 1 - state.len())} $state", field)
                 let text = "$link  in ${net_size(a, ui.bits)}$unit  out ${net_size(b, ui.bits)}$unit  err ${f.errors_in}/${f.errors_out}"
+                if ui.combined { text = "$link  sum ${net_size(a + b, ui.bits)}$unit" }
+                if g.width < 54 {
+                    let compact = if ui.bits { net_size(a + b, true) } else { compact_size(a + b) }
+                    text = "${left(shorten(f.name, 7), 7)}  $compact$unit  sum"
+                }
                 if f.speed > 0 { text.push("  ${f.speed / 1000000}Mb/s") }
                 entry(mut g, "f", text, if !f.up || f.errors_in + f.errors_out > 0 { .Warn } else { .Plain }, active)
             } else {
                 let name = left(shorten(f.name, 12), 12)
                 let text = "$name  read ${right(size(a), 7)}$unit  write ${right(size(b), 7)}$unit"
+                if ui.combined { text = "$name  sum ${size(a + b)}$unit" }
                 if ui.disk == 1 { text = "$name  read ${f.reads}/s  write ${f.writes}/s  ops" }
                 if ui.disk == 2 { text = "$name  read ${f.read_wait}us  write ${f.write_wait}us  wait" }
+                if g.width < 54 {
+                    let tag = left(shorten(f.name, 7), 7)
+                    text = "$tag  ${compact_size(a + b)}$unit  sum"
+                    if ui.disk == 1 { text = "$tag  ${f.reads + f.writes}/s  ops" }
+                    if ui.disk == 2 { text = "$tag  ${f.read_wait}us  ${f.write_wait}us" }
+                }
                 entry(mut g, "g", text, .Plain, active)
             }
         }
@@ -223,17 +235,17 @@ priv fn machine_tiles(mut g: Grid, r: Report, ui: Screen) {
     let mem = r.memory
     if mem.free + mem.buffers + mem.cached + mem.slab + mem.active + mem.inactive + mem.shared > 0 {
         tile(mut g, "b", "free ${size(mem.free)}  cache ${size(mem.cached)}  buffers ${size(mem.buffers)}", .Plain)
-        tile(mut g, "b", "active ${size(mem.active)} idle ${size(mem.inactive)} shared ${size(mem.shared)} slab ${size(mem.slab)}", .Plain)
+        tile(mut g, "b", "active ${size(mem.active)}  idle ${size(mem.inactive)}  shared ${size(mem.shared)}  slab ${size(mem.slab)}", .Plain)
     }
     let m = k.machine.clone()
     if !m.os.is_empty() || !m.kernel.is_empty() || !m.arch.is_empty() { tile(mut g, "u", "${shorten(m.os, 23)}  ${m.kernel}  ${m.arch}", .Plain) }
     if !m.cpu_name.is_empty() { tile(mut g, "u", m.cpu_name, .Plain) }
-    for addr in m.addresses { tile(mut g, "u", addr, .Plain) }
+    if !ui.skip.contains("ip") { for addr in m.addresses { tile(mut g, "u", addr, .Plain) } }
     let n = r.counts
-    if n.threads > 0 { tile(mut g, "x", "${n.running} run  ${n.sleeping} sleep  ${n.other} other  ${n.threads} threads", .Plain) }
+    if !ui.skip.contains("processcount") && n.threads > 0 { tile(mut g, "x", "${n.running} run  ${n.sleeping} sleep  ${n.other} other  ${n.threads} threads", .Plain) }
 }
 
-priv fn hardware_tiles(mut g: Grid, r: Report) {
+priv fn hardware_tiles(mut g: Grid, r: Report, ui: Screen) {
     let sensors = r.sensors.clone()
     sensors.sort_by { a, b => b.milli.cmp(a.milli) }
     let cores: u64 = 0
@@ -253,24 +265,24 @@ priv fn hardware_tiles(mut g: Grid, r: Report) {
         if collapse && t.name.starts_with("Core ") {
             if combined { continue }
             combined = true
-            name = if coolest == hottest { "$cores cores" } else { "$cores cores  ${tenths(coolest / 100)}-" }
+            name = if coolest == hottest { "$cores cores" } else { "$cores cores  ${temp_number(coolest, ui)}-" }
         }
         let gap = if name.ends_with("-") { "" } else { "  " }
-        let text = "$name$gap${tenths(t.milli / 100)}°C"
+        let text = "$name$gap${degrees(t.milli, ui)}"
         let tone = Tone.Plain
         if t.high > 0 {
-            text.push(" high ${tenths(t.high / 100)}")
+            text.push(" high ${temp_number(t.high, ui)}")
             if t.milli >= t.high { tone = .Warn }
         }
         if t.critical > 0 {
-            text.push(" crit ${tenths(t.critical / 100)}")
+            text.push(" crit ${temp_number(t.critical, ui)}")
             if t.milli >= t.critical { tone = .Hot }
         }
         tile(mut g, "i", text, tone)
     }
     if collapse {
         for t in sensors {
-            if t.name.starts_with("Core ") { entry(mut g, "i", "${t.name}  ${tenths(t.milli / 100)}°C", .Plain, false) }
+            if t.name.starts_with("Core ") { entry(mut g, "i", "${t.name}  ${degrees(t.milli, ui)}", .Plain, false) }
         }
     }
     for f in r.hardware.fans { tile(mut g, "j", "${f.name}  ${f.rpm} rpm", .Plain) }
@@ -278,10 +290,18 @@ priv fn hardware_tiles(mut g: Grid, r: Report) {
         let state = if b.charging { "charging" } else { "not charging" }
         tile(mut g, "k", "${b.name}  ${tenths(b.charge)}%  $state", .Plain)
     }
+    if ui.mean_gpu && !r.hardware.gpus.is_empty() {
+        let count: u64 = 0
+        let sum: u64 = 0
+        for card in r.hardware.gpus { if card.busy is .Some(n) { sum += n; count += 1 } }
+        let value = if count > 0 { "${tenths(sum / count)}%" } else { "-" }
+        tile(mut g, "l", "mean $value  $count reporting", .Plain)
+    }
     for gpu in r.hardware.gpus {
+        if ui.mean_gpu { break }
         let text = "${gpu.name}  ${gpu.driver}"
         if gpu.busy is .Some(n) { text.push("  ${tenths(n)}%") }
-        if gpu.milli is .Some(n) { text.push("  ${tenths(n / 100)}°C") }
+        if gpu.milli is .Some(n) { text.push("  ${degrees(n, ui)}") }
         tile(mut g, "l", text, .Plain)
         let info = ""
         if gpu.memory_used is .Some(n) { info.push("${size(n)} / ${maybe_size(gpu.memory_total)}  ") }
@@ -303,7 +323,7 @@ priv fn hardware_tiles(mut g: Grid, r: Report) {
                 text.push(if ok { " ok" } else { " failing" })
                 if !ok { tone = .Hot }
             }
-            if d.celsius is .Some(n) { text.push("  $n°C") }
+            if d.celsius is .Some(n) { text.push("  ${degrees(n * 1000, ui)}") }
             if d.hours is .Some(n) { text.push("  ${n}h") }
             text.push("  ${d.model}")
             tile(mut g, "n", text, tone)

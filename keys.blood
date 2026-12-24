@@ -2,6 +2,33 @@
 namespace hemovane
 
 pub struct Screen {
+    pub focus: Vec<str> = []
+    pub no_cursor: bool = false
+    pub arrow_sort: bool = false
+    pub whole: bool = false
+    pub clock: str = ""
+    pub show_clock: bool = false
+    pub panel_page: u64 = 1
+    pub min_cpu: u64 = std.u64.MAX
+    pub max_cpu: u64 = 0
+    pub min_mem: u64 = std.u64.MAX
+    pub max_mem: u64 = 0
+    pub light: bool = false
+    pub fahrenheit: bool = false
+    pub mean_gpu: bool = false
+    pub combined: bool = false
+    pub automatic: bool = false
+    pub by_core: bool = false
+    pub hide_kernel: bool = false
+    pub kernel_ids: Map<u64, bool> = Map.new()
+    pub shift: u64 = 0
+    pub refresh: bool = false
+    pub ask: bool = false
+    pub browse: bool = false
+    pub peer_order: u64 = 1
+    pub peer_cursor: u64 = 0
+    pub disabled: str = ""
+    pub skip: Vec<str> = []
     pub order: Order = .Cpu
     pub top: u64 = 15
     pub remote: str = ""
@@ -75,6 +102,8 @@ priv fn decode_key(mut pending: str, byte: u8) -> str {
         }
         let seq = pending.clone()
         pending = ""
+        if ch == "~" && seq == "[15" { return "refresh" }
+        if ch == "~" && seq == "[14" { return "/" }
         if ch == "A" { return "up" }
         if ch == "B" { return "down" }
         if ch == "C" { return "right" }
@@ -87,6 +116,7 @@ priv fn decode_key(mut pending: str, byte: u8) -> str {
     }
     if byte == 13 || byte == 10 { return "enter" }
     if byte == 127 || byte == 8 { return "backspace" }
+    if byte == 18 { return "refresh" }
     if byte == 21 { return "clear" }
     if byte >= 32 && byte < 127 { return ch }
     ""
@@ -129,15 +159,60 @@ priv fn field_match(text: str, pattern: str) -> bool {
 
 priv fn screen_rows(rows: Vec<Task>, ui: Screen) -> Vec<Task> {
     let pattern = std.text.lower(ui.filter)
+    let expression = compile_filter(ui.filter) ?? return []
     let out: Vec<Task> = []
     for t in rows {
-        if pattern.is_empty() || field_match(t.name, pattern) || field_match(t.command, pattern) || field_match(t.user, pattern) {
+        if ui.hide_kernel && (ui.kernel_ids.lookup(t.pid) ?? false) { continue }
+        if !expression.nodes.is_empty() {
+            if matches_pattern(expression, t.name) || matches_pattern(expression, t.command) || matches_pattern(expression, t.user) { out.push(t.clone()) }
+        } else if pattern.is_empty() || field_match(t.name, pattern) || field_match(t.command, pattern) || field_match(t.user, pattern) {
             out.push(t.clone())
         }
     }
     if ui.grouped { out = screen_programs(out) }
     sort_tasks(mut out, ui.order)
+    if ui.by_core && !ui.grouped {
+        out.sort_by { a, b =>
+            let by = a.core.cmp(b.core)
+            if by is .Equal { b.cpu.cmp(a.cpu) } else { by }
+        }
+    }
+    if !ui.focus.is_empty() {
+        let pinned: Vec<Task> = []
+        for t in out { if ui.focus.contains(t.name) { pinned.push(t.clone()) } }
+        for t in out { if !ui.focus.contains(t.name) { pinned.push(t.clone()) } }
+        return pinned
+    }
     out
+}
+
+priv fn reset_range(mut ui: Screen) {
+    ui.min_cpu = std.u64.MAX
+    ui.max_cpu = 0
+    ui.min_mem = std.u64.MAX
+    ui.max_mem = 0
+}
+
+priv fn cycle_sort(mut ui: Screen, reverse: bool) {
+    let choices = "cmpnutio"
+    let keys = ["cpu", "memory", "pid", "name", "user", "time", "io", "core"]
+    let current = if ui.by_core { "core" } else { order_label(ui.order) }
+    for i in 0..keys.len() {
+        if keys[i] != current { continue }
+        let index = (i + (if reverse { keys.len() - 1 } else { 1 })) % keys.len()
+        keypress(mut ui, choices[index..index + 1].clone(), 0)
+        break
+    }
+}
+
+priv fn pressure_order(r: Report) -> Order {
+    let p = r.kernel.pressure
+    let disk = std.num.max(p.io, r.kernel.parts.iowait)
+    let mem = std.num.max(p.memory, share(growth(r.memory.available, r.memory.total), r.memory.total))
+    let cpu = std.num.max(p.cpu, r.cpu)
+    if disk >= 600 && disk * 7 >= std.num.max(cpu, mem) * 6 { return .Io }
+    if mem >= 700 && mem > cpu { return .Memory }
+    .Cpu
 }
 
 priv fn combined_rate(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -173,7 +248,7 @@ priv fn screen_programs(rows: Vec<Task>) -> Vec<Task> {
     out
 }
 
-const SECTION_KEYS: str = "abcdefghijklmnopqrstuvwx"
+const SECTION_KEYS: str = "abcdefghijklmnopqrstuvwxyzABCDEF"
 
 priv fn keypress(mut ui: Screen, k: str, count: u64) {
     if k.is_empty() { return }
@@ -181,6 +256,28 @@ priv fn keypress(mut ui: Screen, k: str, count: u64) {
     if k == "quit" {
         ui.quit = true
         return
+    }
+    if ui.panel.is_empty() && ui.browse {
+        if !ui.remote.is_empty() && (k == "q" || k == "escape") {
+            ui.remote = ""
+            ui.stale = false
+            ui.paused = false
+            ui.refresh = true
+            return
+        }
+        if ui.remote.is_empty() {
+            if k == "q" || k == "escape" { ui.quit = true }
+            if k == "h" { ui.panel = "help"; ui.panel_offset = 0 }
+            if k == "home" { ui.peer_cursor = 0 }
+            if k == "end" { ui.peer_cursor = 1000000 }
+            if k == "prev" { ui.peer_cursor = growth(ui.page, ui.peer_cursor) }
+            if k == "next" { ui.peer_cursor += ui.page }
+            if k == "up" { ui.peer_cursor = growth(1, ui.peer_cursor) }
+            if k == "down" { ui.peer_cursor += 1 }
+            if k == "1" || k == "2" || k == "3" { ui.peer_order = std.num.parse_u64(k) ?? 1; ui.peer_cursor = 0 }
+            if k == "refresh" { ui.refresh = true }
+            return
+        }
     }
     if k == "escape" {
         if !ui.panel.is_empty() { ui.panel = "" }
@@ -194,27 +291,42 @@ priv fn keypress(mut ui: Screen, k: str, count: u64) {
     }
     if ui.panel == "filter" {
         if k == "enter" {
+            if (try compile_filter(ui.draft)) is .Err(err) { ui.note = err.message.clone(); return }
+            reset_range(mut ui)
             ui.filter = ui.draft.clone()
             ui.panel = ""
             ui.rebuild = true
             ui.cursor = 0
         } else if k == "clear" { ui.draft = "" }
         else if k == "backspace" && !ui.draft.is_empty() { ui.draft = ui.draft[0..std.text.floor_char_boundary(ui.draft, ui.draft.len() - 1)].clone() }
-        else if char_count(k) == 1 && ui.draft.len() < 128 { ui.draft.push(k) }
+        else if char_count(k) == 1 && ui.draft.len() < 1024 { ui.draft.push(k) }
         return
     }
     if ui.panel == "sections" && k.len() == 1 && SECTION_KEYS.contains(k) {
+        if ui.disabled.contains(k) { ui.note = "Disabled on the command line"; return }
         if ui.hidden.contains(k) { ui.hidden = ui.hidden.replace(k, "") } else { ui.hidden.push(k) }
         ui.offset = 0
         return
     }
     if !ui.panel.is_empty() {
-        if k == "down" || k == "next" { ui.panel_offset += 1 }
-        else if k == "up" || k == "prev" { ui.panel_offset = growth(1, ui.panel_offset) }
+        if k == "down" { ui.panel_offset += 1 }
+        else if k == "up" { ui.panel_offset = growth(1, ui.panel_offset) }
+        else if k == "prev" { ui.panel_offset = growth(ui.panel_page, ui.panel_offset) }
+        else if k == "next" { ui.panel_offset += ui.panel_page }
+        else if k == "home" { ui.panel_offset = 0 }
+        else if k == "end" { ui.panel_offset = 1000000 }
         else { ui.panel = "" }
         return
     }
     if k == "q" { ui.quit = true }
+    if k == "M" { reset_range(mut ui); ui.note = "Filter range reset" }
+    if k == "0" { ui.whole = !ui.whole; ui.note = if ui.whole { "Whole machine" } else { "Per core" } }
+    if k == "N" {
+        ui.show_clock = !ui.show_clock
+        if ui.clock.is_empty() { ui.clock = "%T" }
+    }
+    if k == "s" || (ui.arrow_sort && (k == "left" || k == "right")) { cycle_sort(mut ui, k == "left"); return }
+    if ui.no_cursor && (k == "up" || k == "down" || k == "prev" || k == "next" || k == "home" || k == "end" || k == "enter" || k == "<" || k == ">") { return }
     if k == " " { ui.paused = !ui.paused }
     if k == "h" {
         ui.panel = "help"
@@ -228,21 +340,39 @@ priv fn keypress(mut ui: Screen, k: str, count: u64) {
         ui.panel = "filter"
         ui.draft = ui.filter.clone()
     }
-    if k == "1" {
+    if k == "1" && !ui.skip.contains("percpu") {
         ui.cores = !ui.cores
         ui.offset = 0
     }
-    if k == "r" { ui.totals = !ui.totals }
+    if k == "r" || k == "U" { ui.totals = !ui.totals; ui.disk = 0 }
+    if k == "T" { ui.combined = !ui.combined; ui.disk = 0 }
+    if k == "6" { ui.mean_gpu = !ui.mean_gpu; ui.note = if ui.mean_gpu { "Mean graphics load" } else { "Individual graphics cards" } }
+    if k == "2" { ui.light = !ui.light; ui.section_end = 0 }
+    if k == "F" { ui.fahrenheit = !ui.fahrenheit }
+    if k == "H" { ui.ask = true }
+    if k == "refresh" { ui.refresh = true }
+    if k == "E" { ui.filter = ""; ui.rebuild = true }
+    if k == "K" {
+        if ui.remote.is_empty() {
+            ui.hide_kernel = !ui.hide_kernel
+            ui.rebuild = true
+            ui.note = if ui.hide_kernel { "Kernel threads hidden" } else { "Kernel threads shown" }
+        } else { ui.note = "Kernel flags are local only" }
+    }
     if k == "b" { ui.bits = !ui.bits }
-    if k == "d" { ui.disk = (ui.disk + 1) % 3 }
+    if k == "d" { ui.disk = (ui.disk + 1) % 3; ui.totals = false; ui.combined = false }
     if k == "f" { ui.free = !ui.free }
-    if k == "a" { ui.commands = !ui.commands }
-    if k == "g" {
+    if k == "a" { ui.commands = !ui.commands; ui.shift = 0 }
+    if k == "g" && !ui.skip.contains("programlist") {
+        ui.by_core = false
         ui.grouped = !ui.grouped
         ui.rebuild = true
     }
+    if k == "<" || (!ui.no_cursor && ui.commands && k == "left") { ui.shift = growth(8, ui.shift); ui.commands = true; return }
+    if k == ">" || (!ui.no_cursor && ui.commands && k == "right") { ui.shift += 8; ui.commands = true; return }
     if k == "left" || k == "[" { ui.offset = growth(1, ui.offset) }
     if k == "right" || k == "]" { ui.offset = std.num.min(ui.offset + 1, ui.section_end) }
+    let prior = ui.cursor
     if k == "up" { ui.cursor = growth(1, ui.cursor) }
     if k == "down" { ui.cursor += 1 }
     if k == "prev" { ui.cursor = growth(ui.page, ui.cursor) }
@@ -250,9 +380,16 @@ priv fn keypress(mut ui: Screen, k: str, count: u64) {
     if k == "home" { ui.cursor = 0 }
     if k == "end" { ui.cursor = count }
     ui.cursor = std.num.min(ui.cursor, growth(1, count))
-    if k == "enter" && count > 0 && !ui.hidden.contains("x") {
+    if ui.cursor != prior { ui.shift = 0 }
+    if k == "enter" && !ui.light && count > 0 && !ui.hidden.contains("x") {
         ui.panel = "details"
         ui.panel_offset = 0
+    }
+    if k.len() == 1 && "cmpnutioA".contains(k) {
+        ui.by_core = k == "o"
+        ui.automatic = k == "A"
+        if ui.by_core { ui.grouped = false }
+        ui.rebuild = true
     }
     let old = ui.order
     if k == "c" { ui.order = .Cpu }
@@ -264,4 +401,25 @@ priv fn keypress(mut ui: Screen, k: str, count: u64) {
     if k == "i" { ui.order = .Io }
     if old != ui.order { ui.rebuild = true }
     if ui.rebuild { ui.cursor = 0 }
+}
+priv fn initial_screen(s: Settings) -> Screen {
+    let ui = Screen {
+        top: s.top, order: s.order, remote: s.connect.clone(), skip: s.skip.clone()
+        light: s.light, fahrenheit: s.fahrenheit, cores: s.per_core, bits: s.bits
+        grouped: s.grouped, filter: s.filter.clone(), browse: s.browse
+        hide_kernel: s.hide_kernel, commands: s.commands, free: s.free_space, whole: s.whole
+        mean_gpu: s.mean_gpu, clock: s.clock.clone(), show_clock: !s.clock.is_empty()
+        no_cursor: s.no_cursor, arrow_sort: s.arrow_sort
+        disk: if s.disk_unit == "operations" { 1 } else if s.disk_unit == "latency" { 2 } else { 0 }
+    }
+    if !s.focus.is_empty() { for name in s.focus.split(",") { ui.focus.push(name.trim().clone()) } }
+    let mapping = ["cpu", "mem", "memswap", "load", "pressure", "network", "diskio", "connections", "sensors", "sensors", "sensors", "gpu", "raid", "smart", "fs", "containers", "folders", "ports", "amps", "alert", "system", "irq", "wifi", "processlist", "vms", "cloud", "npu", "mpp", "public_ip", "export", "peers", "insight"]
+    for i in 0..mapping.len() {
+        if s.skip.contains(mapping[i]) { ui.hidden.push(SECTION_KEYS[i..i + 1]) }
+    }
+    if s.skip.contains("percpu") { ui.cores = false }
+    if s.skip.contains("programlist") { ui.grouped = false }
+    if s.skip.contains("quicklook") && !ui.hidden.contains("e") { ui.hidden.push("e") }
+    ui.disabled = ui.hidden.clone()
+    ui
 }

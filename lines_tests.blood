@@ -1,0 +1,46 @@
+namespace hemovane
+
+test "device names can contain dots and a disappeared device is null" {
+    let r = view_fixture()
+    r.network[0].name = "eth0.12"
+    let src = line_source(r, 10)
+    assert selected_value(src, "network.eth0.12.in", false)? == "300"
+    assert selected_value(src, "network.gone.in", false)? == "null"
+    assert (try selected_value(src, "cpu.clockswrong", false)).is_err()
+    let columns: Vec<str> = []
+    let s = Settings { lines_json: "cpu.user,memory.used,network.eth0.12.out,load" }
+    let text = line_output(s, src, mut columns)?
+    let root = std.json.Cursor.new(text)
+    assert root.field("cpu.user")?.as_f64()? == 1.0
+    assert root.field("memory.used")?.as_u64()? == 724
+    assert root.field("network.eth0.12.out")?.as_u64()? == 400
+    assert root.field("load")?.field("min1")?.as_f64()? == 1.0
+}
+
+test "CSV headers appear once and values with quotes are escaped" {
+    let columns: Vec<str> = []
+    let s = Settings { lines_csv: "host,cpu.user" }
+    let src = line_source(view_fixture(), 10)
+    src.host = "a,\"b"
+    assert line_output(s, src, mut columns)?.starts_with("host,cpu.user\n\"a,\"\"b\",")
+    assert !line_output(s, src, mut columns)?.contains("cpu.user")
+}
+test "CSV expands one group, fixes its header and leaves missing rows empty" {
+    let src = line_source(view_fixture(), 1)
+    let cols: Vec<str> = []
+    let s = Settings { lines_csv: "load,network.eth" }
+    let text = line_output(s, src, mut cols)?
+    assert text.starts_with("load.min1,load.min5,load.min15,load.cpucore,network.eth.interface_name,")
+    assert text.contains("network.eth.bytes_recv") && !text.contains("{")
+    let item = selected_value(src, "network.eth", false)?
+    assert std.json.Cursor.new(item).field("bytes_recv")?.as_u64()? == 300
+    let old = cols.len()
+    src.report.network = []
+    let next = line_output(s, src, mut cols)?
+    assert next.ends_with(",,\n") && next.split(",").len() == old
+    src.report.network = [Flow { name: "first", input: 3, output: 0 }, Flow { name: "second", input: 4, output: 0 }]
+    let other: Vec<str> = []
+    assert (try line_output(Settings { lines_csv: "network" }, src, mut other)).is_err()
+    let plain = line_output(Settings { lines: "network" }, src, mut other)?
+    assert plain.contains("network.first.bytes_recv  3") && plain.contains("network.second.bytes_recv  4")
+}

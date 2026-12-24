@@ -1,0 +1,143 @@
+/// One page, no terminal controls from the machine or its programs.
+namespace hemovane
+
+priv fn template_text(path: str) -> str needs { std.sys.Fs } fails { Usage } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? fail Usage { message: "cannot open template $path" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 65536) ?? fail Usage { message: "expected a template of at most 64 KiB" }
+    std.text.from_utf8_slice(bytes.view_of()) ?? fail Usage { message: "expected a UTF-8 template" }
+}
+
+priv fn fill_template(text: str, src: Served, skip: Vec<str>) -> str fails { Usage } {
+    let out = ""
+    let pos: u64 = 0
+    while pos < text.len() {
+        let start = std.text.find_from(text, "{", pos) ?? text.len()
+        if text[pos..start].contains("}") { fail Usage { message: "unexpected } in template" } }
+        out.push(text[pos..start])
+        if start == text.len() { break }
+        let end = std.text.find_from(text, "}", start + 1) ?? fail Usage { message: "missing } in template" }
+        let key = text[start + 1..end].trim().clone()
+        if skip.contains(canonical(key[0..(key.find(".") ?? key.len())].clone())) { fail Usage { message: "$key is disabled" } }
+        let value = selected_value(src, key, true)?
+        if out.len() + value.len() > 1048576 { fail Usage { message: "template result exceeds 1 MiB" } }
+        out.push(scalar_text(value))
+        pos = end + 1
+    }
+    out
+}
+
+priv fn fetch_meter(mut p: Page, rules: Rules, key: str, label: str, amount: u64, detail: str) {
+    let level = level_for(rules, key, amount)
+    let tone = if level == .Fine { Tone.Good } else { level_tone(level) }
+    let n = (std.num.min(1000, amount) * 20 + 500) / 1000
+    put(mut p, left(shorten(label, 15), 17), .Title)
+    put(mut p, std.text.repeat("▪", n), tone)
+    put(mut p, std.text.repeat("·", 20 - n), .Quiet)
+    put(mut p, "${right(tenths(amount), 7)}%  ", tone)
+    line(mut p, detail, .Plain)
+}
+
+/// The report carries addresses but not link names. Match against the local
+/// route and IPv6 tables when available. Never consult them for remote hosts.
+priv fn address_link(address: str, routes: str, ipv6: str) -> str {
+    if address.contains(":") {
+        for row in ipv6.lines() {
+            let fields = words(row)
+            if fields.len() != 6 || fields[0].len() != 32 { continue }
+            let hex = fields[0]
+            let expanded = ""
+            for i in 0..8 {
+                if i != 0 { expanded.push(":") }
+                expanded.push(hex[i * 4..i * 4 + 4])
+            }
+            let ip = std.sys.Ipv6Addr.parse(expanded) ?? continue
+            if ip.text() == address { return fields[5].clone() }
+        }
+        return "unknown"
+    }
+    let ip = std.sys.Ipv4Addr.parse(address) ?? return "unknown"
+    let octets = ip.octets()
+    let addr = std.sys.Ipv4Addr.from_octets([octets[3], octets[2], octets[1], octets[0]]).bits().to_u64()
+    for row in routes.lines() {
+        let fields = words(row)
+        if fields.len() < 8 { continue }
+        let mask = std.num.parse_u64_radix(fields[7], 16) ?? continue
+        let dest = std.num.parse_u64_radix(fields[1], 16) ?? continue
+        if mask != 0 && (addr & mask) == dest { return fields[0].clone() }
+    }
+    "unknown"
+}
+
+priv fn fetch_addresses(addresses: Vec<str>, routes: str, ipv6: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    for addr in addresses {
+        let ip = std.text.lower(addr)
+        if ip.starts_with("169.254.") || ip.starts_with("127.") || ip == "::1" { continue }
+        if ip.contains(":") && (ip.starts_with("fe8") || ip.starts_with("fe9") || ip.starts_with("fea") || ip.starts_with("feb")) { continue }
+        let link = address_link(ip, routes, ipv6)
+        if link == "lo" || container_link(link) { continue }
+        let family = if ip.contains(":") { "6" } else { "4" }
+        let id = "$link/$family"
+        if seen.contains(id) { continue }
+        seen.push(id)
+        out.push(addr.clone())
+        if out.len() == 4 { break }
+    }
+    out
+}
+
+priv fn vane(mut p: Page, row: u64) {
+    if !p.vane { return }
+    let art = ["      /|", "  <--+-|>", "     |", "   --+--"]
+    put(mut p, left(if row < art.len() { art[row].clone() } else { "" }, 13), .Good)
+}
+
+priv fn fetch_page(mut p: Page, r: Report, rules: Rules, s: Settings) needs { std.sys.Fs } {
+    let x = r.kernel.machine
+    vane(mut p, 0)
+    put(mut p, "hemovane  /  ", .Title)
+    if !s.skip.contains("system") { put(mut p, x.host, .Good) }
+    if !s.skip.contains("uptime") { put(mut p, "    up ${span(r.uptime)}", .Quiet) }
+    end_line(mut p)
+    if !s.skip.contains("system") {
+        vane(mut p, 1)
+        line(mut p, "${x.os}  ${x.kernel}  ${x.arch}", .Plain)
+        vane(mut p, 2)
+        line(mut p, x.cpu_name, .Plain)
+    }
+    let index: u64 = 3
+    if !s.skip.contains("ip") {
+        let routes = if s.connect.is_empty() { slurp("/proc/net/route") } else { "" }
+        let ipv6 = if s.connect.is_empty() { slurp("/proc/net/if_inet6") } else { "" }
+        for addr in fetch_addresses(x.addresses, routes, ipv6) {
+            vane(mut p, index)
+            line(mut p, addr, .Quiet)
+            index += 1
+        }
+    }
+    if p.vane && index == 3 { vane(mut p, index); end_line(mut p) }
+    end_line(mut p)
+    if !s.skip.contains("cpu") { fetch_meter(mut p, rules, "cpu", "Processor", r.cpu, "${r.cores.len()} cores") }
+    let m = r.memory
+    let used = growth(m.available, m.total)
+    if !s.skip.contains("mem") && m.total > 0 { fetch_meter(mut p, rules, "memory", "Memory", share(used, m.total), "${size(used)} / ${size(m.total)}") }
+    if !s.skip.contains("fs") {
+        for f in r.filesystems {
+            if f.first && f.total > 0 { fetch_meter(mut p, rules, "fs.${f.path}", f.path, fullness(f), "${size(f.used)} / ${size(f.total)}  ${f.kind}") }
+        }
+    }
+    if s.top == 0 || s.skip.contains("programlist") || s.skip.contains("processlist") { return }
+    let ui = initial_screen(s)
+    ui.grouped = true
+    let rows = screen_rows(r.tasks, ui)
+    if rows.is_empty() { return }
+    end_line(mut p)
+    line(mut p, "${left("Programs", 17)}${left("CPU", 30)}${left("Memory", 12)}Count", .Title)
+    for i in 0..std.num.min(5, std.num.min(rows.len(), s.top)) {
+        let t = rows[i]
+        let cpu = if s.whole { t.cpu / std.num.max(1, r.cores.len()) } else { t.cpu }
+        fetch_meter(mut p, rules, "cpu", t.name, cpu, "${left(size(t.memory), 12)}${t.pid}")
+    }
+}

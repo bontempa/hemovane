@@ -1,0 +1,63 @@
+namespace hemovane
+
+priv fn reading_description(name: str) -> str {
+    if name == "version" { return "release number" }
+    if name == "quicklook" { return "CPU and memory overview" }
+    if name == "mem" { return "memory in bytes" }
+    if name == "uptime" { return "seconds since boot" }
+    if name == "load" { return "load averages" }
+    if name == "sensors" { return "temperatures" }
+    if name == "network" { return "interface traffic" }
+    if name == "fs" { return "disk space" }
+    if name == "containers" { return "container usage" }
+    if name == "cpu" { return "processor time" }
+    if name == "percpu" { return "time per core" }
+    if name == "memswap" { return "swap space" }
+    if name == "diskio" { return "disk traffic and delay" }
+    if name == "gpu" { return "graphics processors" }
+    if name == "processcount" { return "task counts" }
+    if name == "processlist" { return "individual processes" }
+    if name == "programlist" { return "processes grouped by name" }
+    if name == "connections" { return "socket counts" }
+    if name == "alert" { return "open and recent alerts" }
+    if name == "folders" { return "folder sizes" }
+    if name == "ports" { return "connection checks" }
+    if name == "amps" { return "watched programs" }
+    if name == "ip" { return "local address" }
+    if name == "system" { return "operating system and machine" }
+    if name == "wifi" { return "wireless signal" }
+    if name == "raid" { return "disk arrays" }
+    if name == "smart" { return "drive health" }
+    if name == "irq" { return "interrupts" }
+    if name == "now" { return "reading time" }
+    if name == "vms" { return "virtual machines" }
+    if name == "cloud" { return "cloud instance" }
+    if name == "npu" { return "neural processors" }
+    if name == "mpp" { return "video encoders and decoders" }
+    if name == "public_ip" { return "public address" }
+    if name == "peers" { return "other machines" }
+    if name == "insight" { return "health report" }
+    if name == "export" { return "delivery status" }
+    "dashboard reading"
+}
+
+priv fn list_output() -> str {
+    let out = "Readings (mem also accepts memory)\n"
+    for n in reading_names() { out.push("  ${left(n, 17)}${reading_description(n)}\n") }
+    out.push("\nExports\n  csv              append rows with a header\n  json             append one object per line\n")
+    out
+}
+
+/// Only constants from the catalog and fixed outcomes may leave this function.
+priv fn diagnostic(src: Served) -> str {
+    let out = "# hemovane $VERSION\n\n| Reading | Result |\n| --- | --- |\n"
+    for n in reading_names() {
+        let state = "unavailable"
+        if terminal_reading(src, n) is .Some(body) {
+            let c = std.json.Cursor.new(body)
+            state = if (try c.skip_value()).is_ok() && c.at_end() { "ok" } else { "invalid" }
+        }
+        out.push("| $n | $state |\n")
+    }
+    out
+}

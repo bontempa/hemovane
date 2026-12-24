@@ -31,7 +31,7 @@ priv fn save_reading(path: str, r: Report, mut ui: Screen, mut failed: bool) nee
     failed = true
 }
 
-priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
+priv fn run_live(s: Settings, login: str, core: bool) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
     let local = s.connect.is_empty()
     let watchers: Vec<Watcher> = []
     defer stop_watchers(move watchers)
@@ -55,7 +55,13 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Rand
     control("[?1049h")
     control("[?25l")
 
-    let ui = Screen { top: s.top, order: s.order, remote: s.connect.clone() }
+    let ui = initial_screen(s)
+    ui.by_core = core
+    let beats: u64 = 0
+    let jobs: Vec<Errand> = []
+    defer jobs.drain_with { move job => end_errand(move job) }
+    let target = s.connect.clone()
+    let password = s.password_file.clone()
     let engines = open_engines()
     defer close_engines(move engines)
     let previous: Option<Snapshot> = .None
@@ -71,10 +77,10 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Rand
     let export_failed = false
     let width: u64 = 0
     let height: u64 = 0
-    let dirty = true
+    let dirty = false
     if local {
         previous = .Some(take_snapshot(mut engines, s.skip))
-        std.sys.Clock.sleep(std.time.millis(300))
+        due = std.sys.Clock.now() + 300000000
     }
     while !ui.quit {
         let ticks = std.sys.Clock.now()
@@ -85,44 +91,86 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Rand
             dirty = true
             if ui.quit { return }
         }
-        if ticks >= due && !ui.paused {
-            if previous is .Some(before) {
+        if ui.ask {
+            ui.ask = false
+            if !ui.remote.is_empty() { ui.note = "Health requests are local only" }
+            else if ask_insight(mut watchers[0].insight, ticks, wall_seconds()) {
+                ui.note = "Writing health report"
+                ui.refresh = true
+            } else { ui.note = "Check [ai] or try again later" }
+        }
+        if target != ui.remote {
+            cancel_remote(mut jobs)
+            target = ui.remote.clone()
+            last = .None
+            rows = []
+            starts = Map.new()
+            ui.kernel_ids = Map.new()
+            ui.cursor = 0
+            ui.refresh = true
+            ui.stale = false
+        }
+        if ui.refresh { due = 0; ui.refresh = false }
+        if !jobs.is_empty() {
+            if poll_errand(mut jobs[0], ticks) is .Some(result) {
+                cancel_remote(mut jobs)
+                if from_json(result.text) is .Some(remote) {
+                    ui.now = wall_seconds()
+                    save_reading(s.export, remote, mut ui, mut export_failed)
+                    last = .Some(remote.clone())
+                    ui.stale = false
+                    ui.rebuild = true
+                } else { ui.stale = true }
+                beats += 1
+                dirty = true
+            }
+        }
+        if ticks >= due && (!ui.paused || due == 0) && jobs.is_empty() && (s.stop_after == 0 || beats < s.stop_after) {
+            if !ui.remote.is_empty() {
+                let made = remote_job(ui.remote, password, login, ticks)
+                match move made {
+                    .Some(job) => jobs.push_linear(move job)
+                    .None => { ui.stale = true; beats += 1; dirty = true }
+                }
+            } else if previous is .Some(before) {
                 let after = take_snapshot(mut engines, s.skip)
                 let r = compare(before, after, page, hz, ui.order)
                 ui.now = wall_seconds()
                 observe(mut watchers[0], mut r, ui.now)
                 save_reading(s.export, r, mut ui, mut export_failed)
                 starts = Map.new()
-                for t in after.processes { starts.insert(t.pid, t.started) }
+                ui.kernel_ids = Map.new()
+                for t in after.processes {
+                    starts.insert(t.pid, t.started)
+                    if t.kernel_thread { ui.kernel_ids.insert(t.pid, true) }
+                }
                 previous = .Some(move after)
                 last = .Some(move r)
                 ui.rebuild = true
-            } else if fetch_report(s) is .Some(remote) {
-                ui.now = wall_seconds()
-                save_reading(s.export, remote, mut ui, mut export_failed)
-                last = .Some(remote.clone())
-                ui.stale = false
-                ui.rebuild = true
-            } else { ui.stale = true }
-            due = std.sys.Clock.now() + s.interval * 1000000000
-            dirty = true
+                beats += 1
+                dirty = true
+            }
+            due = ticks + s.interval * 1000000000
         }
         let window = std.sys.Tty.winsize(tty)?
-        if width != window.cols.to_u64() || height != window.rows.to_u64() || dirty {
+        if (last is .Some(_) || ui.stale || !ui.panel.is_empty()) && (width != window.cols.to_u64() || height != window.rows.to_u64() || dirty) {
             width = window.cols.to_u64()
             height = window.rows.to_u64()
             // Leave the final cell clear: EL on a pending wrap erases it on some terminals.
             let p = new_page(std.num.max(2, width) - 1, color, true)
+            p.ascii = s.ascii
+            p.no_bold = s.no_bold
             p.max_rows = std.num.max(height, 1)
             if last is .Some(r) {
                 if ui.rebuild {
+                    if ui.automatic { ui.order = pressure_order(r) }
                     rows = screen_rows(r.tasks, ui)
                     ui.rebuild = false
                 }
                 draw(mut p, r, rows, mut ui)
             } else {
                 if ui.panel == "help" || ui.panel == "sections" { draw_panel(mut p, mut ui) }
-                else { line(mut p, "not answering: ${s.connect}", .Warn) }
+                else { line(mut p, "not answering: ${ui.remote}", .Warn) }
                 draw_footer(mut p, ui)
             }
             let frame = std.bytes.Bytes.new()
@@ -134,10 +182,12 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Rand
             std.sys.Stdio.write_out(frame.view_of())?
             dirty = false
         }
+        if s.stop_after > 0 && beats >= s.stop_after { return }
         // winsize has no poll descriptor: check it four times a second, without redrawing.
         let now = std.sys.Clock.now()
         let wait_ns: u64 = 250000000
-        if !ui.paused { wait_ns = std.num.min(wait_ns, growth(now, due)) }
+        if !jobs.is_empty() { wait_ns = 10000000 }
+        else if !ui.paused { wait_ns = std.num.min(wait_ns, growth(now, due)) }
         if !pending.is_empty() { wait_ns = std.num.min(wait_ns, growth(now, expiry)) }
         if local { wait_ns = std.num.min(wait_ns, wait_watcher(watchers[0], now)) }
         let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns))?
@@ -152,14 +202,54 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Rand
                 // A pasted y must not confirm a question we have not even drawn yet.
                 if k == "y" && dirty && (ui.panel == "TERM" || ui.panel == "KILL") { continue }
                 if (k == "k" || k == "+" || k == "-") && ui.panel.is_empty() && (width < 40 || height < 10) { continue }
+                if k == "enter" && ui.browse && ui.remote.is_empty() && ui.panel.is_empty() {
+                    if last is .Some(r) {
+                        if chosen_peer(ui, r.extras.peers) is .Some(peer) {
+                            password = peer_password(watchers[0].rules, peer)
+                            ui.remote = peer.address.clone()
+                            ui.note = ""
+                            dirty = true
+                            break
+                        }
+                    }
+                }
                 handle_key(mut ui, k, rows, starts)
                 if ui.quit { return }
                 if ui.rebuild {
-                    if last is .Some(r) { rows = screen_rows(r.tasks, ui) }
+                    if last is .Some(r) {
+                        if ui.automatic { ui.order = pressure_order(r) }
+                        rows = screen_rows(r.tasks, ui)
+                    }
                     ui.rebuild = false
                 }
                 dirty = true
             }
         }
     }
+}
+/// Only reuse credentials when both name and endpoint match the settings.
+priv fn peer_password(rules: Rules, peer: Peer) -> str {
+    if peer.found { return "" }
+    let address = ""
+    let path = ""
+    for e in entries_of(rules, "peer", peer.name) {
+        if e.key == "url" { address = e.value.clone() }
+        if e.key == "password_file" { path = e.value.clone() }
+    }
+    if address == peer.address { path } else { "" }
+}
+
+/// Keep the resolver and the remote HTTP deadline outside the screen loop.
+priv fn remote_job(address: str, password: str, login: str, now: u64) -> Option<Errand> needs { std.sys.Process } {
+    if !login.is_empty() { return send_errand([self_program(), "--terminal-login", address.clone()], login, REPORT_MAX, now, 4) }
+    let args: Vec<str> = [self_program(), "--connect", address.clone(), "--json", "--top", "100000"]
+    if !password.is_empty() { args.push("--password-file"); args.push(password.clone()) }
+    send_errand(args, "", REPORT_MAX, now, 4)
+}
+
+priv fn cancel_remote(mut jobs: Vec<Errand>) needs { std.sys.Process } {
+    if jobs.is_empty() { return }
+    let index = jobs.len() - 1
+    let job = jobs.remove(index) ?? return
+    end_errand(move job)
 }

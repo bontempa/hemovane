@@ -32,7 +32,9 @@ class Terminal:
         def tty():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-        self.proc = subprocess.Popen([BINARY, '--interval', '60', *args], stdin=slave,
+        self.config = tempfile.NamedTemporaryFile(dir=os.environ.get('TMPDIR'))
+        flags = [] if '--config' in args else ['--config', self.config.name]
+        self.proc = subprocess.Popen([BINARY, *flags, '--interval', '60', *args], stdin=slave,
                                      stdout=slave, stderr=slave, env=env, preexec_fn=tty)
         os.close(slave)
 
@@ -63,13 +65,16 @@ class Terminal:
         return clean
 
     def finish(self, stop):
-        if isinstance(stop, bytes):
+        if stop is None:
+            pass
+        elif isinstance(stop, bytes):
             os.write(self.fd, stop)
         else:
             self.proc.send_signal(stop)
         assert self.proc.wait(timeout=5) == 0
         assert termios.tcgetattr(self.fd) == self.orig
         os.close(self.fd)
+        self.config.close()
 
 
 def exercise(t):
@@ -103,6 +108,55 @@ def exercise(t):
     t.frame(b'\x7f', 'typ_')
     t.frame(b'\x15NO-MATCH-823967\r', 'no matches')
     t.frame(b'\x1b', 'cpu%')
+
+
+def new_keys(t):
+    t.frame(b'0', 'Whole machine')
+    t.frame(b'0', 'Per core')
+    assert re.search(r'hemovane  \d\d:\d\d:\d\d', t.frame(b'N'))
+    t.frame(b'N')
+    t.frame(b's', '[memory]')
+    t.frame(b'c', '[cpu]')
+    t.frame(b'//(a*)*b/\r', 'CPU ')
+    t.frame(b'M', 'Filter range reset')
+    t.frame(b'E')
+    t.frame(b'//[/\r', 'missing ]')
+    t.frame(b'\x1b')
+    t.frame(b'h', 'help')
+    t.frame(b'\x1b[6~')
+    t.frame(b'\x1b[5~', 'c cpu')
+    t.frame(b'\x1b[F', 'Enter open')
+    t.frame(b'\x1b[H', 'c cpu')
+    t.frame(b'\x1b')
+    t.frame(b'A', '[auto:')
+    t.frame(b'o', '[core]')
+    t.frame(b'c', '[cpu]')
+    t.frame(b'K', 'threads hidden')
+    t.frame(b'K', 'threads shown')
+    assert 'cpu%' not in t.frame(b'2')
+    t.frame(b'2', 'cpu%')
+    t.frame(b'6', 'Mean graphics')
+    t.frame(b'6', 'Individual graphics')
+    for key in b'TUUTFF':
+        t.frame(bytes([key]))
+    t.frame(b'>', 'cmd')
+    t.frame(b'\x1b[C', 'cmd')
+    t.frame(b'\x1b[D', 'cmd')
+    t.frame(b'<', 'cmd')
+    t.frame(b'a', 'name')
+    t.frame(b'\x1b[14~', 'filter /')
+    t.frame(b'NO-MATCH-823967\r', 'no matches')
+    t.frame(b'E', 'cpu%')
+    t.frame(b'H', '[ai]')
+    t.frame(b'\x12', 'cpu%')
+    t.frame(b'\x1b[15~', 'cpu%')
+    t.frame(b'v', 'sections')
+    for _ in range(6):
+        t.frame(b'\x1b[B')
+    for key in b'yzABCDEF':
+        t.frame(bytes([key]), chr(key) + ' -')
+        t.frame(bytes([key]), chr(key) + ' +')
+    t.frame(b'\r', 'cpu%')
 
 
 def actions(tmp, ignore):
@@ -150,16 +204,41 @@ if __name__ == '__main__':
     for w, h, stop in [(200,60,b'q'), (120,40,b'\x03'), (80,24,signal.SIGTERM), (40,12,signal.SIGHUP)]:
         term = Terminal(w, h, color=w == 200)
         text = term.frame(expect='cpu%')
-        if DUMPS and w in (80,120,200):
-            (DUMPS/f'screen-{w}.txt').write_text(text+'\n')
+        if DUMPS:
+            (DUMPS/f'terminal-{w}x{h}.txt').write_text(text+'\n')
+        new_keys(term)
         if w == 120:
             exercise(term)
             for width, height in [(40,12), (80,24), (200,60), (120,40)]:
                 term.resize(width,height)
                 term.frame(expect='cpu%')
         term.finish(stop)
-        print(w, h, 'restored', stop)
-    remote = Terminal(80, 24, '--connect', '127.0.0.1:61269')
+        style = Terminal(w, h, '--sort', 'core', '--no-cursor', '--arrow-sort', '--ascii',
+                         '--no-bold', '--whole', '--focus', 'sleep', '--disk', 'latency', '--clock', '%T')
+        snapshot = style.frame(expect='[core]')
+        assert snapshot.isascii() and not re.search(r'^>\s*\d+', snapshot, re.M)
+        style.frame(b'\x1b[C', '[cpu]')
+        style.frame(b'\x1b[D', '[core]')
+        assert 'details' not in style.frame(b'\r').splitlines()[0]
+        style.finish(b'q')
+        for other in (b'q', b'\x03', signal.SIGTERM, signal.SIGHUP):
+            if other != stop:
+                extra = Terminal(w, h)
+                extra.frame(expect='cpu%')
+                extra.finish(other)
+        print(w, h, 'restored after q, Ctrl-C, SIGTERM and SIGHUP')
+    limited = Terminal(80, 24, '--stop-after', '1')
+    limited.frame(expect='cpu%')
+    limited.finish(None)
+    browser = Terminal(80, 24, '--browse')
+    browser.frame(expect='machines')
+    browser.frame(b'2', '[state]')
+    browser.frame(b'3', '[online first]')
+    browser.frame(b'1', '[name]')
+    browser.frame(b'\x1b[B')
+    browser.frame(b'\x1b[A')
+    browser.finish(b'q')
+    remote = Terminal(80, 24, '--connect', 'http://127.0.0.1:61369')
     remote.frame(expect='not answering')
     remote.frame(b'k', 'not answering')
     assert 'TERM' not in remote.frame(b'h', 'help')

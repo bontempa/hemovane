@@ -4,7 +4,7 @@ priv fn help_lines(ui: Screen) -> Vec<str> {
     let lines: Vec<str> = [
         "c cpu   m memory   p pid   n name"
         "u user  t CPU time  i disk I/O"
-        "arrows / PgUp PgDn / Home End  select"
+        "Up Down PgUp PgDn Home End  select"
         "Enter details   / filter (* wildcard)"
         "Ctrl-U clear filter input   g group"
         "v sections   [ ] scroll device rows"
@@ -12,20 +12,35 @@ priv fn help_lines(ui: Screen) -> Vec<str> {
         "d disk bytes/ops/wait   f free/used"
         "a full command   space pause   q quit"
     ]
-    if ui.remote.is_empty() && !ui.grouped {
+    if ui.remote.is_empty() && !ui.grouped && !ui.browse && !ui.no_cursor {
         lines.push("k TERM (confirm), again for KILL")
         lines.push("+ raise priority   - lower priority")
     }
+    lines.push("s next sort   0 whole CPU   N clock")
+    lines.push("/expr/ regex    M reset filter range")
+    lines.push("* pinned program   F4 edit filter")
+    lines.push("A automatic sort   o sort by core")
+    lines.push("K kernel threads (local)   E clear")
+    lines.push("2 top only   6 mean GPU   F °C/°F")
+    lines.push("T combine in/out   U totals (or r)")
+    lines.push(if ui.arrow_sort { "Left Right change sort" } else { "Left Right scroll views or command" })
+    lines.push("< > scroll command   F4 filter")
+    lines.push("H health report   Ctrl-R/F5 refresh")
+    lines.push("h help   Esc back/clear   Ctrl-C quit")
+    lines.push("Panels: arrows PgUp PgDn Home End Esc")
+    lines.push("Filter: Backspace edit, Enter apply")
+    lines.push("Browse: 1 name  2 state  3 online")
+    lines.push("Up/Down pick, Enter open, q return")
     lines
 }
 
 priv fn section_lines(ui: Screen) -> Vec<str> {
-    let names = ["cpu", "memory", "swap", "load", "pressure", "network", "disks", "sockets", "temperature", "fans", "battery", "graphics", "raid", "drives", "storage", "containers", "folders", "probes", "watches", "alerts", "machine", "interrupts", "wireless", "processes"]
+    let names = ["cpu", "memory", "swap", "load", "pressure", "network", "disks", "sockets", "temperature", "fans", "battery", "graphics", "raid", "drives", "storage", "containers", "folders", "probes", "watches", "alerts", "machine", "interrupts", "wireless", "processes", "VMs", "cloud", "neural", "video", "public IP", "exports", "peers", "health"]
     let lines: Vec<str> = []
-    for i in 0..12 {
+    for i in 0..16 {
         let row = ""
         for j in 0..2 {
-            let at = i + 12 * j
+            let at = i + 16 * j
             let key = SECTION_KEYS[at..at + 1].clone()
             let mark = if ui.hidden.contains(key) { "-" } else { "+" }
             row.push("$key $mark ${left(names[at], 14)}")
@@ -72,6 +87,7 @@ priv fn draw_panel(mut p: Page, mut ui: Screen) {
         else if ui.detail is .Some(t) { detail_lines(t, ui.grouped, p.cols) }
         else { ["process exited"] }
     let room = growth(2, p.max_rows)
+    ui.panel_page = std.num.max(1, room)
     ui.panel_offset = std.num.min(ui.panel_offset, growth(room, lines.len()))
     for i in ui.panel_offset..std.num.min(lines.len(), ui.panel_offset + room) { line(mut p, lines[i], .Plain) }
 }
