@@ -1,0 +1,195 @@
+namespace hemovane
+
+priv fn fixture_check_report() -> Report {
+    Report { cpu: 0, cores: [100, 200], memory: Memory {}, load: "", uptime: 0, network: [], disks: [], filesystems: [], sensors: [], task_count: 0, tasks: [], containers: .None }
+}
+
+test "checks: reject invalid input with line and use exact mount limits" {
+    let c = parse_rules("[limits]\nfs = off\nfs./home = 10 20 30 # override\n")?
+    assert level_for(c, "fs./home", 300) == .Critical
+    assert level_for(c, "fs./home2", 900) == .Fine
+    assert level_for(c, "battery.AC", 150) == .Warning
+    for bad in ["[oops]", "cpu = 1 2", "cpu = 1 2 1001", "load9 = off", "fs = 3 2 1", "[probe bad]\ntarget = tcp://x:0", "[watch bad]\nrun = pwd"] {
+        let .Err(err) = try parse_rules("[limits]\n$bad") else { assert false; return }
+        assert err.message.contains("line ")
+    }
+}
+
+test "checks: hold both edges, skip warmup, select names not command lines and queue once" {
+    let r = fixture_check_report()
+    r.tasks = [Task { pid: 1, name: "app", state: "S", command: "password", cpu: 10, memory: 0, threads: 1 }]
+    let c = parse_rules("[general]\non_close = yes\n[actions]\nwarning.cpu = echo {level} x{subject} {value} {host} {time}")?
+    let b = Logbook {}
+    r.cpu = 900
+    r.kernel.machine.host = "a b;{time}"
+    for now in [1u64, 12, 23, 32] { update_alerts(c, mut b, mut r, now); assert r.alerts.is_empty() }
+    update_alerts(c, mut b, mut r, 33)
+    assert r.alerts.len() == 1
+    assert r.alerts[0].culprits[0] == "app"
+    assert b.queued.len() == 1
+    let queued = b.queued.pop_front() ?? []
+    assert queued.len() == 6
+    assert queued[4] == "a b;{time}"
+    r.cpu = 849
+    update_alerts(c, mut b, mut r, 34)
+    r.cpu = 850
+    update_alerts(c, mut b, mut r, 35)
+    r.cpu = 800
+    update_alerts(c, mut b, mut r, 36)
+    update_alerts(c, mut b, mut r, 45)
+    assert r.alerts[0].ended is .None
+    update_alerts(c, mut b, mut r, 46)
+    assert b.queued.len() == 1
+    let close_args = b.queued.pop_front() ?? []
+    assert close_args[1] == "fine"
+    assert r.alerts[0].ended == .Some(46)
+}
+
+test "checks: open before closed and retain 200 but return 50" {
+    let r = fixture_check_report()
+    let c = Rules { skip: 0, hold: 0 }
+    let b = Logbook {}
+    for i in 0..410 {
+        r.cpu = if i % 2 == 0 { 990 } else { 0 }
+        update_alerts(c, mut b, mut r, i)
+    }
+    assert b.closed.len() == 200
+    r.memory = Memory { total: 100, available: 5 }
+    update_alerts(c, mut b, mut r, 410)
+    assert r.alerts.len() == 50
+    assert r.alerts[0].subject == "memory"
+    assert r.alerts[1].ended == .Some(409)
+}
+
+test "checks: native limits, shares and unmeasurable resources" {
+    let r = fixture_check_report()
+    r.load = "5 2 4"
+    r.network = [Flow { name: "eth", input: 85, output: 0, speed: 800, errors_out: 6 }]
+    r.disks = [Flow { name: "sda", input: 0, output: 0, read_wait: 31000 }]
+    r.filesystems = [Filesystem { path: "/", first: true, kind: "ro", total: 1, used: 1, available: 0, read_only: true }]
+    r.sensors = [Sensor { name: "cold", milli: 25000, high: 20000, critical: 30000 }]
+    r.hardware.drives = .Some([Drive { name: "d", model: "", healthy: .Some(false) }])
+    r.hardware.raids = [Raid { name: "md0", level: "1", running: true, present: 1, expected: 2 }]
+    r.kernel.connections = Connections { tracked: 900, tracked_max: 1000 }
+    r.hardware.batteries = [Battery { name: "b", charge: 40, charging: false }]
+    r.containers = .Some([Crate { name: "box", image: "", status: "", age: 0, cpu: 1700, cpu_limit: 2000, memory: 100, memory_limit: 100 }])
+    let items = alert_readings(Rules {}, r)
+    assert items.len() == 12
+    assert items[0].level == .Warning
+    assert items[1].level == .Critical
+}
+
+test "checks: wildcard groups, HTTP errors and first line only" {
+    let c = parse_rules("[watch tasks]\ncommand = *work?r*\nmin = 2\nmax = 3\n[probe local]\ntarget = http://localhost/")?
+    let tasks: Vec<Task> = [Task { pid: 2, name: "abc", command: "a worker 1", state: "R", cpu: 55, memory: 47, threads: 1 }]
+    let row = watch_row(c, c.specs[0], "", tasks)
+    assert row.count == 1 && row.memory == 47 && row.cpu == 55 && row.level == .Warning
+    let web = check_decode(c.specs[1], "404 0.015", 0)
+    assert web.failed && web.amount == .Some(15)
+    assert check_decode(c.specs[0], "first\nsecond", 0).note == "first"
+    assert !check_match("abc", "abcd") && check_match("*a*b*", "xxabbbc")
+}
+
+test "checks: individual disabled levels and bounded folder list" {
+    let c = parse_rules("[limits]\ncpu = off 85 off\ntemperature = off\n")?
+    assert level_for(c, "cpu", 800) == .Fine
+    assert level_for(c, "cpu", 1000) == .Warning
+    assert temperature_level(c, Sensor { name: "hot", milli: 104000, critical: 100000 }) == .Fine
+    let config = ""
+    for i in 0..10 { config.push("[folder /$i]\n") }
+    let settings = parse_rules(config)?
+    assert settings.specs.len() == 10 && settings.specs[9].interval == 300
+    config.push("[folder /other]")
+    let .Err(err) = try parse_rules(config) else { assert false; return }
+    assert err.message.starts_with("line 11:")
+}
+
+test "checks: escalation replaces one open alert and uses the specific action" {
+    let c = parse_rules("[general]\nskip = 0\nhold = 2\n[actions]\nwarning = echo all\ncritical = echo all\ncritical.cpu = echo cpu")?
+    let b = Logbook {}
+    let r = fixture_check_report()
+    r.cpu = 900
+    update_alerts(c, mut b, mut r, 10)
+    update_alerts(c, mut b, mut r, 12)
+    r.cpu = 990
+    update_alerts(c, mut b, mut r, 13)
+    assert r.alerts[0].level == .Warning
+    update_alerts(c, mut b, mut r, 15)
+    assert r.alerts.len() == 2 && r.alerts[0].level == .Critical
+    assert r.alerts[1].ended == .Some(15)
+    assert b.queued.len() == 2
+    let last = b.queued.pop_back() ?? []
+    assert last[1] == "cpu"
+}
+
+test "checks: removing one comment marker from the complete example keeps all defaults" {
+    let example = provide { std.sys.SystemFs } { std.sys.Fs.read_text("hemovane.example.conf")? }
+    let text = ""
+    for line in example.split("\n") {
+        if !line.is_empty() { assert line.starts_with("#"); text.push(line[1..]) }
+        text.push("\n")
+    }
+    let parsed = parse_rules(text)?
+    let base = Rules {}
+    assert parsed.hold == base.hold && parsed.skip == base.skip && parsed.timeout == base.timeout && parsed.close == base.close
+    assert parsed.hooks.is_empty() && parsed.specs.is_empty() && parsed.executable == 0
+    assert parsed.thresholds.len() == 21
+    for t in parsed.thresholds { assert t.limits == defaults_for(t.key) }
+}
+
+test "checks: scale human units, reject overflow and preserve source line" {
+    let c = parse_rules("[limits]\ncpu = 70.5% 88 95.1\nbattery = 30% 15.5% 5\ndisk = 1.25 12.5 30\nload5 = 0.7 1 2\ntemperature = 70.5 80 90\nfolder = 1K 1.5M 2T")?
+    assert configured(c, "cpu").low == 705 && configured(c, "cpu").high == 951
+    assert configured(c, "battery.bat0").mid == 155
+    assert configured(c, "disk.sda").mid == 12500
+    assert configured(c, "load5").low == 700
+    assert configured(c, "temperature").low == 70500
+    let f = configured(c, "folder")
+    assert f.low == 1024 && f.mid == 1572864 && f.high == 2199023255552
+    for bad in ["cpu = 1 2 100.01%", "battery = 101 9 5", "disk = 1 2 18446744073709552", "temperature = 10 20 251", "folder = 0 1 16777216T", "load15 = 0 1 nan", "cpu = 0 1 -5"] {
+        let .Err(err) = try parse_rules("# comment\n[limits]\n$bad") else { assert false; return }
+        assert err.message.starts_with("line 3:")
+    }
+}
+
+test "checks: sensor high, critical, both, equal and absent remain ordered" {
+    let c = Rules {}
+    let s = Sensor { name: "package", milli: 91000, high: 95000 }
+    assert temperature_level(c, s) == .Careful
+    s.milli = 95000
+    assert temperature_level(c, s) == .Warning
+    s.high = 0
+    s.critical = 65000
+    let cold = sensor_limits(c, s)
+    assert cold.low <= cold.mid && cold.mid <= cold.high && cold.high == 65000
+    s.high = 97000
+    s.critical = 105000
+    s.milli = 99000
+    assert temperature_level(c, s) == .Warning
+    s.high = 105000
+    assert temperature_level(c, s) == .Careful
+    s.milli = 105000
+    assert temperature_level(c, s) == .Critical
+    s.high = 0
+    s.critical = 0
+    assert sensor_limits(c, s) == defaults_for("temperature")
+}
+
+test "checks: repeated mounts don't alert; values carry human units" {
+    let r = fixture_check_report()
+    r.filesystems = [Filesystem { path: "/", kind: "ext4", first: true, total: 100, used: 90, available: 10 }, Filesystem { path: "/bind", kind: "ext4", first: false, total: 100, used: 90, available: 10 }]
+    r.sensors = [Sensor { name: "package", milli: 88000 }]
+    r.disks = [Flow { name: "sda", input: 0, output: 0, write_wait: 12500 }]
+    r.checks.folders = [Folder { path: "/log", size: .Some(5368709120) }]
+    let rows = alert_readings(parse_rules("[limits]\ndisk = 5 10 20")?, r)
+    assert rows.len() == 4
+    assert rows[0].value == "90.0%" && rows[1].value == "88.0 °C"
+    assert rows[2].value == "12.5 ms" && rows[3].value == "5.0 GB"
+}
+
+test "checks: accept commands only from root or our own user" {
+    assert trusted_owner(0, 1010)
+    assert trusted_owner(1010, 1010)
+    assert !trusted_owner(1009, 1010)
+    assert !trusted_owner(1009, 0)
+}

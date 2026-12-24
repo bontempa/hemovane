@@ -1,0 +1,94 @@
+/// A pool scope joins before it returns. Instead retain only four process handles
+/// and check them with try_wait and a zero-timeout read at each sample.
+namespace hemovane
+
+pub struct CheckJob {
+    pub child: std.sys.IoChild
+    pub index: u64
+    pub deadline: u64
+}
+
+/// /proc/self/exe names the running inode even after an upgrade or unlink.
+/// Never execute a replacement at the string returned by Process.self_path().
+priv fn check_args(s: CheckSpec, seconds: u64) -> Vec<str> {
+    if s.kind == "watch" { return s.args.clone() }
+    if s.kind == "folder" { return ["/proc/self/exe", "--helper", "folder", s.name.clone(), "$seconds"] }
+    if s.target.starts_with("tcp://") { return ["/proc/self/exe", "--helper", "tcp", s.target[6..].clone(), "$seconds"] }
+    if s.target.starts_with("ping:") { return ["ping", "-n", "-c", "1", "-w", "$seconds", "--", s.target[5..].clone()] }
+    ["curl", "-q", "-gs", "--noproxy", "*", "--proto", "=http,https", "--max-time", "$seconds", "-o", "/dev/null", "-w", "%{http_code} %{time_total}", "--", s.target.clone()]
+}
+
+priv fn spawn_check(args: Vec<str>, index: u64, time: u64, seconds: u64, timed: bool) -> Option<CheckJob> needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .Null
+    if index == std.u64.MAX { options.stdout = .Null }
+    let argv: Vec<str> = []
+    if timed { argv.push("/usr/bin/timeout"); argv.push("--foreground"); argv.push("-k"); argv.push("1"); argv.push("--"); argv.push("$seconds") }
+    for a in args { argv.push(a.clone()) }
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), options) ?? return .None
+    .Some(CheckJob { child: move child, index: index, deadline: time + (seconds + 1) * 1000000000 })
+}
+
+priv fn end_check(move job: CheckJob) needs { std.sys.Process } {
+    let CheckJob { child, index: _, deadline: _ } = move job
+    child.abort()
+}
+
+priv fn poll_checks(mut w: Watcher, time: u64) needs { std.sys.Process } {
+    let i: u64 = 0
+    while i < w.jobs.len() {
+        let index = w.jobs[i].index
+        let exit = w.jobs[i].child.try_wait() ?? .Some(.Unknown)
+        let text = ""
+        if index != std.u64.MAX {
+            let data = std.bytes.Bytes.new()
+            let got = w.jobs[i].child.read_stdout_within(mut data, 0) ?? 0
+            if got > 0 { text = std.text.from_utf8_lossy(data.view_of()[0..std.num.min(got, 2048)]) }
+        }
+        if exit is .None && time < w.jobs[i].deadline && text.is_empty() { i += 1; continue }
+        let code: u64 = if exit is .Some(.Code(status)) { status.to_u64() } else if text.is_empty() { 124 } else { 0 }
+        if index != std.u64.MAX {
+            let spec = w.rules.specs[index]
+            w.cache[index] = check_decode(spec, text, code)
+            w.cache[index].due = time + spec.interval * 1000000000
+        }
+        let job = w.jobs.remove(i) ?? break
+        end_check(move job)
+    }
+}
+
+priv fn start_checks(mut w: Watcher, time: u64) needs { std.sys.Process, std.sys.Clock } {
+    let budget = std.sys.Clock.now() + 2000000
+    let n = w.rules.specs.len()
+    let seconds = w.rules.timeout
+    while w.jobs.len() < 4 && !w.log.queued.is_empty() {
+        if std.sys.Clock.now() > budget { return }
+        let args = w.log.queued.pop_front() ?? break
+        let result = spawn_check(args, std.u64.MAX, time, seconds, true)
+        match move result { .Some(job) => w.jobs.push_linear(move job), .None => () }
+    }
+    for _ in 0..n {
+        if w.jobs.len() >= 4 || std.sys.Clock.now() > budget { break }
+        let i = w.cursor
+        w.cursor = (i + 1) % n
+        if w.cache[i].running || time < w.cache[i].due { continue }
+        let spec = w.rules.specs[i]
+        if spec.kind == "watch" && spec.args.is_empty() { continue }
+        let args = check_args(spec, seconds)
+        let result = spawn_check(args, i, time, seconds, spec.kind == "watch")
+        match move result {
+            .Some(job) => { w.jobs.push_linear(move job); w.cache[i].running = true }
+            .None => { w.cache[i] = CheckResult { failed: true, note: "${args[0]} unavailable", due: time + spec.interval * 1000000000 } }
+        }
+    }
+}
+
+pub fn stop_watcher(move w: Watcher) needs { std.sys.Process } {
+    let Watcher { jobs, .. } = move w
+    jobs.drain_with { move job => end_check(move job) }
+}
+
+priv fn stop_watchers(move watchers: Vec<Watcher>) needs { std.sys.Process } {
+    watchers.drain_with { move w => stop_watcher(move w) }
+}

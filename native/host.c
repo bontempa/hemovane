@@ -53,3 +53,45 @@ int32_t hemovane_signal(int32_t fd, int32_t sig) {
 int32_t hemovane_priority(uint64_t pid, int64_t nice) {
     return setpriority(PRIO_PROCESS, (id_t)pid, (int)nice) ? errno : 0;
 }
+
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <signal.h>
+
+// Empty name: inspect the open descriptor itself. Otherwise only one child, no links.
+// Answers 0, or an errno so that a file deleted meanwhile can be told from a refusal.
+int32_t hemovane_check_stat(int32_t fd, const uint8_t *name, size_t len,
+                            uint64_t *out, size_t count) {
+    struct stat st;
+    char part[256];
+    if (count < 6 || len >= sizeof part) return -1;
+    if (len) {
+        if (memchr(name, 0, len) || memchr(name, '/', len)) return -1;
+        memcpy(part, name, len);
+        part[len] = 0;
+        if (fstatat(fd, part, &st, AT_SYMLINK_NOFOLLOW)) return errno;
+    } else if (fstat(fd, &st)) return -1;
+    if (st.st_blocks < 0) return -1;
+    out[0] = st.st_blocks;
+    out[1] = st.st_uid;
+    out[2] = st.st_dev;
+    out[3] = st.st_ino;
+    out[4] = st.st_nlink;
+    out[5] = S_ISDIR(st.st_mode);
+    return 0;
+}
+
+// Helper process only. Even a blocked libc resolver must have a deadline.
+void hemovane_check_alarm(uint64_t seconds) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGALRM);
+    signal(SIGALRM, SIG_DFL);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    alarm((unsigned)seconds);
+}
+
+// Fs.list materializes the whole directory before an entry budget can be applied.
+int64_t hemovane_check_entries(int32_t fd, uint8_t *buf, size_t len) {
+    return syscall(SYS_getdents64, fd, buf, len);
+}

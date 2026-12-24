@@ -133,6 +133,7 @@ priv fn run_once(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, 
         return
     }
     let w = new_watcher(s)?
+    defer stop_watcher(move w)
     let before = take_snapshot()
     std.sys.Clock.sleep(std.time.seconds(1))
     let after = take_snapshot()
@@ -165,6 +166,7 @@ priv fn print_report(s: Settings, r: Report, now: u64) needs { std.sys.Stdio, st
 /// Runs the command line and answers the exit status.
 priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } {
     try {
+        if check_helper(std.os.args()) is .Some(status) { return status }
         let s = parse_args(std.os.args())?
         if s.help {
             std.sys.Stdio.write_out(help_text())?

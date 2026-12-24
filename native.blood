@@ -10,4 +10,7 @@ pub extern service Native {
     fn release(fd: i32) = "hemovane_release";
     fn signal(fd: i32, sig: i32) -> i32 = "hemovane_signal";
     fn priority(pid: u64, nice: i64) -> i32 = "hemovane_priority";
+    fn check_stat(fd: i32, name: [u8], mut out: [u64]) -> i32 = "hemovane_check_stat";
+    fn check_entries(fd: i32, mut buf: [u8]) -> i64 = "hemovane_check_entries";
+    fn check_alarm(seconds: u64) = "hemovane_check_alarm";
 }

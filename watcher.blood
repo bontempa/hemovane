@@ -1,12 +1,60 @@
-/// Everything that remembers earlier readings: the settings file, open alerts and running checks.
+/// A watcher owns its process groups. Call stop_watcher in a defer when leaving the loop.
 namespace hemovane
 
 pub struct Watcher {
-    pub path: str = ""
+    pub rules: Rules = Rules {}
+    pub log: Logbook = Logbook {}
+    pub cache: Vec<CheckResult> = []
+    pub jobs: Vec<CheckJob> = []
+    pub cursor: u64 = 0
 }
 
-/// Reads the settings file. A missing default file is fine; a missing or malformed named one is not.
-priv fn new_watcher(s: Settings) -> Watcher needs { std.sys.Fs, std.sys.Env } fails { Usage } { Watcher { path: s.config.clone() } }
+priv fn config_path(s: Settings) -> str needs { std.sys.Fs, std.sys.Env } fails { Usage } {
+    if !s.config.is_empty() { return s.config.clone() }
+    let paths: Vec<str> = []
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    if xdg.starts_with("/") { paths.push("$xdg/hemovane/hemovane.conf") }
+    if home.starts_with("/") { paths.push("$home/.config/hemovane/hemovane.conf") }
+    paths.push("/etc/hemovane.conf")
+    for path in paths {
+        if (try std.sys.Fs.stat(path)) is .Err(err) {
+            if err.kind == .NotFound { continue }
+            fail Usage { message: "cannot inspect $path" }
+        }
+        return path.clone()
+    }
+    ""
+}
 
-/// Fills in `r.checks` and `r.alerts` and starts any action that is due. Must never wait for slow work.
-priv fn observe(mut w: Watcher, mut r: Report, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns } {}
+priv fn trusted_owner(owner: u64, current: u64) -> bool { owner == 0 || owner == current }
+
+/// Read permissions and contents from the same open file, not two path lookups.
+priv fn new_watcher(s: Settings) -> Watcher needs { std.sys.Fs, std.sys.Env, Native } fails { Usage } {
+    let path = config_path(s)?
+    if path.is_empty() { return Watcher {} }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? fail Usage { message: "cannot open $path" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 131072) ?? fail Usage { message: "cannot read $path (128 KiB max)" }
+    let st = std.sys.Fs.stat_fd(fd) ?? fail Usage { message: "cannot check $path permissions" }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? fail Usage { message: "expected UTF-8 in $path" }
+    let c = try { parse_rules(text)? } catch { Usage { message } => fail Usage { message: "$path: $message" } }
+    if c.executable > 0 {
+        let info = [0u64, 0, 0, 0, 0, 0]
+        let uid = std.os.current_euid() ?? fail Usage { message: "cannot check owner of $path" }
+        if Native.check_stat(fd.borrow().raw_fd(), std.bytes.of_str(""), mut info) != 0 || !trusted_owner(info[1], uid.to_u64()) {
+            fail Usage { message: "$path: line ${c.executable}: commands require a file owned by root or the current user" }
+        }
+        if (st.mode & 18) != 0 { fail Usage { message: "$path: line ${c.executable}: refusing commands in a group- or world-writable file" } }
+    }
+    Watcher { rules: move c }
+}
+
+priv fn observe(mut w: Watcher, mut r: Report, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let tick = std.sys.Clock.now()
+    while w.cache.len() < w.rules.specs.len() { w.cache.push(CheckResult {}) }
+    poll_checks(mut w, tick)
+    r.checks = check_rows(w.rules, w.cache, r.tasks)
+    update_alerts(w.rules, mut w.log, mut r, now)
+    start_checks(mut w, tick)
+}

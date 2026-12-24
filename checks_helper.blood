@@ -1,0 +1,113 @@
+/// Hidden subprocess entry points. No configuration, shell or inherited watcher.
+namespace hemovane
+
+pub struct FolderWalk {
+    pub remaining: u64 = 200000
+    pub links: Set<u64> = std.Set.new()
+    pub blocks: u64 = 0
+}
+
+priv fn add_blocks(mut walk: FolderWalk, count: u64) -> bool {
+    if count > std.u64.MAX / 512 - walk.blocks { return false }
+    walk.blocks += count
+    true
+}
+
+/// Keep each ancestor pinned. Re-open only a single component below an open fd.
+priv fn walk_checked(fd: std.os.Fd, dev: u64, depth: u64, mut walk: FolderWalk) -> bool needs { std.sys.Fs, Native } {
+    if depth > 256 { return false }
+    let raw = fd.borrow().raw_fd()
+    let info = [0u64, 0, 0, 0, 0, 0]
+    if Native.check_stat(raw, std.bytes.of_str(""), mut info) != 0 || info[5] == 0 { return false }
+    if info[2] != dev || !add_blocks(mut walk, info[0]) { return false }
+    let dir = std.path.OsPath.from_str("/proc/self/fd/$raw")
+    let block = std.buf.filled(8192, 0u8)
+    let data = std.bytes.Bytes.new()
+    while true {
+        let got = Native.check_entries(raw, mut block.view_of_mut())
+        if got < 0 { return false }
+        if got == 0 { return true }
+        data.clear()
+        data.push_bytes(block.slice(0, got.to_u64()))
+        let cursor = std.os.DirCursor.over(data.len(), 0)
+        while true {
+            let item = cursor.next_in_chunk(data) ?? return false
+            let .Some(entry) = item else { break }
+            if walk.remaining == 0 { return false }
+            walk.remaining -= 1
+            let name = data.view_of()[entry.name_off..entry.name_off + entry.name_len]
+            let code = Native.check_stat(raw, name, mut info)
+            // Files come and go in a busy folder: one deleted since the listing takes no space.
+            if code == 2 { continue }
+            if code != 0 { return false }
+            if info[2] != dev { continue }
+            if info[5] != 0 {
+                let opened = try std.sys.Fs.open_os(dir.join(name), .ReadNonBlockNoFollow)
+                let child = match move opened {
+                    .Ok(found) => move found
+                    .Err(err) => {
+                        if err.kind == .NotFound { continue }
+                        return false
+                    }
+                }
+                defer std.sys.Fs.close_quiet(move child)
+                if !walk_checked(child, dev, depth + 1, mut walk) { return false }
+            } else {
+                if info[4] > 1 {
+                    if walk.links.contains(info[3]) { continue }
+                    if walk.links.len() >= 20000 { return false }
+                    let _ = walk.links.insert(info[3])
+                }
+                if !add_blocks(mut walk, info[0]) { return false }
+            }
+        }
+    }
+    false
+}
+
+priv fn folder_allocated(path: str) -> Option<u64> needs { std.sys.Fs, Native } {
+    if !path.starts_with("/") { return .None }
+    let fd = std.sys.Fs.open("/", .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        let child = std.sys.Fs.open("/proc/self/fd/${fd.borrow().raw_fd()}/$part", .ReadNonBlockNoFollow) ?? return .None
+        std.sys.Fs.close_quiet(move fd)
+        fd = move child
+    }
+    let stat = std.sys.Fs.stat_fd(fd) ?? return .None
+    let walk = FolderWalk {}
+    if !walk_checked(fd, stat.dev, 0, mut walk) { return .None }
+    .Some(walk.blocks * 512)
+}
+
+priv fn tcp_millis(endpoint: str) -> Option<u64> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let parts = endpoint.split(":")
+    if parts.len() < 2 { return .None }
+    let tail = parts[parts.len() - 1]
+    let port = std.num.parse_u64(tail) ?? return .None
+    if port == 0 || port > 65535 { return .None }
+    let host = endpoint[0..endpoint.len() - tail.len() - 1].clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    let start = std.sys.Clock.now()
+    let addresses = std.sys.Dns.resolve(host) ?? return .None
+    for ip in addresses {
+        let addr = std.sys.SocketAddr.parse_ip(ip, port.to_u16()) ?? continue
+        let fd = std.sys.Net.connect(addr, .None) ?? continue
+        std.sys.Net.close_quiet(move fd)
+        return .Some((std.sys.Clock.now() - start + 500000) / 1000000)
+    }
+    .None
+}
+
+priv fn check_helper(args: Vec<str>) -> Option<u8> needs { std.sys.Fs, Native, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
+    if args.is_empty() || args[0] != "--helper" { return .None }
+    if args.len() != 4 { return .Some(2) }
+    let seconds = std.num.parse_u64(args[3]) ?? 0
+    if seconds == 0 || seconds > 60 { return .Some(2) }
+    Native.check_alarm(seconds)
+    let value = if args[1] == "tcp" { tcp_millis(args[2]) } else if args[1] == "folder" { folder_allocated(args[2]) } else { return .Some(2) }
+    let .Some(n) = value else { return .Some(1) }
+    if (try std.sys.Stdio.write_out("$n\n")) is .Err(_) { return .Some(1) }
+    .Some(0)
+}

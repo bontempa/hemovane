@@ -34,6 +34,7 @@ priv fn save_reading(path: str, r: Report, mut ui: Screen, mut failed: bool) nee
 priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
     let local = s.connect.is_empty()
     let watchers: Vec<Watcher> = []
+    defer stop_watchers(move watchers)
     if local { watchers.push(new_watcher(s)?) }
     let page = Native.page_size()
     let hz = Native.clock_ticks()

@@ -1,0 +1,256 @@
+/// Percentages in tenths; other units are listed in hemovane.example.conf.
+namespace hemovane
+
+@derive(Copy, Eq)
+pub struct Limits {
+    pub low: u64 = 0
+    pub mid: u64 = 0
+    pub high: u64 = 0
+    pub enabled: bool = true
+    pub low_on: bool = true
+    pub mid_on: bool = true
+    pub high_on: bool = true
+}
+
+pub struct Threshold {
+    pub key: str
+    pub limits: Limits
+}
+
+pub struct Hook {
+    pub key: str
+    pub args: Vec<str>
+}
+
+pub struct CheckSpec {
+    pub kind: str
+    pub name: str
+    pub line: u64
+    pub target: str = ""
+    pub command: bool = false
+    pub args: Vec<str> = []
+    pub minimum: u64 = 1
+    pub maximum: u64 = 0
+    pub interval: u64 = 30
+}
+
+pub struct Rules {
+    pub hold: u64 = 10
+    pub skip: u64 = 2
+    pub timeout: u64 = 5
+    pub close: bool = false
+    pub thresholds: Vec<Threshold> = []
+    pub specs: Vec<CheckSpec> = []
+    pub hooks: Vec<Hook> = []
+    pub executable: u64 = 0
+}
+
+priv fn defaults_for(key: str) -> Limits {
+    if key == "cpu" { return Limits { low: 700, mid: 850, high: 950 } }
+    if key == "cpu.iowait" { return Limits { low: 100, mid: 200, high: 400 } }
+    if key == "cpu.steal" { return Limits { low: 50, mid: 100, high: 200 } }
+    if key == "load5" { return Limits { low: 700, mid: 1000, high: 2000 } }
+    if key == "load15" { return Limits { low: 700, mid: 1000, high: 2000 } }
+    if key == "memory" { return Limits { low: 700, mid: 850, high: 950 } }
+    if key == "swap" { return Limits { low: 500, mid: 750, high: 900 } }
+    if key == "fs" { return Limits { low: 750, mid: 850, high: 950 } }
+    if key == "temperature" { return Limits { low: 70000, mid: 80000, high: 90000 } }
+    if key == "network" { return Limits { low: 600, mid: 800, high: 950 } }
+    if key == "errors" { return Limits { low: 1, mid: 5, high: 20 } }
+    if key == "disk" { return Limits { low: 10000, mid: 30000, high: 100000 } }
+    if key == "container.cpu" { return Limits { low: 700, mid: 850, high: 950 } }
+    if key == "container.memory" { return Limits { low: 700, mid: 850, high: 950 } }
+    if key == "tracked" { return Limits { low: 700, mid: 850, high: 950 } }
+    if key == "battery" { return Limits { low: 300, mid: 150, high: 50 } }
+    if key == "raid" { return Limits { low: 1, mid: 1, high: 2 } }
+    if key == "drive" { return Limits { low: 1, mid: 1, high: 1 } }
+    if key == "folder" { return Limits { low: 1073741824, mid: 5368709120, high: 10737418240 } }
+    if key == "probe" { return Limits { low: 300, mid: 1000, high: 3000 } }
+    if key == "watch" { return Limits { low: 1, mid: 1, high: 2 } }
+    Limits { enabled: false }
+}
+
+priv fn base_key(key: str) -> str {
+    if defaults_for(key).enabled { return key.clone() }
+    for prefix in ["container.cpu", "container.memory", "temperature", "network", "errors", "fs", "disk", "battery", "raid", "drive", "folder", "probe", "watch"] {
+        if key.starts_with("$prefix.") && key.len() > prefix.len() + 1 { return prefix.clone() }
+    }
+    ""
+}
+
+priv fn configured(c: Rules, subject: str) -> Limits {
+    let base = base_key(subject)
+    let result = defaults_for(base)
+    for row in c.thresholds {
+        if row.key == subject { return row.limits }
+        if row.key == base { result = row.limits }
+    }
+    result
+}
+
+priv fn invalid_line(n: u64, why: str) -> Usage { Usage { message: "line $n: $why" } }
+
+priv fn setting_num(text: str, n: u64, max: u64) -> u64 fails { Usage } {
+    let v = std.num.parse_u64(text) ?? fail invalid_line(n, "expected a whole number")
+    if v > max { fail invalid_line(n, "value above $max") }
+    v
+}
+
+/// Convert to internal units without floating-point casts or overflowing on bad input.
+priv fn scaled_limit(text: str, n: u64, unit: u64, cap: u64) -> u64 fails { Usage } {
+    let parts = text.split(".")
+    if parts.len() > 2 || parts[0].is_empty() { fail invalid_line(n, "expected a decimal number") }
+    let whole = setting_num(parts[0], n, cap / unit)?
+    let extra: u64 = 0
+    if parts.len() == 2 {
+        let digits = parts[1].len()
+        if digits == 0 || digits > 3 { fail invalid_line(n, "use up to three decimal places") }
+        let scale: u64 = if digits == 1 { 10 } else if digits == 2 { 100 } else { 1000 }
+        let fraction = setting_num(parts[1], n, scale - 1)?
+        if fraction != 0 && whole == cap / unit && cap % unit == 0 { fail invalid_line(n, "limit out of range") }
+        extra = (fraction * unit + scale / 2) / scale
+    }
+    if extra > cap - whole * unit { fail invalid_line(n, "limit out of range") }
+    whole * unit + extra
+}
+
+priv fn limit_amount(base: str, text: str, n: u64) -> u64 fails { Usage } {
+    if words("cpu cpu.iowait cpu.steal memory swap fs network container.cpu container.memory tracked battery").contains(base) {
+        let end = if text.ends_with("%") { text.len() - 1 } else { text.len() }
+        return scaled_limit(text[0..end].clone(), n, 10, 1000)?
+    }
+    if base == "temperature" { return scaled_limit(text, n, 1000, 250000)? }
+    if base == "disk" || base == "load5" || base == "load15" { return scaled_limit(text, n, 1000, std.u64.MAX)? }
+    if base == "folder" {
+        let factor: u64 = 1
+        for suffix in ["K", "M", "G", "T"] {
+            factor *= 1024
+            if text.ends_with(suffix) { return scaled_limit(text[0..text.len() - 1].clone(), n, factor, std.u64.MAX)? }
+        }
+    }
+    let max: u64 = if base == "raid" { 2 } else if base == "drive" { 1 } else { std.u64.MAX }
+    setting_num(text, n, max)?
+}
+
+priv fn parse_limits(key: str, text: str, n: u64) -> Limits fails { Usage } {
+    let base = base_key(key)
+    if base.is_empty() { fail invalid_line(n, "unknown limit $key") }
+    if text == "off" { return Limits { enabled: false } }
+    let parts = words(text)
+    if parts.len() != 3 { fail invalid_line(n, "expected careful warning critical or off") }
+    let values = [0u64, 0, 0]
+    let last: Option<u64> = .None
+    for i in 0..3 {
+        if parts[i] == "off" { continue }
+        let value = limit_amount(base, parts[i], n)?
+        if last is .Some(previous) {
+            if (base == "battery" && previous < value) || (base != "battery" && previous > value) { fail invalid_line(n, "limits out of order") }
+        }
+        values[i] = value
+        last = .Some(value)
+    }
+    Limits { low: values[0], mid: values[1], high: values[2], low_on: parts[0] != "off", mid_on: parts[1] != "off", high_on: parts[2] != "off" }
+}
+
+priv fn probe_valid(text: str) -> bool {
+    if words(text).len() != 1 { return false }
+    if text.starts_with("ping:") { return text.len() > 5 && !text.starts_with("ping:-") }
+    let target = text.clone()
+    let tcp = text.starts_with("tcp://")
+    if tcp || text.starts_with("http://") || text.starts_with("https://") {
+        let i = text.find("://") ?? 0
+        target = text[i + 3..].clone()
+    } else { return false }
+    let host = target.split("/")[0].clone()
+    if host.is_empty() || host.contains("@") || (tcp && host != target) { return false }
+    let parts = host.split(":")
+    if parts[0].is_empty() { return false }
+    if parts.len() == 1 { return !tcp }
+    if host.ends_with("]") { return !tcp && host.starts_with("[") }
+    if parts.len() > 2 && (!host.starts_with("[") || !host.contains("]:")) { return false }
+    let port = std.num.parse_u64(parts[parts.len() - 1]) ?? 0
+    port > 0 && port <= 65535
+}
+
+priv fn spec_setting(mut spec: CheckSpec, k: str, v: str, n: u64) fails { Usage } {
+    if k == "interval" {
+        spec.interval = setting_num(v, n, 86400)?
+        if spec.interval == 0 { fail invalid_line(n, "interval must be positive") }
+    } else if spec.kind == "probe" && k == "target" {
+        if !probe_valid(v) { fail invalid_line(n, "invalid probe target") }
+        spec.target = v.clone()
+    } else if spec.kind == "watch" && (k == "name" || k == "command") {
+        if !spec.target.is_empty() || v.len() > 256 { fail invalid_line(n, "use one pattern up to 256 bytes") }
+        spec.target = v.clone()
+        spec.command = k == "command"
+    } else if spec.kind == "watch" && k == "min" {
+        spec.minimum = setting_num(v, n, 1000000)?
+    } else if spec.kind == "watch" && k == "max" {
+        spec.maximum = setting_num(v, n, 1000000)?
+    } else if spec.kind == "watch" && k == "run" {
+        spec.args = words(v)
+    } else { fail invalid_line(n, "unknown key $k") }
+}
+
+priv fn parse_rules(text: str) -> Rules fails { Usage } {
+    let c = Rules {}
+    let section = ""
+    let folders: u64 = 0
+    let n: u64 = 0
+    for raw in text.split("\n") {
+        n += 1
+        if raw.len() > 4096 { fail invalid_line(n, "line longer than 4096 bytes") }
+        for b in std.bytes.of_str(raw) { if b == 0 { fail invalid_line(n, "NUL byte") } }
+        let line = raw[0..(raw.find("#") ?? raw.len())].trim().clone()
+        if line.is_empty() { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            let title = line[1..line.len() - 1].trim().clone()
+            if title == "general" || title == "limits" || title == "actions" { section = title.clone(); continue }
+            let sep = title.find(" ") ?? fail invalid_line(n, "unknown section")
+            section = title[0..sep].clone()
+            let name = title[sep + 1..].trim().clone()
+            if !words("folder probe watch").contains(section) || name.is_empty() { fail invalid_line(n, "unknown section") }
+            if section == "folder" {
+                folders += 1
+                if folders > 10 || !name.starts_with("/") { fail invalid_line(n, "use at most ten absolute folder paths") }
+            }
+            if c.specs.len() >= 64 { fail invalid_line(n, "at most 64 checks") }
+            for other in c.specs { if other.kind == section && other.name == name { fail invalid_line(n, "duplicate check") } }
+            c.specs.push(CheckSpec { kind: section.clone(), name: name.clone(), line: n, interval: if section == "folder" { 300 } else { 30 } })
+            continue
+        }
+        let i = line.find("=") ?? fail invalid_line(n, "expected key = value")
+        let k = line[0..i].trim().clone()
+        let v = line[i + 1..].trim().clone()
+        if k.is_empty() || v.is_empty() { fail invalid_line(n, "empty key or value") }
+        if section == "general" {
+            if k == "hold" { c.hold = setting_num(v, n, 86400)? }
+            else if k == "skip" { c.skip = setting_num(v, n, 1000)? }
+            else if k == "timeout" {
+                c.timeout = setting_num(v, n, 60)?
+                if c.timeout == 0 { fail invalid_line(n, "timeout must be positive") }
+            } else if k == "on_close" && (v == "yes" || v == "no") { c.close = v == "yes" }
+            else { fail invalid_line(n, "unknown key or bad value for $k") }
+        } else if section == "limits" {
+            for t in c.thresholds { if t.key == k { fail invalid_line(n, "duplicate limit") } }
+            c.thresholds.push(Threshold { key: k.clone(), limits: parse_limits(k, v, n)? })
+        } else if section == "actions" {
+            if k != "warning" && k != "critical" {
+                let dot = k.find(".") ?? fail invalid_line(n, "unknown action")
+                if !(k.starts_with("warning.") || k.starts_with("critical.")) || base_key(k[dot + 1..].clone()).is_empty() { fail invalid_line(n, "unknown action") }
+            }
+            for h in c.hooks { if h.key == k { fail invalid_line(n, "duplicate action") } }
+            c.executable = n
+            c.hooks.push(Hook { key: k.clone(), args: words(v) })
+        } else if !section.is_empty() {
+            let j = c.specs.len() - 1
+            spec_setting(mut c.specs[j], k, v, n)?
+            if k == "run" { c.executable = n }
+        } else { fail invalid_line(n, "expected section") }
+    }
+    for spec in c.specs {
+        if spec.kind != "folder" && spec.target.is_empty() { fail invalid_line(spec.line, "missing probe target or watch pattern") }
+        if spec.maximum > 0 && spec.maximum < spec.minimum { fail invalid_line(spec.line, "max below min") }
+    }
+    c
+}

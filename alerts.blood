@@ -1,0 +1,269 @@
+/// Classification and the transition log. No I/O: the same readings give the same alerts.
+namespace hemovane
+
+pub struct Reading {
+    pub subject: str
+    pub level: Level
+    pub value: str
+}
+
+pub struct PendingAlert {
+    pub subject: str
+    pub since: u64
+    pub desired: Level
+    pub seen: bool = true
+    pub active: Option<Alert> = .None
+}
+
+pub struct Logbook {
+    pub pending: Vec<PendingAlert> = []
+    pub closed: Vec<Alert> = []
+    pub samples: u64 = 0
+    pub queued: std.VecDeque<Vec<str>> = std.VecDeque.new()
+}
+
+priv fn classify(l: Limits, value: u64, inverse: bool) -> Level {
+    if !l.enabled { return .Fine }
+    if inverse {
+        if l.high_on && value <= l.high { return .Critical }
+        if l.mid_on && value <= l.mid { return .Warning }
+        if l.low_on && value <= l.low { return .Careful }
+    } else {
+        if l.high_on && value >= l.high { return .Critical }
+        if l.mid_on && value >= l.mid { return .Warning }
+        if l.low_on && value >= l.low { return .Careful }
+    }
+    .Fine
+}
+
+/// The screen may pass w.rules, or Rules {} for the built-in limits.
+pub fn level_for(rules: Rules, subject: str, value: u64) -> Level {
+    classify(configured(rules, subject), value, subject == "battery" || subject.starts_with("battery."))
+}
+
+priv fn sensor_limits(c: Rules, s: Sensor) -> Limits {
+    let l = configured(c, "temperature.${s.name}")
+    if !l.mid_on { l.mid = l.low }
+    if !l.high_on { l.high = std.u64.MAX }
+    if s.high > 0 && l.mid_on { l.mid = s.high }
+    if s.critical > 0 && l.high_on { l.high = s.critical }
+    if s.critical == 0 && s.high > 0 && l.high <= l.mid {
+        // A high-only sensor must still get a warning band before critical.
+        l.high = std.num.min(l.mid, std.u64.MAX - 10000) + 10000
+    }
+    l.mid = std.num.min(l.mid, l.high)
+    l.low = std.num.min(l.low, l.mid)
+    l
+}
+
+priv fn temperature_level(c: Rules, s: Sensor) -> Level {
+    classify(sensor_limits(c, s), s.milli, false)
+}
+
+priv fn alert_decimal(value: u64, unit: u64) -> str {
+    let fraction = ((value % unit) * 10 + unit / 2) / unit
+    "${value / unit + fraction / 10}.${fraction % 10}"
+}
+
+priv fn alert_size(n: u64) -> str {
+    let unit: u64 = 1024
+    for label in ["KB", "MB", "GB", "TB", "PB"] {
+        if n / unit < 1024 { return "${alert_decimal(n, unit)} $label" }
+        unit *= 1024
+    }
+    "${alert_decimal(n, unit)} EB"
+}
+
+priv fn add_metric(mut rows: Vec<Reading>, c: Rules, key: str, value: u64, text: str) {
+    let level = level_for(c, key, value)
+    if level == .Warning || level == .Critical { rows.push(Reading { subject: key.clone(), level: level, value: text.clone() }) }
+}
+
+priv fn add_percent(mut rows: Vec<Reading>, c: Rules, key: str, v: u64) {
+    add_metric(mut rows, c, key, v, "${v / 10}.${v % 10}%")
+}
+
+priv fn add_ratio(mut rows: Vec<Reading>, c: Rules, key: str, part: u64, total: u64) {
+    if total != 0 { add_percent(mut rows, c, key, share(part, total)) }
+}
+
+priv fn alert_readings(c: Rules, r: Report) -> Vec<Reading> {
+    let out: Vec<Reading> = []
+    add_percent(mut out, c, "cpu", r.cpu)
+    add_percent(mut out, c, "cpu.iowait", r.kernel.parts.iowait)
+    add_percent(mut out, c, "cpu.steal", r.kernel.parts.steal)
+    let loads = words(r.load)
+    if loads.len() >= 3 && r.cores.len() > 0 {
+        for i in 1..3 {
+            if (try std.num.parse_f64(loads[i])) is .Ok(f) {
+                if f >= 0.0 && f < 1000000000.0 {
+                    let v = (f * 1000.0 / r.cores.len().to_f64()).round().to_u64()
+                    add_metric(mut out, c, if i == 1 { "load5" } else { "load15" }, v, "${alert_decimal(v, 1000)} per core")
+                }
+            }
+        }
+    }
+    add_ratio(mut out, c, "memory", growth(r.memory.available, r.memory.total), r.memory.total)
+    add_ratio(mut out, c, "swap", growth(r.memory.swap_free, r.memory.swap_total), r.memory.swap_total)
+    let con = r.kernel.connections
+    add_ratio(mut out, c, "tracked", con.tracked, con.tracked_max)
+    for f in r.filesystems {
+        if f.first && !f.read_only { add_ratio(mut out, c, "fs.${f.path}", f.used, f.used + f.available) }
+    }
+    for s in r.sensors {
+        let l = temperature_level(c, s)
+        if l == .Warning || l == .Critical { out.push(Reading { subject: "temperature.${s.name}", level: l, value: "${alert_decimal(s.milli, 1000)} °C" }) }
+    }
+    for x in r.network {
+        add_ratio(mut out, c, "network.${x.name}", std.num.max(x.input, x.output), x.speed / 8)
+        let errors = std.num.max(x.errors_in, x.errors_out)
+        add_metric(mut out, c, "errors.${x.name}", errors, "$errors/s")
+    }
+    for x in r.disks {
+        let wait = std.num.max(x.read_wait, x.write_wait)
+        add_metric(mut out, c, "disk.${x.name}", wait, "${alert_decimal(wait, 1000)} ms")
+    }
+    if r.containers is .Some(containers) {
+        for x in containers {
+            add_ratio(mut out, c, "container.cpu.${x.name}", x.cpu, x.cpu_limit)
+            add_ratio(mut out, c, "container.memory.${x.name}", x.memory, x.memory_limit)
+        }
+    }
+    for x in r.hardware.batteries {
+        if !x.charging { add_percent(mut out, c, "battery.${x.name}", x.charge) }
+    }
+    for x in r.hardware.raids {
+        if !x.running { add_metric(mut out, c, "raid.${x.name}", 2, "stopped") }
+        else if x.present < x.expected { add_metric(mut out, c, "raid.${x.name}", 1, "degraded") }
+    }
+    if r.hardware.drives is .Some(drives) {
+        for x in drives {
+            if x.healthy is .Some(ok) && !ok { add_metric(mut out, c, "drive.${x.name}", 1, "failing") }
+        }
+    }
+    for x in r.checks.folders {
+        if x.size is .Some(bytes) { add_metric(mut out, c, "folder.${x.path}", bytes, alert_size(bytes)) }
+    }
+    for x in r.checks.probes {
+        if x.level == .Warning || x.level == .Critical {
+            let value = if x.millis is .Some(ms) { "${x.note} $ms ms" } else { x.note.clone() }
+            out.push(Reading { subject: "probe.${x.name}", level: x.level, value: value })
+        }
+    }
+    for x in r.checks.watches {
+        if x.level == .Warning || x.level == .Critical { out.push(Reading { subject: "watch.${x.name}", level: x.level, value: "${x.count} processes" }) }
+    }
+    out
+}
+
+pub struct BusyName {
+    pub name: str
+    pub amount: u64
+}
+
+priv fn more_busy(a: BusyName, b: BusyName) -> bool { a.amount > b.amount }
+
+priv fn alert_busiest(subject: str, tasks: Vec<Task>) -> Vec<str> {
+    let out: Vec<str> = []
+    if !words("cpu load5 load15 cpu.iowait memory").contains(subject) { return out }
+    let best: Vec<BusyName> = []
+    for t in tasks {
+        let amount = if subject == "memory" { t.memory } else if subject == "cpu.iowait" { (t.read ?? 0) + (t.write ?? 0) } else { t.cpu }
+        if amount > 0 && !t.name.is_empty() { best.insert_top_k(BusyName { name: t.name.clone(), amount: amount }, 3, more_busy) }
+    }
+    for b in best { out.push(b.name.clone()) }
+    out
+}
+
+/// Expand each template once; a name containing another placeholder stays literal.
+priv fn expand_arg(arg: str, a: Alert, level: str, host: str, now: u64) -> str {
+    let out = ""
+    let start: u64 = 0
+    while start < arg.len() {
+        let rest = arg[start..].clone()
+        let i = rest.find("{") ?? rest.len()
+        out.push(rest[0..i])
+        if i == rest.len() { break }
+        let tail = rest[i..].clone()
+        start += i
+        if tail.starts_with("{subject}") { out.push(a.subject); start += 9 }
+        else if tail.starts_with("{level}") { out.push(level); start += 7 }
+        else if tail.starts_with("{value}") { out.push(a.value); start += 7 }
+        else if tail.starts_with("{host}") { out.push(host); start += 6 }
+        else if tail.starts_with("{time}") { out.push("$now"); start += 6 }
+        else { out.push("{"); start += 1 }
+    }
+    out
+}
+
+priv fn queue_hook(c: Rules, mut book: Logbook, a: Alert, host: str, now: u64, closing: bool) {
+    if c.hooks.is_empty() || (closing && !c.close) || book.queued.len() >= 256 { return }
+    let level = if a.level == .Critical { "critical" } else { "warning" }
+    for key in ["$level.${a.subject}", "$level.${base_key(a.subject)}", level.clone()] {
+        for h in c.hooks {
+            if h.key == key {
+                let args: Vec<str> = [h.args[0].clone()]
+                let event = if closing { "fine" } else { level.clone() }
+                for i in 1..h.args.len() { args.push(expand_arg(h.args[i], a, event, host, now)) }
+                book.queued.push_back(move args)
+                return
+            }
+        }
+    }
+}
+
+priv fn newest_alert(a: Alert, b: Alert) -> bool { (a.ended ?? a.began) >= (b.ended ?? b.began) }
+
+/// Only pending and active subjects need state. A disappeared device must hold its absence too.
+priv fn update_alerts(c: Rules, mut book: Logbook, mut r: Report, now: u64) {
+    r.alerts = []
+    if book.samples < c.skip { book.samples += 1; return }
+    let rows = alert_readings(c, r)
+    for p in mut book.pending { p.seen = false }
+    for x in rows {
+        let found = false
+        for i in 0..book.pending.len() {
+            if book.pending[i].subject != x.subject { continue }
+            found = true
+            book.pending[i].seen = true
+            if book.pending[i].desired != x.level || now < book.pending[i].since {
+                book.pending[i].desired = x.level
+                book.pending[i].since = now
+            }
+            break
+        }
+        if !found { book.pending.push(PendingAlert { subject: x.subject.clone(), since: now, desired: x.level }) }
+    }
+    let keep: Vec<PendingAlert> = []
+    for old in book.pending {
+        let p = old.clone()
+        if !p.seen && (p.desired != .Fine || now < p.since) { p.desired = .Fine; p.since = now }
+        let settled = growth(p.since, now) >= c.hold
+        let value = ""
+        for x in rows { if x.subject == p.subject { value = x.value.clone(); break } }
+        if p.active is .Some(active) {
+            let a = active.clone()
+            if p.desired != a.level && settled {
+                a.ended = .Some(now)
+                if p.desired == .Fine { queue_hook(c, mut book, a, r.kernel.machine.host, now, true) }
+                book.closed.insert_top_k(move a, 200, newest_alert)
+                p.active = .None
+            } else if p.desired == a.level {
+                a.value = value.clone()
+                p.active = .Some(move a)
+            }
+        }
+        if p.desired != .Fine && settled && p.active is .None {
+            let a = Alert { subject: p.subject.clone(), level: p.desired, value: value.clone(), began: now, culprits: alert_busiest(p.subject, r.tasks) }
+            queue_hook(c, mut book, a, r.kernel.machine.host, now, false)
+            p.active = .Some(move a)
+        }
+        if p.active is .Some(open) { r.alerts.insert_top_k(open.clone(), 50, newest_alert) }
+        if p.desired != .Fine || p.active is .Some(_) { keep.push(move p) }
+    }
+    book.pending = move keep
+    for closed in book.closed {
+        if r.alerts.len() >= 50 { break }
+        r.alerts.push(closed.clone())
+    }
+}
