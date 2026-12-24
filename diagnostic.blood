@@ -44,7 +44,11 @@ priv fn reading_description(name: str) -> str {
 priv fn list_output() -> str {
     let out = "Readings (mem also accepts memory)\n"
     for n in reading_names() { out.push("  ${left(n, 17)}${reading_description(n)}\n") }
-    out.push("\nExports\n  csv              append rows with a header\n  json             append one object per line\n")
+    out.push("\nExports (kinds for an [export NAME] section, except the first two and the last)\n")
+    for row in EXPORT_CATALOG.lines() {
+        let f = row.split("|")
+        out.push("  ${left(f[0], 17)}${f[1]}\n")
+    }
     out
 }
 

@@ -86,7 +86,7 @@ test "route examples use declared operations, reading names and valid JSON" {
         assert paths.field(f[1])?.field(method)?.field("x-example")?.as_str()? == f[2]
         let q = new_request(f[0], f[2], "Content-Type: application/json\r\n", r#"{"jsonrpc":"2.0","method":"ping","id":1}"#)
         if q.path == "/api/insight" || q.path == "/api/5/token" { continue }
-        let reply = if q.path == "/status" { api_status() }
+        let reply = if q.path == "/status" { api_status(s) }
             else if q.path == "/healthz" { route(s, new_request("GET", "/health", "", "")) }
             else if q.path == "/mcp" { mcp_route(s, q) }
             else if q.path.starts_with("/api/process/") || q.path.starts_with("/api/5/processes/extended/") {

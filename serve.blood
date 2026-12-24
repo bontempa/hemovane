@@ -82,13 +82,10 @@ priv fn route(s: Served, q: Request) -> Reply {
         return refuse("400 Bad Request")
     }
     if path == "/" { return Reply { status: "200 OK", kind: "text/html; charset=utf-8", body: PAGE } }
-    if path == "/health" { return Reply { status: "200 OK", kind: "text/plain; charset=utf-8", body: "ok\n" } }
+    if path == "/status" { return api_status(s) }
+    if path == "/health" || path == "/healthz" { return Reply { status: "200 OK", kind: "text/plain; charset=utf-8", body: "ok\n" } }
     if path == "/api/report" {
-        // the report is an object, so the server's own facts go in after its opening brace
-        let body = report_json(s.report, 100000, s.reveal)
-        let head = "{\"host\":${std.json.encode(s.host)},\"cpu_name\":${std.json.encode(s.cpu_name)},\"interval_seconds\":${s.interval},"
-        head.push(body[1..])
-        return json_reply(head)
+        return json_reply(served_report(s))
     }
     if path.starts_with("/api/5/") {
         return api_route(s, q)
@@ -101,11 +98,13 @@ priv fn route(s: Served, q: Request) -> Reply {
 priv fn reply_bytes(r: Reply, q: Request, p: WebPolicy) -> std.bytes.Bytes {
     let zipped: Vec<u8> = []
     // Bound per-pass CPU and compressor scratch space, even for a large history.
-    if q.gzip && r.body.len() > 4096 && r.body.len() <= 131072 {
+    if q.gzip && r.kind != "application/msgpack" && r.body.len() > 4096 && r.body.len() <= 131072 {
         zipped = std.compress.gzip.compress_level(r.body, 1)
     }
     let gzip = zipped.len() > 0 && zipped.len() < r.body.len()
-    let size = if gzip { zipped.len() } else { r.body.len() }
+    // The routes write JSON; this one form is repacked just before it leaves.
+    let packed = if r.kind == "application/msgpack" { api_msgpack(r.body) } else { std.bytes.Bytes.new() }
+    let size = if packed.len() > 0 { packed.len() } else if gzip { zipped.len() } else { r.body.len() }
     let with_body = q.method != "HEAD"
     let b = std.bytes.Bytes.with_capacity((if with_body { size } else { 0 }) + 640 + p.frames.len() + q.cors.len())
     b.push_str("HTTP/1.1 ${r.status}\r\nContent-Type: ${r.kind}\r\nContent-Length: $size\r\n")
@@ -128,7 +127,7 @@ priv fn reply_bytes(r: Reply, q: Request, p: WebPolicy) -> std.bytes.Bytes {
     if !p.frames.is_empty() { b.push_str("; frame-ancestors${p.frames}") }
     b.push_str("\r\n\r\n")
     if with_body {
-        if gzip { b.push_bytes(zipped) } else { b.push_str(r.body) }
+        if packed.len() > 0 { b.push_bytes(packed.view_of()) } else if gzip { b.push_bytes(zipped) } else { b.push_str(r.body) }
     }
     b
 }
@@ -180,7 +179,8 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
         reveal: s.show_commands || !secret.is_empty()
         report: compare(before, after_first, page, hz, .Cpu)
         host: std.sys.Env.hostname() ?? ""
-        cpu_name: parse_cpu_name(slurp("/proc/cpuinfo"))
+        cpu_name: after_first.kernel.machine.cpu_name.clone()
+        history: History { skip: s.skip.clone() }
         interval: s.interval
         prefix: s.prefix.clone()
         now: wall_seconds()
@@ -223,6 +223,12 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
             continue
         }
         step_watcher(mut watcher_state, now, wall_seconds())
+        // A health report is news as soon as it is written, not at the next reading.
+        if state.report.extras.insight is .Some(old) {
+            if old.state != watcher_state.insight.report.state || old.at != watcher_state.insight.report.at {
+                state.report.extras.insight = .Some(watcher_state.insight.report.clone())
+            }
+        }
         let idle = wait_watcher(watcher_state, now)
         let wake = if idle < growth(now, due) { now + idle } else { due }
         if browser.len() != 0 {

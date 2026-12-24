@@ -21,6 +21,7 @@ priv fn act(mut ui: Screen, action: str) -> str needs { std.sys.Process, std.sys
     let pid = ui.target
     if !ui.remote.is_empty() || ui.grouped { return "Read only" }
     if pid <= 1 || pid == std.sys.Process.pid().to_u64() { return "Protected process" }
+    if std.os.target() is .MacOs { return mac_act(mut ui, action) }
     let fd = Native.pin(pid)
     if fd < 0 { return action_error(-fd) }
     defer Native.release(fd)

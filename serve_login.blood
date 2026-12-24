@@ -39,7 +39,7 @@ priv fn failed_login(mut row: Visitor, now: u64) -> Reply {
 
 /// No reply means access granted, unless the socket has been parked for a password check.
 priv fn admit(s: Served, mut g: Gate, mut io: Exchange, token: u64, now: u64) -> Option<Reply> needs { std.sys.Process, std.sys.Clock } {
-    if io.q.path == "/health" && (io.q.method == "GET" || io.q.method == "HEAD") { return .None }
+    if (io.q.path == "/health" || io.q.path == "/healthz") && (io.q.method == "GET" || io.q.method == "HEAD") { return .None }
     let i = visitor(mut g.visitors, io.address, now, s.policy.rate)
     let slow = refuse("429 Too Many Requests")
     if !take_credit(mut g.visitors[i], now, s.policy.rate) { return .Some(slow) }
@@ -70,7 +70,6 @@ priv fn admit(s: Served, mut g: Gate, mut io: Exchange, token: u64, now: u64) ->
                 g.checks.push(LoginJob { token: token, tag: move tag, task: move task })
                 io.waiting = true
                 io.q.auth = ""
-                io.q.head = ""
                 return .None
             }
         }

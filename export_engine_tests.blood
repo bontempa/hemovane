@@ -131,3 +131,11 @@ test "a ZeroMQ publisher may listen and PostgreSQL tables are prepared once" {
     let second = std.text.from_utf8_lossy(k.outbox.view_of())
     assert second.contains("INSERT INTO") && !second.contains("CREATE TABLE") && !second.contains("ADD COLUMN")
 }
+
+test "every kind the program lists can be configured" {
+    for row in EXPORT_CATALOG.lines() {
+        let kind = row.split("|")[0].clone()
+        if kind == "csv" || kind == "json" || kind == "prometheus" || kind == "duckdb" || kind == "graph" { continue }
+        assert outlet_port(kind) != 0
+    }
+}

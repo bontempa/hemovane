@@ -111,8 +111,8 @@ priv fn api_rows(body: str, parts: Vec<str>) -> str fails { std.json.Bad } {
     j.finish()
 }
 
-priv fn api_status() -> Reply {
-    json_reply("{\"status\":\"ok\",\"version\":\"5\",\"glances_version\":\"$VERSION\",\"history\":true}")
+priv fn api_status(s: Served) -> Reply {
+    json_reply("{\"status\":\"ok\",\"version\":\"5\",\"glances_version\":\"$VERSION\",\"history\":${s.policy.history}}")
 }
 
 priv fn api_misc(s: Served, name: str) -> Option<str> {

@@ -1,9 +1,7 @@
 namespace hemovane
 
 priv fn insight_answer(x: Insight, accepted: bool) -> Reply {
-    let status = if accepted { "202 Accepted" } else { "429 Too Many Requests" }
-    let body = "{\"state\":${std.json.encode(x.state)},\"status\":${std.json.encode(x.status)},\"text\":${std.json.encode(x.text)},\"at\":${x.at},\"model\":${std.json.encode(x.model)},\"error\":${std.json.encode(x.error)},\"next_at\":${x.next_at}}"
-    Reply { status: status, kind: "application/json", body: body }
+    Reply { status: if accepted { "202 Accepted" } else { "429 Too Many Requests" }, kind: "application/json", body: insight_json(x) }
 }
 
 priv fn dispatch_web(s: Served, mut w: Watcher, q: Request, key: [u8], now: u64) -> Reply needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Poll, Native } {
@@ -21,13 +19,9 @@ priv fn dispatch_web(s: Served, mut w: Watcher, q: Request, key: [u8], now: u64)
         if !q.body.is_empty() { return refuse("400 Bad Request") }
         let .Some(x) = s.report.extras.insight else { return refuse("404 Not Found") }
         if !x.open && s.token.len() == 0 { return refuse("403 Forbidden") }
-        let wall = wall_seconds()
-        let accepted = ask_insight(mut w.insight, now, wall)
-        let report = s.report.clone()
-        fill_insight(mut w.insight, mut report, wall)
-        if report.extras.insight is .Some(updated) { return insight_answer(updated, accepted) }
-        return insight_answer(x, accepted)
+        let accepted = ask_insight(mut w.insight, now, wall_seconds())
+        return insight_answer(w.insight.report, accepted)
     }
-    if q.method != "POST" && q.path.starts_with("/api/process/") { return process_reply(s, q) }
+    if q.method != "POST" && (q.path.starts_with("/api/process/") || q.path.starts_with("/api/5/processes/extended/")) { return process_reply(s, q) }
     route(s, q)
 }

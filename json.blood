@@ -472,9 +472,11 @@ priv fn served_report(s: Served) -> str {
     let ask = if s.report.extras.insight is .Some(x) { x.open || !s.token.is_empty() } else { false }
     j.field_bool("insight", s.report.extras.insight.is_some() || has_section(s.rules, "ai"))
     j.field_bool("ask_insight", ask)
-    j.field_bool("docs", true)
+    j.field_bool("docs", s.policy.docs)
+    j.field_bool("history", s.policy.history)
     j.field_bool("process_details", true)
     j.field_bool("mcp", s.mcp)
+    if s.mcp { j.field_str("mcp_path", s.policy.mcp_path) }
     j.end_object()
     j.key("limits")
     write_limits(mut j, s.rules, "")

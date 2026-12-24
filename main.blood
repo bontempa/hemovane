@@ -6,11 +6,6 @@ const VERSION: str = "0.2.1"
 /// An argument hemovane does not understand.
 pub struct Usage { pub message: str }
 
-/// SERVER INTEGRATION: delete only this temporary definition when joining auth.blood.
-priv fn hash_password() fails { Usage } {
-    fail Usage { message: "password hashing needs the server module" }
-}
-
 /// Read once unless a line mode asks for a stream.
 priv fn run_once(s: Settings, login: str, core: bool) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, Native } fails { std.sys.IoError, Usage } {
     let warned = false
@@ -143,6 +138,7 @@ priv fn finish_beat(s: Settings, r: Report, rules: Rules, mut warned: bool, beat
 /// Runs the command line and answers the exit status.
 priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native, Tls } {
     try {
+        if password_helper(std.os.args()) is .Some(status) { return status }
         if check_helper(std.os.args()) is .Some(status) { return status }
         let args = std.os.args()
         if args.len() == 2 && args[0] == "--terminal-login" { return terminal_login(args[1])? }
@@ -150,13 +146,12 @@ priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sy
         let core = core_sort(args)
         let login = ""
         if !s.help && !s.version && !s.user.is_empty() {
-            let password = read_hidden("Password: ")?
+            let .Some(password) = read_hidden("Password: ") else { fail Usage { message: "no password given" } }
             login = "${s.user}:$password"
             if basic_token(login) is .None { fail Usage { message: "invalid user or password" } }
         }
-        if s.overwrite && !s.help && !s.version && !s.list && !s.hash_password && s.completion.is_empty() {
-            std.sys.Fs.write_atomic(s.export, std.bytes.of_str(""))?
-        }
+        // A local monitor clears its file after checking the settings; a remote view has no such step.
+        if !s.connect.is_empty() && !s.help && !s.version { reset_export(s)? }
         if s.help {
             std.sys.Stdio.write_out(if args.contains("all") { full_help() } else { help_text() })?
         } else if s.version {
@@ -167,7 +162,7 @@ priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sy
             std.sys.Stdio.write_out(completion_script(s.completion))?
         } else if s.hash_password {
             hash_password()?
-        } else if s.serve {
+        } else if s.serve || (s.quiet && s.connect.is_empty()) {
             run_server(s)?
         } else if s.quiet || s.memory_test || s.once || s.json || s.fetch || s.self_test || streaming(s) || !std.sys.Stdio.is_tty(1) {
             std.sys.Process.ignore_sigpipe()
@@ -191,31 +186,6 @@ priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sy
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals } {
     provide { Native, Tls, std.os.Libc } { run() }
 }
-/// SERVER INTEGRATION: remove this stand-in when auth supplies read_hidden.
-priv fn read_hidden(prompt: str) -> str needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError, Usage } {
-    let tty = std.sys.Fs.open("/dev/tty", .ReadWrite)?
-    defer std.sys.Fs.close_quiet(move tty)
-    let mode = std.sys.Tty.raw_mode(tty)?
-    defer { let _ = try std.sys.Tty.restore(tty, mode) }
-    std.sys.Fs.write_all(tty, std.bytes.of_str(prompt))?
-    let bytes = std.bytes.Bytes.new()
-    let password = ""
-    let pending = ""
-    let utf8 = std.bytes.Bytes.new()
-    while true {
-        bytes.clear()
-        if std.sys.Fs.read_some(tty, mut bytes)? == 0 { fail Usage { message: "password cancelled" } }
-        for i in 0..bytes.len() {
-            let key = input_key(mut pending, mut utf8, bytes.view_of()[i])
-            if key == "enter" { std.sys.Fs.write_all(tty, std.bytes.of_str("\r\n"))?; return password }
-            if key == "quit" || password.len() > 1024 { fail Usage { message: "password cancelled" } }
-            if key == "backspace" && !password.is_empty() { password = password[0..std.text.floor_char_boundary(password, password.len() - 1)].clone() }
-            else if char_count(key) == 1 { password.push(key) }
-        }
-    }
-    password
-}
-
 /// The parent sends the login via a pipe, never in argv or the environment.
 priv fn terminal_login(address: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } fails { std.sys.IoError } {
     let bytes = std.sys.Stdio.read_all_bytes(1024)?

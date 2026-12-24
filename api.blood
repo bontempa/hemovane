@@ -116,7 +116,7 @@ priv fn reading(s: Served, raw: str) -> Option<str> {
     } else if name == "system" {
         let x = r.kernel.machine
         j.field_str("hostname", s.host)
-        j.field_str("os_name", "Linux")
+        j.field_str("os_name", if std.os.target() is .MacOs { "Darwin" } else if std.os.target() is .Windows { "Windows" } else { "Linux" })
         if !x.kernel.is_empty() { j.field_str("os_version", x.kernel) }
         if !x.os.is_empty() { j.field_str("linux_distro", x.os) }
     } else if name == "now" {

@@ -161,3 +161,30 @@ priv fn duck_rows(t: ExportTarget, b: Batch) -> str {
     out.push("; COMMIT;\n")
     out
 }
+
+/// Every place readings can go, as `--list` describes them.
+const EXPORT_CATALOG: str = "csv|append rows with a header to a file (--export)
+json|append one object per line to a file (--export)
+influxdb|write to an InfluxDB 1 database
+influxdb2|write to an InfluxDB 2 bucket
+influxdb3|write to an InfluxDB 3 database
+postgres|insert into PostgreSQL, one table per reading
+timescaledb|insert into TimescaleDB hypertables
+clickhouse|insert into a ClickHouse table
+duckdb|insert into a local DuckDB file
+mongodb|insert documents into MongoDB
+couchdb|save CouchDB documents
+elasticsearch|index in bulk for search
+cassandra|insert into a Cassandra table
+opentsdb|send tagged measurements to OpenTSDB
+graphite|send numbers to Graphite over TCP
+statsd|send gauges to StatsD over UDP
+riemann|send numbers as Riemann events
+kafka|publish JSON to a Kafka topic
+rabbitmq|publish JSON to a RabbitMQ queue or exchange
+mqtt|publish JSON to an MQTT topic
+nats|publish JSON to a NATS subject
+zeromq|publish JSON to ZeroMQ subscribers
+http|post JSON to an HTTP or HTTPS address
+graph|draw the last hour as SVG charts in a folder
+prometheus|read /metrics while the server runs"
