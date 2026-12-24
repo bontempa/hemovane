@@ -264,7 +264,7 @@ priv fn summary(mut p: Page, r: Report, ui: Screen) {
             if a.ended is .Some(_) { continue }
             if p.live && shown >= std.num.max(1, p.max_rows / 10) { break }
             put(mut p, "! ${level_word(a.level)}  ", level_tone(a.level))
-            line(mut p, fit_fields("${shorten(a.subject, 21)}  ${a.value}  since ${a.began}", growth(p.used, p.cols)), .Plain)
+            line(mut p, fit_fields("${shorten(a.subject, 21)}  ${a.value}  for ${span(growth(a.began, ui.now))}", growth(p.used, p.cols)), .Plain)
             shown += 1
         }
     }

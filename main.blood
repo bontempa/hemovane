@@ -129,7 +129,7 @@ priv fn run_once(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, 
         let .Some(remote) = fetch_report(s) else { fail Usage { message: "remote not answering" } }
         let copy = remote.clone()
         sort_tasks(mut copy.tasks, s.order)
-        print_report(s, copy)?
+        finish_once(s, copy)?
         return
     }
     let w = new_watcher(s)?
@@ -138,10 +138,17 @@ priv fn run_once(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, 
     let after = take_snapshot()
     let r = compare(before, after, Native.page_size(), Native.clock_ticks(), s.order)
     observe(mut w, mut r, wall_seconds())
-    print_report(s, r)?
+    finish_once(s, r)?
 }
 
-priv fn print_report(s: Settings, r: Report) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn finish_once(s: Settings, r: Report) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let warned = false
+    let now = wall_seconds()
+    export_report(s.export, r, now, mut warned)
+    print_report(s, r, now)?
+}
+
+priv fn print_report(s: Settings, r: Report, now: u64) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     if s.json {
         let text = to_json(r, s.top)
         text.push("\n")
@@ -150,7 +157,7 @@ priv fn print_report(s: Settings, r: Report) needs { std.sys.Stdio, std.sys.Env 
     }
     let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
     let p = new_page(100, color, false)
-    let ui = Screen { order: s.order, top: s.top, remote: s.connect.clone() }
+    let ui = Screen { order: s.order, top: s.top, remote: s.connect.clone(), now: now }
     draw(mut p, r, r.tasks, mut ui)
     let _ = std.sys.Stdio.write_out_or_broken_pipe(p.out.view_of())?
 }

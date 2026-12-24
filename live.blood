@@ -23,6 +23,14 @@ priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
     let _ = try std.sys.Signals.close(move w)
 }
 
+/// A full disk or missing folder is mentioned once, in the footer, and never stops the screen.
+priv fn save_reading(path: str, r: Report, mut ui: Screen, mut failed: bool) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    if (try append_point(path, point_at(r, ui.now))).is_ok() { return }
+    if !failed { ui.note = "cannot write $path" }
+    failed = true
+}
+
 priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
     let local = s.connect.is_empty()
     let watchers: Vec<Watcher> = []
@@ -57,6 +65,7 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, 
     let pending = ""
     let expiry: u64 = 0
     let due: u64 = 0
+    let export_failed = false
     let width: u64 = 0
     let height: u64 = 0
     let dirty = true
@@ -76,13 +85,17 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, 
             if previous is .Some(before) {
                 let after = take_snapshot()
                 let r = compare(before, after, page, hz, ui.order)
-                observe(mut watchers[0], mut r, wall_seconds())
+                ui.now = wall_seconds()
+                observe(mut watchers[0], mut r, ui.now)
+                save_reading(s.export, r, mut ui, mut export_failed)
                 starts = Map.new()
                 for t in after.processes { starts.insert(t.pid, t.started) }
                 previous = .Some(move after)
                 last = .Some(move r)
                 ui.rebuild = true
             } else if fetch_report(s) is .Some(remote) {
+                ui.now = wall_seconds()
+                save_reading(s.export, remote, mut ui, mut export_failed)
                 last = .Some(remote.clone())
                 ui.stale = false
                 ui.rebuild = true

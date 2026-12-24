@@ -325,7 +325,7 @@ priv fn check_tiles(mut g: Grid, r: Report, ui: Screen, pinned: u64) {
     for w in r.checks.watches { tile(mut g, "s", "${shorten(w.name, 18)} x${w.count} ${tenths(w.cpu)}% ${size(w.memory)} ${level_word(w.level)} ${w.note}", level_tone(w.level)) }
     let seen: u64 = 0
     for a in r.alerts {
-        if a.ended is .Some(end) { tile(mut g, "t", "closed ${a.subject}  ${a.value}  at $end", .Quiet) }
+        if a.ended is .Some(end) { tile(mut g, "t", "closed ${a.subject}  ${a.value}  ${span(growth(end, ui.now))} ago", .Quiet) }
         else {
             seen += 1
             if seen > pinned { tile(mut g, "t", "${a.subject} ${a.value}", level_tone(a.level)) }
