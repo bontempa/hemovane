@@ -107,3 +107,39 @@ test "remote authority and HTTP framing are strict" {
 test "metrics escape quotes, slash and line breaks" {
     assert metric_label("a\\b\"\nc") == "a\\\\b\\\"\\nc"
 }
+
+test "request fragments keep the original deadline; only the first request counts" {
+    let s = Served { report: wire_fixture(), host: "box", cpu_name: "cpu", interval: 1, prefix: "", now: 10 }
+    let io = Exchange { until: REQUEST_NS }
+    assert silent(io)
+    io.bytes.push_str("G")
+    assert prepare_reply(s, mut io, 0, 1, SMALL_REPLY)
+    assert !silent(io) && !io.sending
+    io.bytes.push_str("ET /health HTTP/1.1\r\nHost: box\r\n\r")
+    assert prepare_reply(s, mut io, 1, 2, SMALL_REPLY)
+    assert !io.sending && io.until == REQUEST_NS
+    let previous = io.bytes.len()
+    io.bytes.push_str("\nGET /api/report HTTP/1.1\r\nHost: box\r\n\r\n")
+    assert prepare_reply(s, mut io, previous, 3, SMALL_REPLY)
+    assert io.sending && io.sent == 0 && io.until == 3 + REPLY_NS
+    assert io.bytes.to_str()?.ends_with("\r\n\r\nok\n")
+}
+
+test "exact header limit, unfinished headers and reserved overload response" {
+    let s = Served { report: wire_fixture(), host: "box", cpu_name: "cpu", interval: 1, prefix: "", now: 10 }
+    let io = Exchange { until: REQUEST_NS }
+    io.bytes.push_str("GET /health HTTP/1.1\r\nHost: box\r\nX: ")
+    while io.bytes.len() < HEADER_LIMIT - 4 { io.bytes.push_byte('a') }
+    io.bytes.push_str("\r\n\r\n")
+    assert prepare_reply(s, mut io, 0, 10, SMALL_REPLY)
+    assert io.bytes.to_str()?.starts_with("HTTP/1.1 200 ")
+    let big = Exchange { until: REQUEST_NS }
+    while big.bytes.len() < HEADER_LIMIT { big.bytes.push_byte('b') }
+    assert prepare_reply(s, mut big, 0, 10, SMALL_REPLY)
+    assert big.bytes.to_str()?.starts_with("HTTP/1.1 431 ")
+    let busy = Exchange { until: REQUEST_NS }
+    busy.bytes.push_str("GET /api/report HTTP/1.1\r\nHost: box\r\n\r\n")
+    assert prepare_reply(s, mut busy, 0, 10, SMALL_REPLY)
+    assert busy.bytes.to_str()?.starts_with("HTTP/1.1 503 ")
+    assert busy.bytes.cap() <= SMALL_REPLY
+}
