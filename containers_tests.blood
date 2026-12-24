@@ -59,3 +59,39 @@ test "container limits, cache and multi-device rates" {
     assert rows[0].received == 13 && rows[0].sent == 6
     assert rows[0].engine == "podman"
 }
+
+test "chunked lists, truncated bodies and trailing junk" {
+    let .Some(data) = reply_body(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n[\r\n1;ext=yes\r\n]\r\n0\r\n\r\n")) else {
+        assert false
+        return
+    }
+    assert parse_containers(data)?.is_empty()
+    assert reply_body(std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\n[]")) is .None
+    assert engine_chunks(std.bytes.of_str("2\r\n[]\r\n0\r\n")) is .None
+    assert engine_chunks(std.bytes.of_str("ffffffffffffffff\r\n")) is .None
+}
+
+test "engine refresh keeps a valid empty list through junk until it expires" {
+    provide { std.sys.Net.Live } {
+        let e = Engine { path: "", kind: "docker" }
+        defer close_engine(move e)
+        assert e.list is .None
+        e.raw.push_str("HTTP/1.0 200 OK\r\n\r\n[]")
+        accept_list(mut e, 100)
+        assert e.list is .Some(_) && e.updated == 100
+        e.raw.push_str("junk")
+        accept_list(mut e, 500)
+        assert e.list is .Some(_) && e.updated == 100
+        assert fresh_list(e.updated, 30000000099)
+        assert !fresh_list(e.updated, 30000000100)
+    }
+}
+
+test "reused pids cannot cross container boundaries" {
+    let group = "/sys/fs/cgroup/system.slice/docker-a.scope"
+    assert belongs_to_group("0::/system.slice/docker-a.scope\n", group)
+    assert belongs_to_group("0::/system.slice/docker-a.scope/container\n", group)
+    assert !belongs_to_group("0::/system.slice/docker-a.scope2\n", group)
+    assert !belongs_to_group("0::/user.slice\n", group)
+    assert !belongs_to_group("", group)
+}

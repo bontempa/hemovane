@@ -1,0 +1,194 @@
+namespace hemovane
+
+/// One outstanding GET per engine, drained on the next sampling beat, never by the UI.
+const ENGINE_MAX: u64 = 8388608
+
+struct Engine {
+    path: str
+    kind: str
+    fd: Option<std.os.Fd> = .None
+    started: u64 = 0
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    list: Option<Vec<Container>> = .None
+    updated: u64 = 0
+}
+
+struct Engines {
+    docker: Engine
+    root: Engine
+    local: Engine
+    uid: str
+    first: bool = true
+}
+
+priv fn open_engines() -> Engines needs { std.sys.Fs, std.sys.Env } {
+    let uid = effective_uid(slurp("/proc/self/status"))
+    let runtime = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
+    let local = podman_socket(runtime, uid)
+    let root = "/run/podman/podman.sock"
+    Engines {
+        docker: Engine { path: DOCKER_SOCKET, kind: "docker" }
+        root: Engine { path: root.clone(), kind: "podman" }
+        local: Engine { path: if local == root { "" } else { local }, kind: "podman" }
+        uid: uid
+    }
+}
+
+priv fn close_engine(move e: Engine) needs { std.sys.Net } {
+    match move e.fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+priv fn close_engines(move engines: Engines) needs { std.sys.Net } {
+    close_engine(move engines.docker)
+    close_engine(move engines.root)
+    close_engine(move engines.local)
+}
+
+priv fn engine_start(mut e: Engine) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    // A full Unix listen queue can block even connect itself.
+    let fd = std.os.unix_connect_nonblocking(e.path) ?? return
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("GET /containers/json HTTP/1.0\r\nHost: docker\r\nConnection: close\r\n\r\n")
+    if (std.sys.Net.send_from(fd, ask, 0) ?? 0) != ask.len() {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    e.started = std.sys.Clock.now()
+    retain_socket(mut e, move fd)
+}
+
+priv fn retain_socket(mut e: Engine, move fd: std.os.Fd) needs { std.sys.Net } {
+    match std.mem.replace(mut e.fd, .Some(move fd)) {
+        .Some(old) => std.sys.Net.close_quiet(move old)
+        .None => {}
+    }
+}
+
+/// Accept only fully framed responses. Chunk boundaries need not be UTF-8 boundaries.
+priv fn engine_chunks(data: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < data.len() {
+        let start = at
+        while at < data.len() && data[at] != 13 { at += 1 }
+        if at + 2 > data.len() || data[at + 1] != 10 { return .None }
+        let line = std.text.from_utf8_lossy(data[start..at])
+        let end = line.find(";") ?? line.len()
+        let n = std.num.parse_u64_radix(line[0..end], 16) ?? return .None
+        at += 2
+        if n > data.len() - at { return .None }
+        if n == 0 {
+            let tail = std.text.from_utf8_lossy(data[at..])
+            if tail != "\r\n" && !tail.ends_with("\r\n\r\n") { return .None }
+            return .Some(out.view_of().to_vec())
+        }
+        if at + n + 2 > data.len() || data[at + n] != 13 || data[at + n + 1] != 10 { return .None }
+        out.push_bytes(data[at..at + n])
+        at += n + 2
+    }
+    .None
+}
+
+priv fn reply_body(raw: [u8]) -> Option<Vec<u8>> {
+    let header = std.text.from_utf8_lossy(raw[0..std.num.min(raw.len(), 16384)])
+    let end = header.find("\r\n\r\n") ?? return .None
+    if end + 4 > raw.len() { return .None }
+    let lines = header[0..end].lines()
+    if lines.is_empty() { return .None }
+    let first = words(lines[0])
+    if first.len() < 2 || (first[0] != "HTTP/1.0" && first[0] != "HTTP/1.1") || first[1] != "200" { return .None }
+    let data = raw[end + 4..]
+    let chunked = false
+    for i in 1..lines.len() {
+        let line = std.text.ascii_lower_str(lines[i])
+        if line.starts_with("content-length:") {
+            if (std.num.parse_u64(line[15..].trim()) ?? return .None) != data.len() { return .None }
+        }
+        if line.starts_with("transfer-encoding:") {
+            if line[18..].trim() != "chunked" { return .None }
+            chunked = true
+        }
+    }
+    if chunked { return engine_chunks(data) }
+    .Some(data.to_vec())
+}
+
+/// Preserve the last good list through a bad reply; None means unavailable on the dashboard.
+priv fn accept_list(mut e: Engine, now: u64) {
+    let .Some(body) = reply_body(e.raw.view_of()) else { return }
+    let list = parse_containers(body) ?? return
+    for c in mut list { c.engine = e.kind.clone() }
+    e.list = .Some(move list)
+    e.updated = now
+}
+
+/// Only the initial request may poll. A later WouldBlock leaves the partial reply in place.
+priv fn drain_engine(mut e: Engine, fd: std.os.Fd, wait_until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let budget = std.sys.Clock.now() + 2000000
+    while e.raw.len() < ENGINE_MAX {
+        if std.sys.Clock.now() < wait_until {
+            if !(ready_by(fd, .Readable, wait_until) ?? false) { return false }
+        } else if std.sys.Clock.now() >= budget { return false }
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut e.raw, std.num.min(65536, ENGINE_MAX - e.raw.len()))?
+        } catch {
+            std.sys.IoError { kind, .. } => return !(kind is .WouldBlock)
+        }
+        if n == 0 {
+            accept_list(mut e, std.sys.Clock.now())
+            return true
+        }
+    }
+    true
+}
+
+priv fn advance_engine(mut e: Engine, wait_until: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc } {
+    let present = !e.path.is_empty() && (std.sys.Fs.exists(e.path) ?? false)
+    if !present { e.list = .None }
+    match e.fd.take() {
+        .Some(fd) => {
+            if present && !drain_engine(mut e, fd, wait_until) && growth(e.started, std.sys.Clock.now()) < 10000000000 {
+                retain_socket(mut e, move fd)
+                return
+            }
+            std.sys.Net.close_quiet(move fd)
+            e.raw = std.bytes.Bytes.new()
+        }
+        .None => {}
+    }
+    if present { engine_start(mut e) }
+}
+
+priv fn fresh_list(updated: u64, now: u64) -> bool {
+    growth(updated, now) < 30000000000
+}
+
+priv fn sample_engine(mut e: Engine, uid: str, hz: u64, wait_until: u64, mut out: Vec<Container>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc } {
+    advance_engine(mut e, wait_until)
+    if !fresh_list(e.updated, std.sys.Clock.now()) { e.list = .None }
+    let .Some(list) = e.list else { return false }
+    for item in list {
+        let c = item.clone()
+        if read_group(mut c, uid, hz) { out.push(move c) }
+    }
+    true
+}
+
+priv fn read_containers(mut engines: Engines, hz: u64) -> Option<Vec<Container>> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc } {
+    let until = if engines.first { std.sys.Clock.now() + 2000000000 } else { 0 }
+    // Start together so an unresponsive engine cannot consume the others' entire startup window.
+    if engines.first {
+        engine_start(mut engines.docker)
+        engine_start(mut engines.root)
+        if !engines.local.path.is_empty() { engine_start(mut engines.local) }
+        engines.first = false
+    }
+    let out: Vec<Container> = []
+    let docker = sample_engine(mut engines.docker, engines.uid, hz, until, mut out)
+    let root = sample_engine(mut engines.root, engines.uid, hz, until, mut out)
+    let local = sample_engine(mut engines.local, engines.uid, hz, until, mut out)
+    if docker || root || local { .Some(out) } else { .None }
+}

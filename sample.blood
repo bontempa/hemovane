@@ -13,7 +13,7 @@ pub struct Snapshot {
     pub filesystems: Vec<Filesystem>
     pub sensors: Vec<Sensor>
     pub processes: Vec<ProcStat>
-    /// Nothing when Docker could not be asked.
+    /// Nothing when no engine has a recent valid list.
     pub containers: Option<Vec<Container>>
     pub kernel: KernelRaw = KernelRaw {}
     pub hardware: HardwareRaw = HardwareRaw {}
@@ -114,8 +114,8 @@ priv fn read_filesystems() -> Vec<Filesystem> needs { std.sys.Fs, Native } {
 }
 
 /// Reads the whole machine once.
-priv fn take_snapshot() -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Env, Native } {
-    let containers = read_containers(Native.clock_ticks())
+priv fn take_snapshot(mut engines: Engines) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Env, Native } {
+    let containers = read_containers(mut engines, Native.clock_ticks())
     let load = words(slurp("/proc/loadavg"))
     let load_text = ""
     for i in 0..3 {

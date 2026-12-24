@@ -86,45 +86,8 @@ priv fn parse_containers(body: [u8]) -> Vec<Container> fails { std.json.Bad } {
             status: container_status(c.str_or("State", "")?, c.str_or("Status", "")?)
         })
     }
+    if !list.at_end() { fail std.json.Bad { at: list.offset(), expected: "end of list", found: .Other } }
     out
-}
-
-/// The body of an HTTP reply, or nothing unless it succeeded.
-priv fn reply_body(raw: [u8]) -> Option<Vec<u8>> {
-    let text = std.text.from_utf8_lossy(raw)
-    if !text.starts_with("HTTP/1.0 200") && !text.starts_with("HTTP/1.1 200") { return .None }
-    for i in 0..raw.len() {
-        if i + 4 <= raw.len() && raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 {
-            return .Some(raw[i + 4..].to_vec())
-        }
-    }
-    .None
-}
-
-/// Docker-compatible list endpoint. Never send a modifying request.
-priv fn engine_list(socket: str, engine: str) -> Option<Vec<Container>> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let raw = try {
-        let fd = std.sys.Unix.connect(socket)?
-        defer std.sys.Net.close_quiet(move fd)
-        std.sys.Net.set_nonblocking(fd, true)?
-        let until = std.sys.Clock.now() + 750000000
-        let ask = std.bytes.Bytes.new()
-        // HTTP/1.0 keeps the reply unchunked and ends it by closing
-        ask.push_str("GET /containers/json HTTP/1.0\r\nHost: docker\r\n\r\n")
-        if !send_by(fd, ask, until)? { return .None }
-        let got = std.bytes.Bytes.new()
-        while got.len() < 8388608 {
-            if !ready_by(fd, .Readable, until)? { return .None }
-            if std.sys.Net.recv_upto(fd, mut got, 65536)? == 0 { break }
-        }
-        got
-    } catch {
-        std.sys.IoError { .. } => return .None
-    }
-    let .Some(body) = reply_body(raw.view_of()) else { return .None }
-    let list = parse_containers(body) ?? return .None
-    for c in mut list { c.engine = engine.clone() }
-    .Some(list)
 }
 
 priv fn podman_socket(runtime: str, uid: str) -> str {
@@ -184,7 +147,7 @@ priv fn container_network(text: str) -> ContainerBytes {
     totals
 }
 
-priv fn read_group(mut c: Container, uid: str, hz: u64) needs { std.sys.Fs } {
+priv fn read_group(mut c: Container, uid: str, hz: u64) -> bool needs { std.sys.Fs } {
     for group in container_groups(c.engine, c.id, uid) {
         let cpu = slurp("$group/cpu.stat")
         if cpu.is_empty() { continue }
@@ -204,32 +167,26 @@ priv fn read_group(mut c: Container, uid: str, hz: u64) needs { std.sys.Fs } {
                 oldest = std.num.min(oldest, p.started)
             }
         }
-        if oldest != std.u64.MAX { c.started = oldest / std.num.max(hz, 1) }
-        if !c.host_network && !first.is_empty() {
-            c.network = container_network(slurp("/proc/$first/net/dev"))
+        if first.is_empty() { return false }
+        c.started = oldest / std.num.max(hz, 1)
+        if !c.host_network {
+            let dev = slurp("/proc/$first/net/dev")
+            // Recheck after reading: the original process may have exited and its pid been reused.
+            if belongs_to_group(slurp("/proc/$first/cgroup"), group) { c.network = container_network(dev) }
         }
-        return
+        return true
     }
+    false
 }
 
-priv fn read_containers(hz: u64) -> Option<Vec<Container>> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } {
-    let uid = effective_uid(slurp("/proc/self/status"))
-    let runtime = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
-    let local = podman_socket(runtime, uid)
-    let sockets: Vec<str> = [DOCKER_SOCKET, "/run/podman/podman.sock"]
-    if !local.is_empty() && !sockets.contains(local) { sockets.push(local) }
-    let out: Vec<Container> = []
-    let answered = false
-    for path in sockets {
-        let engine = if path == DOCKER_SOCKET { "docker" } else { "podman" }
-        let .Some(list) = engine_list(path, engine) else { continue }
-        answered = true
-        for c in mut list {
-            read_group(mut c, uid, hz)
-            out.push(c.clone())
+priv fn belongs_to_group(text: str, group: str) -> bool {
+    for line in text.lines() {
+        if line.starts_with("0::/") {
+            let path = "/sys/fs/cgroup${line[3..]}"
+            return path == group || path.starts_with("$group/")
         }
     }
-    if answered { .Some(out) } else { .None }
+    false
 }
 
 /// Container rows, busiest first. One that restarted has a smaller total and reads as idle once.

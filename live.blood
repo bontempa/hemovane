@@ -31,7 +31,7 @@ priv fn save_reading(path: str, r: Report, mut ui: Screen, mut failed: bool) nee
     failed = true
 }
 
-priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
+priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
     let local = s.connect.is_empty()
     let watchers: Vec<Watcher> = []
     defer stop_watchers(move watchers)
@@ -56,6 +56,8 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, 
     control("[?25l")
 
     let ui = Screen { top: s.top, order: s.order, remote: s.connect.clone() }
+    let engines = open_engines()
+    defer close_engines(move engines)
     let previous: Option<Snapshot> = .None
     let last: Option<Report> = .None
     let starts: Map<u64, u64> = Map.new()
@@ -71,7 +73,7 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, 
     let height: u64 = 0
     let dirty = true
     if local {
-        previous = .Some(take_snapshot())
+        previous = .Some(take_snapshot(mut engines))
         std.sys.Clock.sleep(std.time.millis(300))
     }
     while !ui.quit {
@@ -84,7 +86,7 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, 
         }
         if ticks >= due && !ui.paused {
             if previous is .Some(before) {
-                let after = take_snapshot()
+                let after = take_snapshot(mut engines)
                 let r = compare(before, after, page, hz, ui.order)
                 ui.now = wall_seconds()
                 observe(mut watchers[0], mut r, ui.now)

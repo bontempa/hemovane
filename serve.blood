@@ -101,7 +101,7 @@ priv fn reply_bytes(r: Reply, with_body: bool) -> std.bytes.Bytes {
 priv fn wall_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000000).to_u64() }
 
 /// Samples on a steady beat and answers requests in between, until told to stop.
-priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
+priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
     let .Some(secret) = credentials(s.password_file) else { fail Usage { message: "password file must be private and contain one name:password line" } }
     let warned = false
     let addr = std.sys.SocketAddr.parse_ip(s.bind, s.port.to_u16()) ?? fail Usage { message: "--bind needs an IP address" }
@@ -120,9 +120,11 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs
     }
     let watcher_state = new_watcher(s)?
     defer stop_watcher(move watcher_state)
-    let before = take_snapshot()
+    let engines = open_engines()
+    defer close_engines(move engines)
+    let before = take_snapshot(mut engines)
     std.sys.Clock.sleep(std.time.millis(500))
-    let after_first = take_snapshot()
+    let after_first = take_snapshot(mut engines)
     let state = Served {
         token: padded_token(secret)
         reveal: s.show_commands || !secret.is_empty()
@@ -148,7 +150,7 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs
     while true {
         let now = std.sys.Clock.now()
         if now >= due {
-            let after = take_snapshot()
+            let after = take_snapshot(mut engines)
             state.report = compare(before, after, page, hz, .Cpu)
             state.now = wall_seconds()
             observe(mut watcher_state, mut state.report, state.now)
