@@ -54,6 +54,7 @@ priv fn trace_values(mut j: std.json.Writer, t: ItemTrace, times: Vec<u64>, col:
 }
 
 priv fn filtered_history(s: Served, name: str, f: HistoryFilter) -> Option<str> {
+    if is_missing(s.report, name) { return .None }
     let fields = words(history_fields(name))
     if fields.len() == 0 || (!f.field.is_empty() && !fields.contains(f.field)) { return .None }
     let grouped = words("network diskio sensors fs gpu containers percpu").contains(name)
@@ -72,6 +73,10 @@ priv fn filtered_history(s: Served, name: str, f: HistoryFilter) -> Option<str> 
     j.begin_object()
     for col in 0..fields.len() {
         if !f.field.is_empty() && f.field != fields[col] { continue }
+        if is_missing(s.report, "$name.${fields[col]}") {
+            if !f.field.is_empty() { return .None }
+            continue
+        }
         j.key(fields[col])
         if grouped {
             j.begin_object()

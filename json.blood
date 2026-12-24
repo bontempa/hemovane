@@ -12,38 +12,48 @@ priv fn json_level(l: Level) -> str {
 
 priv fn to_json(r: Report, limit: u64) -> str { report_json(r, limit, true) }
 
+priv fn write_count(mut j: std.json.Writer, name: str, value: u64, missing: Vec<str>, key: str) {
+    if unavailable(missing, key) { j.field_null(name) } else { j.field_u64(name, value) }
+}
+
+priv fn write_share(mut j: std.json.Writer, name: str, value: u64, missing: Vec<str>, key: str) {
+    if unavailable(missing, key) { j.field_null(name) } else { j.field_f64(name, percent(value)) }
+}
+
 priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     let j = std.json.Writer.new()
     j.begin_object()
     j.field_bool("commands_hidden", !reveal)
-    j.field_f64("cpu_percent", percent(r.cpu))
+    write_share(mut j, "cpu_percent", r.cpu, r.missing, "cpu.total")
     j.key("core_percent")
     j.begin_array()
     for x in r.cores {
+        if is_missing(r, "percpu") { break }
         j.f64(percent(x))
     }
     j.end_array()
     j.key("memory")
     j.begin_object()
-    j.field_u64("total", r.memory.total)
-    j.field_u64("available", r.memory.available)
-    j.field_u64("swap_total", r.memory.swap_total)
-    j.field_u64("swap_free", r.memory.swap_free)
-    j.field_u64("free", r.memory.free)
-    j.field_u64("buffers", r.memory.buffers)
-    j.field_u64("cached", r.memory.cached)
-    j.field_u64("active", r.memory.active)
-    j.field_u64("inactive", r.memory.inactive)
-    j.field_u64("shared", r.memory.shared)
-    j.field_u64("slab", r.memory.slab)
-    j.field_u64("swap_in", r.kernel.swap_in)
-    j.field_u64("swap_out", r.kernel.swap_out)
+    write_count(mut j, "total", r.memory.total, r.missing, "mem.total")
+    write_count(mut j, "available", r.memory.available, r.missing, "mem.available")
+    write_count(mut j, "swap_total", r.memory.swap_total, r.missing, "memswap.total")
+    write_count(mut j, "swap_free", r.memory.swap_free, r.missing, "memswap.free")
+    write_count(mut j, "free", r.memory.free, r.missing, "mem.free")
+    write_count(mut j, "buffers", r.memory.buffers, r.missing, "mem.buffers")
+    write_count(mut j, "cached", r.memory.cached, r.missing, "mem.cached")
+    write_count(mut j, "active", r.memory.active, r.missing, "mem.active")
+    write_count(mut j, "inactive", r.memory.inactive, r.missing, "mem.inactive")
+    write_count(mut j, "shared", r.memory.shared, r.missing, "mem.shared")
+    write_count(mut j, "slab", r.memory.slab, r.missing, "mem.slab")
+    write_count(mut j, "swap_in", r.kernel.swap_in, r.missing, "memswap.sin")
+    write_count(mut j, "swap_out", r.kernel.swap_out, r.missing, "memswap.sout")
     j.end_object()
-    j.field_str("load", r.load)
-    j.field_u64("uptime_seconds", r.uptime)
+    if is_missing(r, "load") { j.field_null("load") } else { j.field_str("load", r.load) }
+    write_count(mut j, "uptime_seconds", r.uptime, r.missing, "uptime.seconds")
     j.key("network")
     j.begin_array()
     for x in r.network {
+        if is_missing(r, "network") { break }
         j.begin_object()
         j.field_str("name", x.name)
         j.field_u64("in", x.input)
@@ -60,6 +70,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     j.key("disks")
     j.begin_array()
     for x in r.disks {
+        if is_missing(r, "diskio") { break }
         j.begin_object()
         j.field_str("name", x.name)
         j.field_u64("read", x.input)
@@ -76,6 +87,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     j.key("filesystems")
     j.begin_array()
     for x in r.filesystems {
+        if is_missing(r, "fs") { break }
         j.begin_object()
         j.field_str("path", x.path)
         j.field_str("type", x.kind)
@@ -90,6 +102,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     j.key("sensors")
     j.begin_array()
     for x in r.sensors {
+        if is_missing(r, "sensors") { break }
         j.begin_object()
         j.field_str("name", x.name)
         j.field_f64("celsius", x.milli.to_f64() / 1000.0)
@@ -98,10 +111,11 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
         j.end_object()
     }
     j.end_array()
-    j.field_u64("process_count", r.task_count)
+    write_count(mut j, "process_count", r.task_count, r.missing, "processcount.total")
     j.key("processes")
     j.begin_array()
     for i in 0..std.num.min(limit, r.tasks.len()) {
+        if is_missing(r, "processlist") { break }
         j.begin_object()
         j.field_u64("pid", r.tasks[i].pid)
         j.field_str("name", r.tasks[i].name)
@@ -112,7 +126,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
         j.field_str("user", r.tasks[i].user)
         j.field_str("command", if reveal { r.tasks[i].command.clone() } else { "" })
         j.field_i64("nice", r.tasks[i].nice)
-        j.field_u64("core", r.tasks[i].core)
+        write_count(mut j, "core", r.tasks[i].core, r.missing, "processlist.core")
         j.field_u64("virtual_memory", r.tasks[i].virtual_memory)
         j.field_u64("cpu_seconds", r.tasks[i].seconds)
         if r.tasks[i].read is .Some(value) { j.field_u64("read", value) } else { j.field_null("read") }
@@ -121,63 +135,64 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     }
     j.end_array()
     j.key("containers")
-    if r.containers is .Some(rows) {
+    if !is_missing(r, "containers") && r.containers is .Some(rows) {
         j.begin_array()
         for x in rows {
             j.begin_object()
             j.field_str("name", x.name)
             j.field_str("image", x.image)
             j.field_str("status", x.status)
-            j.field_f64("cpu_percent", percent(x.cpu))
-            j.field_u64("memory", x.memory)
-            j.field_u64("age_seconds", x.age)
+            write_share(mut j, "cpu_percent", x.cpu, r.missing, "containers.cpu_percent")
+            write_count(mut j, "memory", x.memory, r.missing, "containers.memory_usage")
+            write_count(mut j, "age_seconds", x.age, r.missing, "containers.started_at")
             j.field_str("id", x.id)
             j.field_str("engine", x.engine)
             j.field_str("command", if reveal { x.command.clone() } else { "" })
             j.field_str("ports", x.ports)
-            j.field_u64("memory_limit", x.memory_limit)
-            j.field_f64("cpu_limit_percent", percent(x.cpu_limit))
-            j.field_u64("received", x.received)
-            j.field_u64("sent", x.sent)
-            j.field_u64("read", x.read)
-            j.field_u64("written", x.written)
+            write_count(mut j, "memory_limit", x.memory_limit, r.missing, "containers.memory_limit")
+            write_share(mut j, "cpu_limit_percent", x.cpu_limit, r.missing, "containers.cpu_limit_percent")
+            write_count(mut j, "received", x.received, r.missing, "containers.received")
+            write_count(mut j, "sent", x.sent, r.missing, "containers.sent")
+            write_count(mut j, "read", x.read, r.missing, "containers.read")
+            write_count(mut j, "written", x.written, r.missing, "containers.written")
             j.end_object()
         }
         j.end_array()
     } else { j.null() }
     j.key("process_counts")
     j.begin_object()
-    j.field_u64("running", r.counts.running)
-    j.field_u64("sleeping", r.counts.sleeping)
-    j.field_u64("other", r.counts.other)
-    j.field_u64("threads", r.counts.threads)
+    write_count(mut j, "running", r.counts.running, r.missing, "processcount.running")
+    write_count(mut j, "sleeping", r.counts.sleeping, r.missing, "processcount.sleeping")
+    write_count(mut j, "other", r.counts.other, r.missing, "processcount.other")
+    write_count(mut j, "threads", r.counts.threads, r.missing, "processcount.thread")
     j.end_object()
     j.key("cpu_parts")
     j.begin_object()
-    j.field_f64("user_percent", percent(r.kernel.parts.user))
-    j.field_f64("system_percent", percent(r.kernel.parts.system))
-    j.field_f64("nice_percent", percent(r.kernel.parts.nice))
-    j.field_f64("iowait_percent", percent(r.kernel.parts.iowait))
-    j.field_f64("irq_percent", percent(r.kernel.parts.irq))
-    j.field_f64("steal_percent", percent(r.kernel.parts.steal))
-    j.field_f64("guest_percent", percent(r.kernel.parts.guest))
-    j.field_u64("switches", r.kernel.parts.switches)
-    j.field_u64("interrupts", r.kernel.parts.interrupts)
-    j.field_u64("soft_interrupts", r.kernel.parts.soft_interrupts)
+    write_share(mut j, "user_percent", r.kernel.parts.user, r.missing, "cpu.user")
+    write_share(mut j, "system_percent", r.kernel.parts.system, r.missing, "cpu.system")
+    write_share(mut j, "nice_percent", r.kernel.parts.nice, r.missing, "cpu.nice")
+    write_share(mut j, "iowait_percent", r.kernel.parts.iowait, r.missing, "cpu.iowait")
+    write_share(mut j, "irq_percent", r.kernel.parts.irq, r.missing, "cpu.irq")
+    write_share(mut j, "steal_percent", r.kernel.parts.steal, r.missing, "cpu.steal")
+    write_share(mut j, "guest_percent", r.kernel.parts.guest, r.missing, "cpu.guest")
+    write_count(mut j, "switches", r.kernel.parts.switches, r.missing, "cpu.ctx_switches")
+    write_count(mut j, "interrupts", r.kernel.parts.interrupts, r.missing, "cpu.interrupts")
+    write_count(mut j, "soft_interrupts", r.kernel.parts.soft_interrupts, r.missing, "cpu.soft_interrupts")
     j.end_object()
     j.key("connections")
     j.begin_object()
-    j.field_u64("listening", r.kernel.connections.listening)
-    j.field_u64("opening", r.kernel.connections.opening)
-    j.field_u64("established", r.kernel.connections.established)
-    j.field_u64("closing", r.kernel.connections.closing)
-    j.field_u64("udp", r.kernel.connections.udp)
-    j.field_u64("tracked", r.kernel.connections.tracked)
-    j.field_u64("tracked_max", r.kernel.connections.tracked_max)
+    write_count(mut j, "listening", r.kernel.connections.listening, r.missing, "connections.listening")
+    write_count(mut j, "opening", r.kernel.connections.opening, r.missing, "connections.opening")
+    write_count(mut j, "established", r.kernel.connections.established, r.missing, "connections.established")
+    write_count(mut j, "closing", r.kernel.connections.closing, r.missing, "connections.closing")
+    write_count(mut j, "udp", r.kernel.connections.udp, r.missing, "connections.udp")
+    write_count(mut j, "tracked", r.kernel.connections.tracked, r.missing, "connections.tracked")
+    write_count(mut j, "tracked_max", r.kernel.connections.tracked_max, r.missing, "connections.tracked_max")
     j.end_object()
     j.key("wireless")
     j.begin_array()
     for x in r.kernel.wireless {
+        if is_missing(r, "wifi") { break }
         j.begin_object()
         j.field_str("name", x.name)
         j.field_f64("dbm", -x.weakness.to_f64())
@@ -187,6 +202,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     j.key("interrupts")
     j.begin_array()
     for x in r.kernel.interrupts {
+        if is_missing(r, "irq") { break }
         j.begin_object()
         j.field_str("name", x.name)
         j.field_u64("rate", x.rate)
@@ -195,9 +211,9 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     j.end_array()
     j.key("pressure")
     j.begin_object()
-    j.field_f64("cpu_percent", percent(r.kernel.pressure.cpu))
-    j.field_f64("memory_percent", percent(r.kernel.pressure.memory))
-    j.field_f64("io_percent", percent(r.kernel.pressure.io))
+    write_share(mut j, "cpu_percent", r.kernel.pressure.cpu, r.missing, "cpu.pressure")
+    write_share(mut j, "memory_percent", r.kernel.pressure.memory, r.missing, "memory.pressure")
+    write_share(mut j, "io_percent", r.kernel.pressure.io, r.missing, "io.pressure")
     j.end_object()
     j.key("machine")
     j.begin_object()
@@ -211,6 +227,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     j.key("fans")
     j.begin_array()
     for x in r.hardware.fans {
+        if is_missing(r, "sensors") { break }
         j.begin_object()
         j.field_str("name", x.name)
         j.field_u64("rpm", x.rpm)
@@ -220,6 +237,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     j.key("batteries")
     j.begin_array()
     for x in r.hardware.batteries {
+        if is_missing(r, "sensors") { break }
         j.begin_object()
         j.field_str("name", x.name)
         j.field_f64("charge_percent", percent(x.charge))
@@ -230,6 +248,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     j.key("gpus")
     j.begin_array()
     for x in r.hardware.gpus {
+        if is_missing(r, "gpu") { break }
         j.begin_object()
         j.field_str("name", x.name)
         j.field_str("driver", x.driver)
@@ -245,6 +264,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     j.key("raids")
     j.begin_array()
     for x in r.hardware.raids {
+        if is_missing(r, "raid") { break }
         j.begin_object()
         j.field_str("name", x.name)
         j.field_str("level", x.level)
@@ -256,7 +276,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     }
     j.end_array()
     j.key("drives")
-    if r.hardware.drives is .Some(rows) {
+    if !is_missing(r, "smart") && r.hardware.drives is .Some(rows) {
         j.begin_array()
         for x in rows {
             j.begin_object()
@@ -274,6 +294,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     j.key("folders")
     j.begin_array()
     for x in r.checks.folders {
+        if is_missing(r, "folders") { break }
         j.begin_object()
         j.field_str("path", x.path)
         if x.size is .Some(value) { j.field_u64("size", value) } else { j.field_null("size") }
@@ -284,6 +305,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     j.key("probes")
     j.begin_array()
     for x in r.checks.probes {
+        if is_missing(r, "ports") { break }
         j.begin_object()
         j.field_str("name", x.name)
         if x.millis is .Some(value) { j.field_u64("millis", value) } else { j.field_null("millis") }
@@ -295,6 +317,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     j.key("watches")
     j.begin_array()
     for x in r.checks.watches {
+        if is_missing(r, "amps") { break }
         j.begin_object()
         j.field_str("name", x.name)
         j.field_u64("count", x.count)
@@ -308,6 +331,7 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     j.key("alerts")
     j.begin_array()
     for x in r.alerts {
+        if is_missing(r, "alert") { break }
         j.begin_object()
         j.field_str("subject", x.subject)
         j.field_str("level", json_level(x.level))
@@ -334,6 +358,8 @@ priv fn report_json(r: Report, limit: u64, reveal: bool) -> str {
     write_insight(mut j, r.extras.insight)
     j.key("exports")
     write_outlets(mut j, r.extras.outlets)
+    j.field("missing", r.missing)
+    mac_conditions_json(mut j, r.kernel.conditions)
     j.end_object()
     j.finish()
 }

@@ -11,7 +11,7 @@ priv fn api_name(raw: str) -> str {
 
 priv fn api_readings(s: Served) -> Vec<str> {
     let names: Vec<str> = []
-    for name in words(READINGS) { if !s.history.skip.contains(name) { names.push(name.clone()) } }
+    for name in words(READINGS) { if !s.history.skip.contains(name) && !is_missing(s.report, name) { names.push(name.clone()) } }
     names
 }
 
@@ -23,9 +23,10 @@ priv fn prefixed(prefix: str, path: str) -> str {
 /// Answers the routes a dashboard polls, using the field names those clients already read.
 priv fn reading(s: Served, raw: str) -> Option<str> {
     let name = api_name(raw)
-    if s.history.skip.contains(name) { return .None }
+    if s.history.skip.contains(name) || is_missing(s.report, name) { return .None }
     let r = s.report
     if name == "alert" { return .Some(api_alerts(r.alerts)) }
+    if name == "core" && is_missing(r, "percpu") { return .None }
     if name == "core" { return .Some("{\"log\":${r.cores.len()}}") }
     if words("vms cloud npu mpp public_ip peers insight export").contains(name) {
         let extras = std.json.Writer.new()
@@ -51,61 +52,61 @@ priv fn reading(s: Served, raw: str) -> Option<str> {
     if name == "version" {
         j.field_str("version", VERSION)
     } else if name == "quicklook" {
-        j.field_f64("cpu", percent(r.cpu))
-        j.field_f64("mem", percent(share(used, r.memory.total)))
-        j.field_f64("swap", percent(share(swapped, r.memory.swap_total)))
-        j.field_u64("cpu_log_core", r.cores.len())
-        j.field_str("cpu_name", s.cpu_name)
+        if !is_missing(r, "cpu") && !is_missing(r, "$name.cpu") { j.field_f64("cpu", percent(r.cpu)) }
+        if !is_missing(r, "mem") && !is_missing(r, "$name.mem") { j.field_f64("mem", percent(share(used, r.memory.total))) }
+        if !is_missing(r, "memswap") && !is_missing(r, "$name.swap") { j.field_f64("swap", percent(share(swapped, r.memory.swap_total))) }
+        if !is_missing(r, "percpu") && !is_missing(r, "$name.cpu_log_core") { j.field_u64("cpu_log_core", r.cores.len()) }
+        if !is_missing(r, "system") && !is_missing(r, "$name.cpu_name") { j.field_str("cpu_name", s.cpu_name) }
     } else if name == "mem" {
-        j.field_u64("total", r.memory.total)
-        j.field_u64("available", r.memory.available)
-        j.field_u64("used", used)
-        j.field_f64("percent", percent(share(used, r.memory.total)))
-        j.field_u64("active", r.memory.active)
-        j.field_u64("inactive", r.memory.inactive)
-        j.field_u64("free", r.memory.free)
-        j.field_u64("buffers", r.memory.buffers)
-        j.field_u64("cached", r.memory.cached)
-        j.field_u64("shared", r.memory.shared)
-        j.field_u64("slab", r.memory.slab)
+        if !is_missing(r, "$name.total") { j.field_u64("total", r.memory.total) }
+        if !is_missing(r, "$name.available") { j.field_u64("available", r.memory.available) }
+        if !is_missing(r, "$name.used") { j.field_u64("used", used) }
+        if !is_missing(r, "$name.percent") { j.field_f64("percent", percent(share(used, r.memory.total))) }
+        if !is_missing(r, "$name.active") { j.field_u64("active", r.memory.active) }
+        if !is_missing(r, "$name.inactive") { j.field_u64("inactive", r.memory.inactive) }
+        if !is_missing(r, "$name.free") { j.field_u64("free", r.memory.free) }
+        if !is_missing(r, "$name.buffers") { j.field_u64("buffers", r.memory.buffers) }
+        if !is_missing(r, "$name.cached") { j.field_u64("cached", r.memory.cached) }
+        if !is_missing(r, "$name.shared") { j.field_u64("shared", r.memory.shared) }
+        if !is_missing(r, "$name.slab") { j.field_u64("slab", r.memory.slab) }
     } else if name == "cpu" {
         let x = r.kernel.parts
-        j.field_f64("total", percent(r.cpu))
-        j.field_u64("cpucore", r.cores.len())
-        j.field_f64("idle", percent(growth(r.cpu + x.iowait, 1000)))
-        j.field_f64("user", percent(x.user))
-        j.field_f64("system", percent(x.system))
-        j.field_f64("nice", percent(x.nice))
-        j.field_f64("iowait", percent(x.iowait))
-        j.field_f64("irq", percent(x.irq))
-        j.field_f64("guest", percent(x.guest))
-        j.field_f64("steal", percent(x.steal))
-        j.field_u64("ctx_switches", x.switches)
-        j.field_u64("interrupts", x.interrupts)
-        j.field_u64("soft_interrupts", x.soft_interrupts)
+        if !is_missing(r, "$name.total") { j.field_f64("total", percent(r.cpu)) }
+        if !is_missing(r, "percpu") && !is_missing(r, "$name.cpucore") { j.field_u64("cpucore", r.cores.len()) }
+        if !is_missing(r, "$name.idle") { j.field_f64("idle", percent(growth(r.cpu + x.iowait, 1000))) }
+        if !is_missing(r, "$name.user") { j.field_f64("user", percent(x.user)) }
+        if !is_missing(r, "$name.system") { j.field_f64("system", percent(x.system)) }
+        if !is_missing(r, "$name.nice") { j.field_f64("nice", percent(x.nice)) }
+        if !is_missing(r, "$name.iowait") { j.field_f64("iowait", percent(x.iowait)) }
+        if !is_missing(r, "$name.irq") { j.field_f64("irq", percent(x.irq)) }
+        if !is_missing(r, "$name.guest") { j.field_f64("guest", percent(x.guest)) }
+        if !is_missing(r, "$name.steal") { j.field_f64("steal", percent(x.steal)) }
+        if !is_missing(r, "$name.ctx_switches") { j.field_u64("ctx_switches", x.switches) }
+        if !is_missing(r, "$name.interrupts") { j.field_u64("interrupts", x.interrupts) }
+        if !is_missing(r, "$name.soft_interrupts") { j.field_u64("soft_interrupts", x.soft_interrupts) }
     } else if name == "memswap" {
-        j.field_u64("total", r.memory.swap_total)
-        j.field_u64("free", r.memory.swap_free)
-        j.field_u64("used", swapped)
+        if !is_missing(r, "$name.total") { j.field_u64("total", r.memory.swap_total) }
+        if !is_missing(r, "$name.free") { j.field_u64("free", r.memory.swap_free) }
+        if !is_missing(r, "$name.used") { j.field_u64("used", swapped) }
         if r.memory.swap_total > 0 { j.field_f64("percent", percent(share(swapped, r.memory.swap_total))) }
-        j.field_u64("sin", r.kernel.swap_in)
-        j.field_u64("sout", r.kernel.swap_out)
+        if !is_missing(r, "$name.sin") { j.field_u64("sin", r.kernel.swap_in) }
+        if !is_missing(r, "$name.sout") { j.field_u64("sout", r.kernel.swap_out) }
     } else if name == "processcount" {
-        j.field_u64("total", r.task_count)
-        j.field_u64("running", r.counts.running)
-        j.field_u64("sleeping", r.counts.sleeping)
-        j.field_u64("thread", r.counts.threads)
+        if !is_missing(r, "$name.total") { j.field_u64("total", r.task_count) }
+        if !is_missing(r, "$name.running") { j.field_u64("running", r.counts.running) }
+        if !is_missing(r, "$name.sleeping") { j.field_u64("sleeping", r.counts.sleeping) }
+        if !is_missing(r, "$name.thread") { j.field_u64("thread", r.counts.threads) }
     } else if name == "connections" {
         // No v5 example for this plugin: expose the native counts without inferring TCP states.
         let x = r.kernel.connections
-        j.field_u64("listening", x.listening)
-        j.field_u64("opening", x.opening)
-        j.field_u64("established", x.established)
-        j.field_u64("closing", x.closing)
-        j.field_u64("udp", x.udp)
+        if !is_missing(r, "$name.listening") { j.field_u64("listening", x.listening) }
+        if !is_missing(r, "$name.opening") { j.field_u64("opening", x.opening) }
+        if !is_missing(r, "$name.established") { j.field_u64("established", x.established) }
+        if !is_missing(r, "$name.closing") { j.field_u64("closing", x.closing) }
+        if !is_missing(r, "$name.udp") { j.field_u64("udp", x.udp) }
         if x.tracked_max > 0 {
-            j.field_u64("tracked", x.tracked)
-            j.field_u64("tracked_max", x.tracked_max)
+            if !is_missing(r, "$name.tracked") { j.field_u64("tracked", x.tracked) }
+            if !is_missing(r, "$name.tracked_max") { j.field_u64("tracked_max", x.tracked_max) }
         }
     } else if name == "ip" {
         if r.kernel.machine.addresses.len() > 0 { j.field_str("address", r.kernel.machine.addresses[0]) }
@@ -132,7 +133,7 @@ priv fn reading(s: Served, raw: str) -> Option<str> {
         j.field_f64("min1", min1)
         j.field_f64("min5", min5)
         j.field_f64("min15", min15)
-        j.field_u64("cpucore", r.cores.len())
+        if !is_missing(r, "percpu") && !is_missing(r, "$name.cpucore") { j.field_u64("cpucore", r.cores.len()) }
     } else {
         j.key("data")
         j.begin_array()
@@ -210,8 +211,8 @@ priv fn reading(s: Served, raw: str) -> Option<str> {
                 j.field_str("status", x.state)
                 if !x.user.is_empty() { j.field_str("username", x.user) }
                 j.field_i64("nice", x.nice)
-                j.field_u64("cpu_num", x.core)
-                api_task_usage(mut j, x, r.memory.total)
+                if !is_missing(r, "processlist.core") && !is_missing(r, "processlist.cpu_num") { j.field_u64("cpu_num", x.core) }
+                api_task_usage(mut j, x, if is_missing(r, "mem") { 0 } else { r.memory.total })
                 j.end_object()
             }
         } else if name == "programlist" {
@@ -260,16 +261,16 @@ priv fn reading(s: Served, raw: str) -> Option<str> {
                 j.begin_array()
                 j.str(x.image)
                 j.end_array()
-                j.field_f64("cpu_percent", percent(x.cpu))
-                j.field_u64("memory_usage", x.memory)
+                if !is_missing(r, "$name.cpu_percent") { j.field_f64("cpu_percent", percent(x.cpu)) }
+                if !is_missing(r, "$name.memory_usage") { j.field_u64("memory_usage", x.memory) }
                 if !x.id.is_empty() { j.field_str("id", x.id) }
                 if s.reveal { j.field_str("command", x.command) } else { j.field_str("command", "") }
                 if !x.ports.is_empty() { j.field_str("ports", x.ports) }
-                if x.memory_limit > 0 {
-                    j.field_u64("memory_limit", x.memory_limit)
-                    j.field_f64("memory_percent", percent(share(x.memory, x.memory_limit)))
+                if x.memory_limit > 0 && !is_missing(r, "containers.memory_limit") {
+                    if !is_missing(r, "$name.memory_limit") { j.field_u64("memory_limit", x.memory_limit) }
+                    if !is_missing(r, "$name.memory_percent") { j.field_f64("memory_percent", percent(share(x.memory, x.memory_limit))) }
                 }
-                j.field_u64("started_at", growth(x.age, s.now))
+                if !is_missing(r, "$name.started_at") { j.field_u64("started_at", growth(x.age, s.now)) }
                 j.end_object()
             }
         } else if name == "raid" || name == "smart" || name == "irq" {
@@ -321,7 +322,7 @@ priv fn api_programs(mut j: std.json.Writer, r: Report) {
         j.field_u64("nprocs", counts[i])
         if !x.user.is_empty() { j.field_str("username", x.user) }
         j.field_str("status", x.state)
-        api_task_usage(mut j, x, r.memory.total)
+        api_task_usage(mut j, x, if is_missing(r, "mem") { 0 } else { r.memory.total })
         j.end_object()
     }
 }

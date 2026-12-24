@@ -86,7 +86,59 @@ priv fn detail_files(path: str) -> DetailFiles needs { std.sys.Fs, Native } {
     result
 }
 
+/// Outside Linux only the public task summary is available. Its disk counters
+/// are rates, not the lifetime totals requested by this endpoint.
+priv fn task_detail(s: Served, pid: u64) -> Reply {
+    if is_missing(s.report, "processlist") { return refuse("404 Not Found") }
+    for t in s.report.tasks {
+        if t.pid != pid { continue }
+        let j = std.json.Writer.new()
+        j.begin_object()
+        j.field_u64("pid", pid)
+        j.field_str("name", t.name)
+        j.field_str("state", t.state)
+        detail_text(mut j, "user", t.user)
+        j.field_null("parent")
+        j.field_null("started")
+        if s.reveal { detail_text(mut j, "command", t.command) } else { j.field_null("command") }
+        j.field_null("folder")
+        j.field_u64("threads", t.threads)
+        j.field_null("open_files")
+        j.key("memory")
+        j.begin_object()
+        j.field_u64("resident", t.memory)
+        j.field_null("shared")
+        j.field_null("private")
+        j.field_null("swap")
+        j.end_object()
+        j.key("io")
+        j.begin_object()
+        j.field_null("read")
+        j.field_null("written")
+        j.end_object()
+        j.key("sockets")
+        j.begin_object()
+        j.field_null("tcp")
+        j.field_null("udp")
+        j.end_object()
+        j.field_i64("nice", t.nice)
+        j.field_null("io_class")
+        j.field_null("cores_allowed")
+        j.key("switches")
+        j.begin_object()
+        j.field_null("voluntary")
+        j.field_null("forced")
+        j.end_object()
+        j.field_null("container")
+        j.end_object()
+        return json_reply(j.finish())
+    }
+    refuse("404 Not Found")
+}
+
 priv fn process_detail(s: Served, pid: u64) -> Reply needs { std.sys.Fs, Native } {
+    if is_missing(s.report, "processlist") { return refuse("404 Not Found") }
+    if !(std.os.target() is .Linux) { return task_detail(s, pid) }
     let path = "/proc/$pid"
     let .Some(x) = parse_process(slurp("$path/stat")) else { return refuse("404 Not Found") }
     let status = slurp("$path/status")
@@ -106,7 +158,7 @@ priv fn process_detail(s: Served, pid: u64) -> Reply needs { std.sys.Fs, Native 
     detail_text(mut j, "user", users.lookup(uid) ?? uid)
     detail_count(mut j, "parent", detail_number(status, "PPid", 1))
     let hz = Native.clock_ticks()
-    if hz > 0 && s.now >= s.report.uptime { j.field_u64("started", s.now - s.report.uptime + x.started / hz) } else { j.field_null("started") }
+    if !is_missing(s.report, "uptime") && hz > 0 && s.now >= s.report.uptime { j.field_u64("started", s.now - s.report.uptime + x.started / hz) } else { j.field_null("started") }
     if s.reveal {
         detail_text(mut j, "command", read_command("$path/cmdline"))
         detail_text(mut j, "folder", std.sys.Fs.read_link("$path/cwd") ?? "")

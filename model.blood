@@ -512,3 +512,11 @@ pub struct Report {
 }
 
 priv fn is_missing(r: Report, name: str) -> bool { r.missing.contains(name) }
+
+/// A disabled reading also disables all its fields.
+priv fn unavailable(missing: Vec<str>, key: str) -> bool {
+    if missing.is_empty() { return false }
+    if missing.contains(key) { return true }
+    let dot = key.find(".") ?? return false
+    missing.contains(key[0..dot])
+}
