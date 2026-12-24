@@ -1,0 +1,182 @@
+namespace hemovane
+
+priv fn wire_test_talk(kind: str) -> Talk {
+    Talk { kind: kind.clone(), inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), seed: std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f1011") ?? [] }
+}
+
+priv fn wire_test_target(kind: str) -> ExportTarget {
+    let user = if kind == "postgres" || kind == "timescaledb" || kind == "rabbitmq" { "user" } else { "" }
+    ExportTarget { name: "example", kind: kind.clone(), database: "db", user: user.clone() }
+}
+
+// A one-byte read exercises every cut point, including all truncated headers.
+priv fn wire_test_frame(t: ExportTarget, mut k: Talk, hex: str) {
+    let bytes = std.enc.hex_decode_vec(hex) ?? []
+    assert bytes.len() > 0
+    let before = k.step
+    for i in 0..bytes.len() {
+        k.inbox.push_byte(bytes[i])
+        binary_input(t, mut k)
+        if i + 1 < bytes.len() {
+            assert k.failed == ""
+            assert k.step == before
+            assert k.inbox.len() == i + 1
+        }
+    }
+    assert k.inbox.len() == 0
+}
+
+priv fn wire_test_start(kind: str, expected: str) {
+    let k = wire_test_talk(kind)
+    binary_open(wire_test_target(kind), mut k)
+    assert k.failed == ""
+    assert std.enc.hex_str(k.outbox.view_of()) == expected
+}
+
+test "binary protocol openings use documented sizes and byte order" {
+    wire_test_start("rabbitmq", "414d515000000901")
+    wire_test_start("kafka", "000000120012000000000001000868656d6f76616e65")
+    wire_test_start("cassandra", "0400000001000000160001000b43514c5f56455253494f4e0005332e302e30")
+    wire_test_start("mongodb", "340000000100000000000000dd07000000000000001f0000001068656c6c6f000100000002246462000600000061646d696e0000")
+    wire_test_start("postgres", "000000340003000075736572007573657200646174616261736500646200636c69656e745f656e636f64696e6700555446380000")
+}
+
+
+test "binary database replies wait for a full frame and a successful write" {
+    let t = wire_test_target("postgres")
+    let k = wire_test_talk(t.kind)
+    binary_open(t, mut k)
+    wire_test_frame(t, mut k, "520000000800000000")
+    assert !k.ready
+    wire_test_frame(t, mut k, "5a0000000549")
+    assert k.ready
+    k.outbox.clear()
+    binary_send(t, mut k, Batch { at: 1, host: "x", samples: [Sample { table: "a\"b", fields: [Field { name: "n", text: "x');--" }] }] })
+    assert !k.ready && k.count == 3
+    let sql = k.outbox.to_str() ?? ""
+    assert sql.contains("INSERT INTO \"a\"\"b\"") && sql.contains("$$4)")
+    assert sql.contains("\0\0\0\u{6}x');--")
+    for _ in 0..3 { wire_test_frame(t, mut k, "43000000064f00") }
+    assert !k.ready
+    wire_test_frame(t, mut k, "5a0000000549")
+    assert k.ready
+    let m = wire_test_target("mongodb")
+    let a = wire_test_talk(m.kind)
+    binary_open(m, mut a)
+    wire_test_frame(m, mut a, "260000000900000001000000dd070000000000000011000000016f6b00000000000000f03f00")
+    assert a.ready
+    let c = wire_test_target("cassandra")
+    let x = wire_test_talk(c.kind)
+    binary_open(c, mut x)
+    wire_test_frame(c, mut x, "840000000200000000")
+    wire_test_frame(c, mut x, "84000000080000000400000001")
+    wire_test_frame(c, mut x, "8400000008000000080000000400020102")
+    assert x.ready && x.memo.len() == 4
+    binary_send(c, mut x, Batch { at: 1, host: "x", samples: [Sample { table: "cpu" }] })
+    assert !x.ready
+    wire_test_frame(c, mut x, "84000000080000000400000001")
+    assert x.ready
+}
+
+test "binary sign-in checks both proofs, rounds and nonce" {
+    let t = ExportTarget { kind: "postgres", name: "test", user: "user", password: "pencil" }
+    let k = wire_test_talk(t.kind)
+    let challenge = "r=AAECAwQFBgcICQoLDA0ODxARserver,s=ZXhhbXBsZSBzYWx0,i=4096"
+    for _ in 0..7 { assert wire_proof(t, mut k, challenge) == "" }
+    assert wire_proof(t, mut k, challenge) == "c=biws,r=AAECAwQFBgcICQoLDA0ODxARserver,p=7fvJXOqOka0KGDS2WXZ8qpJpzJtNNYVO3Pvf1JBg+CA="
+    assert wire_verified(k, "v=UNEWEbN+nch7b+88ds0ld66l4CRujSSMBuUKJdhH5LY=")
+    assert !wire_verified(k, "v=aNEWEbN+nch7b+88ds0ld66l4CRujSSMBuUKJdhH5LY=")
+    let bad = wire_test_talk(t.kind)
+    assert wire_proof(t, mut bad, "r=invalid,s=YQ==,i=4096") == "" && bad.failed != ""
+    let long = wire_test_talk(t.kind)
+    assert wire_proof(t, mut long, "r=AAECAwQFBgcICQoLDA0ODxARserver,s=YQ==,i=20001") == "" && long.failed != ""
+    let blocked = wire_test_talk(t.kind)
+    wire_test_frame(t, mut blocked, "520000000800000003")
+    assert blocked.failed != "" && blocked.outbox.len() == 0
+}
+
+test "binary oversized frame headers fail without a body" {
+    let headers: Vec<str> = ["52ffffffff", "5200000003", "ffffff7f", "ffffffff", "010001ffffffff", "8400000008ffffffff", "02ffffffffffffffff"]
+    let names = BINARY_KINDS.split(" ")
+    for i in 0..names.len() {
+        let k = wire_test_talk(names[i])
+        k.step = 1
+        k.inbox.push_bytes((std.enc.hex_decode_vec(headers[i]) ?? [])[..])
+        binary_input(wire_test_target(names[i]), mut k)
+        assert k.failed != "" && !k.ready
+    }
+}
+
+
+test "binary AMQP methods wait for publisher confirmation and echo a heartbeat" {
+    let t = wire_test_target("rabbitmq")
+    let k = wire_test_talk(t.kind)
+    binary_open(t, mut k)
+    wire_test_frame(t, mut k, "0100000000001c000a000a00090000000000000005504c41494e00000005656e5f5553ce")
+    wire_test_frame(t, mut k, "0100000000000c000a001e000100020000001ece")
+    wire_test_frame(t, mut k, "01000000000005000a002900ce")
+    wire_test_frame(t, mut k, "010001000000080014000b00000000ce")
+    wire_test_frame(t, mut k, "010001000000150032000b0868656d6f76616e650000000000000000ce")
+    wire_test_frame(t, mut k, "010001000000040055000bce")
+    assert k.ready
+    binary_send(t, mut k, Batch { at: 1, host: "x", samples: [Sample { table: "cpu" }] })
+    k.outbox.clear()
+    wire_test_frame(t, mut k, "08000000000000ce")
+    assert std.enc.hex_str(k.outbox.view_of()) == "08000000000000ce" && !k.ready
+    wire_test_frame(t, mut k, "0100010000000d003c0050000000000000000100ce")
+    assert k.ready
+}
+
+test "binary Kafka metadata, record checksum and produce receipt" {
+    let t = wire_test_target("kafka")
+    let k = wire_test_talk(t.kind)
+    binary_open(t, mut k)
+    wire_test_frame(t, mut k, "0000001000000001000000000001000000000008")
+    let meta = "00000051000000040000000000000001000000090004686f737400002384ffffffff00000009000000010000000868656d6f76616e6500000000010000000000000000000900000001000000090000000100000009"
+    wire_test_frame(t, mut k, meta)
+    assert k.ready
+    k.outbox.clear()
+    binary_send(t, mut k, Batch { at: 1, host: "x", samples: [Sample { table: "cpu" }] })
+    let p = k.outbox.view_of()
+    assert !k.ready && wire_be(p, 73, 4) == std.hash.crc32c(p[77..]).to_u64()
+    wire_test_frame(t, mut k, "000000300000000500000001000868656d6f76616e6500000001000000000000000000000000000affffffffffffffff00000000")
+    assert k.ready
+    let remote = wire_test_talk(t.kind)
+    remote.step = 4
+    let data = std.enc.hex_decode_vec(meta) ?? []
+    data[68] = 8
+    remote.inbox.push_bytes(data[..])
+    binary_input(t, mut remote)
+    assert remote.failed.contains("another broker")
+}
+
+test "binary ZMTP subscription and cancellation select messages" {
+    let t = wire_test_target("zeromq")
+    let k = wire_test_talk(t.kind)
+    binary_open(t, mut k)
+    wire_test_frame(t, mut k, "ff00000000000000017f03004e554c4c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    wire_test_frame(t, mut k, "04190552454144590b536f636b65742d5479706500000003535542")
+    k.outbox.clear()
+    let b = Batch { at: 1, host: "x", samples: [Sample { table: "cpu" }] }
+    wire_test_frame(t, mut k, "00020178")
+    binary_send(t, mut k, b)
+    assert k.outbox.len() == 0
+    wire_test_frame(t, mut k, "00040168656d")
+    binary_send(t, mut k, b)
+    assert std.enc.hex_str(k.outbox.view_range(0, 14)) == "010868656d6f76616e6501017800"
+    wire_test_frame(t, mut k, "00040068656d")
+    assert !zm_matches(t, k)
+}
+
+test "binary wrong passwords never expose server text" {
+    let names = "postgres mongodb kafka cassandra rabbitmq".split(" ")
+    let steps: Vec<u64> = [3, 2, 3, 1, 1]
+    let replies: Vec<str> = ["45000000095362616400", "260000000900000002000000dd070000000000000011000000016f6b00000000000000000000", "0000000f00000003003a000362616400000000", "840000000000000009000001000003626164", "0100000000000e000a003201930362616400000000ce"]
+    for i in 0..names.len() {
+        let t = wire_test_target(names[i])
+        let k = wire_test_talk(names[i])
+        k.step = steps[i]
+        wire_test_frame(t, mut k, replies[i])
+        assert k.failed != "" && !k.ready && !k.failed.contains("bad")
+    }
+}

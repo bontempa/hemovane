@@ -1,0 +1,139 @@
+namespace hemovane
+
+const WIRE_MAX: u64 = 1048576
+
+// Check the header before reading its size. Never allocate from an unchecked length.
+priv fn wire_be(p: [u8], at: u64, width: u64) -> u64 {
+    if at > p.len() || width > p.len() - at { return std.u64.MAX }
+    let n = 0u64
+    for i in 0..width { n = (n << 8) | p[at + i].to_u64() }
+    n
+}
+
+priv fn wire_le(p: [u8], at: u64, width: u64) -> u64 {
+    if at > p.len() || width > p.len() - at { return std.u64.MAX }
+    let n = 0u64
+    for i in 0..width { n = (n << 8) | p[at + width - i - 1].to_u64() }
+    n
+}
+
+priv fn wire_z(mut out: std.bytes.Bytes, value: str) {
+    out.push_str(value)
+    out.push_byte(0)
+}
+
+priv fn wire_short(mut out: std.bytes.Bytes, value: str) {
+    out.push_u16_be(value.len().to_u16())
+    out.push_str(value)
+}
+
+priv fn wire_long(mut out: std.bytes.Bytes, value: str) {
+    out.push_u32_be(value.len().to_u32())
+    out.push_str(value)
+}
+
+priv fn wire_option(t: ExportTarget, name: str, fallback: str) -> str {
+    for e in t.options { if e.key == name { return e.value.clone() } }
+    fallback.clone()
+}
+
+priv fn wire_plain(t: ExportTarget) -> bool { wire_option(t, "allow_plain", "no") == "yes" }
+
+priv fn wire_json(b: Batch) -> str {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_u64("time", b.at)
+    j.field_str("host", b.host)
+    j.key("samples")
+    j.begin_array()
+    for s in b.samples {
+        j.begin_object()
+        j.field_str("table", s.table)
+        j.field_str("item", s.key)
+        j.key("fields")
+        j.begin_object()
+        for f in s.fields {
+            if f.number is .Some(n) { j.field_f64(f.name, n) } else { j.field_str(f.name, f.text) }
+        }
+        j.end_object()
+        j.end_object()
+    }
+    j.end_array()
+    j.end_object()
+    j.finish()
+}
+
+priv fn wire_quote(s: str) -> str {
+    let escaped = std.text.join(s.split("\""), "\"\"")
+    "\"$escaped\""
+}
+
+priv fn wire_nonce(k: Talk) -> str { std.enc.base64_str(k.seed[..], .StandardNoPad) }
+
+priv fn wire_first(t: ExportTarget, k: Talk) -> str {
+    let name = std.text.join(t.user.split("="), "=3D")
+    let escaped = std.text.join(name.split(","), "=2C")
+    "n=$escaped,r=${wire_nonce(k)}"
+}
+
+// RFC 7677. Keep U and the running XOR in memo, leaving the challenge in
+// the inbox until the next pass. Work on at most 512 rounds per pass after U1.
+priv fn wire_proof(t: ExportTarget, mut k: Talk, challenge: str) -> str {
+    if challenge.len() > 2048 {
+        k.failed = "long sign-in reply"
+        return ""
+    }
+    let fields = challenge.split(",")
+    let prefix = "r=${wire_nonce(k)}"
+    if fields.len() != 3 || !fields[0].starts_with(prefix) || fields[0].len() <= prefix.len() || !fields[1].starts_with("s=") || !fields[2].starts_with("i=") {
+        k.failed = "bad sign-in challenge"
+        return ""
+    }
+    let rounds = std.num.parse_u64(fields[2][2..]) ?? 0
+    if rounds < 4096 || rounds > 20000 {
+        k.failed = "sign-in needs 4096 to 20000 rounds"
+        return ""
+    }
+    let key = std.bytes.of_str(t.password)
+    if k.memo.len() == 0 {
+        let salt = std.enc.base64_decode_vec(std.bytes.of_str(fields[1][2..]), .Standard) ?? []
+        if salt.len() == 0 {
+            k.failed = "bad sign-in salt"
+            return ""
+        }
+        salt.push_u32_be(1)
+        let first = std.crypto.hmac_sha256(key, salt[..])
+        k.memo.push_bytes(first)
+        k.memo.push_bytes(first)
+        k.count = rounds - 1
+    }
+    let base = std.crypto.HmacSha256.new(key)
+    for _ in 0..std.num.min(k.count, 512) {
+        let h = base.fork()
+        h.update(k.memo[0..32])
+        let u = h.finish()
+        for i in 0..32 {
+            k.memo[i] = u[i]
+            k.memo[32 + i] = k.memo[32 + i] ^ u[i]
+        }
+        k.count -= 1
+    }
+    if k.count != 0 { return "" }
+    let last = "c=biws,${fields[0]}"
+    let auth = "${wire_first(t, k)},$challenge,$last"
+    let client = std.crypto.hmac_sha256(k.memo[32..], std.bytes.of_str("Client Key"))
+    let server = std.crypto.hmac_sha256(k.memo[32..], std.bytes.of_str("Server Key"))
+    let signature = std.crypto.hmac_sha256(std.crypto.sha256(client), std.bytes.of_str(auth))
+    let proof = client
+    for i in 0..32 { proof[i] = proof[i] ^ signature[i] }
+    k.memo = []
+    k.memo.push_str("v=${std.enc.base64_str(std.crypto.hmac_sha256(server, std.bytes.of_str(auth)), .Standard)}")
+    "$last,p=${std.enc.base64_str(proof, .Standard)}"
+}
+
+priv fn wire_verified(k: Talk, proof: str) -> bool {
+    if k.memo.len() != 46 || proof.len() != 46 { return false }
+    let difference = 0u8
+    for i in 0..46 { difference = difference | (k.memo[i] ^ std.bytes.of_str(proof)[i]) }
+    difference == 0
+}

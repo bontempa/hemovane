@@ -1,0 +1,135 @@
+namespace hemovane
+
+// AMQP 0-9-1, channel 1. Keep data frames below 4096 bytes
+// even when the server allows larger ones. Only one confirm is outstanding.
+priv fn am_short(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte(value.len().to_u8())
+    out.push_str(value)
+}
+
+priv fn am_frame(mut k: Talk, ty: u8, channel: u16, body: [u8]) {
+    k.outbox.push_byte(ty)
+    k.outbox.push_u16_be(channel)
+    k.outbox.push_u32_be(body.len().to_u32())
+    k.outbox.push_bytes(body)
+    k.outbox.push_byte(206)
+}
+
+priv fn am_method(mut k: Talk, class: u16, method: u16, args: std.bytes.Bytes) {
+    let d = std.bytes.Bytes.new()
+    d.push_u16_be(class)
+    d.push_u16_be(method)
+    d.push_bytes(args.view_of())
+    am_frame(mut k, 1, if class == 10 { 0 } else { 1 }, d.view_of())
+}
+
+priv fn am_confirm(mut k: Talk) {
+    let args = std.bytes.Bytes.new()
+    args.push_byte(0)
+    am_method(mut k, 85, 10, args)
+    k.step = 5
+}
+
+priv fn am_input(t: ExportTarget, mut k: Talk, v: std.bytes.Bytes) {
+    let p = v.view_of()
+    let channel = wire_be(p, 1, 2)
+    if p[p.len()-1] != 206 {
+        k.failed = "bad RabbitMQ frame end"
+        return
+    }
+    if p[0] == 8 && channel == 0 && p.len() == 8 {
+        am_frame(mut k, 8, 0, p[0..0])
+        return
+    }
+    let class = wire_be(p, 7, 2)
+    let method = wire_be(p, 9, 2)
+    if p.len() < 12 || p[0] != 1 || (class == 10 && channel != 0) || (class != 10 && channel != 1) {
+        k.failed = "bad RabbitMQ frame"
+        return
+    }
+    let args = std.bytes.Bytes.new()
+    if k.step == 0 && class == 10 && method == 10 {
+        let table = wire_be(p, 13, 4)
+        if table > WIRE_MAX || table + 25 > p.len() {
+            k.failed = "bad RabbitMQ greeting"
+            return
+        }
+        let n = wire_be(p, 17 + table, 4)
+        if n > 1024 || 25 + table + n >= p.len() || wire_be(p, 21 + table + n, 4) != p.len() - 26 - table - n {
+            k.failed = "bad RabbitMQ greeting"
+            return
+        }
+        let methods = v.to_str_range(21 + table, 21 + table + n) ?? ""
+        if !methods.split(" ").contains("PLAIN") {
+            k.failed = "RabbitMQ needs PLAIN"
+            return
+        }
+        args.push_u32_be(0)
+        am_short(mut args, "PLAIN")
+        wire_long(mut args, "\0${t.user}\0${t.password}")
+        am_short(mut args, "en_US")
+        am_method(mut k, 10, 11, args)
+        k.step = 1
+    } else if k.step == 1 && class == 10 && method == 30 && p.len() == 20 {
+        args.push_u16_be(1)
+        let limit = wire_be(p, 13, 4)
+        if limit != 0 && limit < 4096 {
+            k.failed = "RabbitMQ frame too small"
+            return
+            }
+            args.push_u32_be(if limit == 0 { 131072 } else { std.num.min(limit, 131072).to_u32() })
+            args.push_u16_be(wire_be(p, 17, 2).to_u16())
+            am_method(mut k, 10, 31, args)
+            let request = std.bytes.Bytes.new()
+            am_short(mut request, if t.database == "" { "/" } else { t.database })
+            request.push_u16_be(0)
+            am_method(mut k, 10, 40, request)
+            k.step = 2
+            } else if k.step == 2 && class == 10 && method == 41 {
+            args.push_byte(0)
+            am_method(mut k, 20, 10, args)
+            k.step = 3
+            } else if k.step == 3 && class == 20 && method == 11 {
+            if wire_option(t, "exchange", "") != "" { am_confirm(mut k)
+            return
+        }
+        args.push_u16_be(0)
+        am_short(mut args, t.topic)
+        args.push_byte(2)
+        args.push_u32_be(0)
+        am_method(mut k, 50, 10, args)
+        k.step = 4
+    } else if k.step == 4 && class == 50 && method == 11 { am_confirm(mut k) }
+    else if k.step == 5 && class == 85 && method == 11 {
+        k.ready = true
+        k.step = 6
+    } else if k.step == 7 && class == 60 && method == 80 && p.len() == 21 && wire_be(p, 11, 8) == k.count {
+        k.ready = true
+        k.step = 6
+    } else { k.failed = if k.step < 3 { "RabbitMQ sign-in failed" } else { "RabbitMQ refused message" } }
+}
+
+priv fn am_send(t: ExportTarget, mut k: Talk, b: Batch) {
+    let args = std.bytes.Bytes.new()
+    args.push_u16_be(0)
+    am_short(mut args, wire_option(t, "exchange", ""))
+    am_short(mut args, t.topic)
+    args.push_byte(0)
+    am_method(mut k, 60, 40, args)
+    let text = wire_json(b)
+    let h = std.bytes.Bytes.new()
+    h.push_u16_be(60)
+    h.push_u16_be(0)
+    h.push_u64_be(text.len())
+    h.push_u16_be(32768)
+    am_short(mut h, "application/json")
+    am_frame(mut k, 2, 1, h.view_of())
+    let at = 0u64
+    while at < text.len() {
+        let end = std.num.min(at + 4088, text.len())
+        am_frame(mut k, 3, 1, std.bytes.of_str(text)[at..end])
+        at = end
+    }
+    k.step = 7
+    k.count += 1
+}

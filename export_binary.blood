@@ -1,19 +1,127 @@
-/// Exporters that speak a binary protocol: PostgreSQL and TimescaleDB, MongoDB, Kafka, RabbitMQ, Cassandra, ZeroMQ.
 namespace hemovane
 
-const BINARY_KINDS: str = ""
+const BINARY_KINDS: str = "postgres timescaledb mongodb kafka rabbitmq cassandra zeromq"
 
-/// The usual port of a kind, or zero for a kind this file does not know.
-priv fn binary_port(_kind: str) -> u64 { 0 }
+priv fn binary_port(kind: str) -> u64 {
+    if kind == "postgres" || kind == "timescaledb" { 5432 }
+    else if kind == "mongodb" { 27017 }
+    else if kind == "kafka" { 9092 }
+    else if kind == "rabbitmq" { 5672 }
+    else if kind == "cassandra" { 9042 }
+    else if kind == "zeromq" { 5556 }
+    else { 0 }
+}
 
-/// Checks what the kind needs, answering a reason or an empty text.
-priv fn binary_check(_t: ExportTarget) -> str { "" }
+priv fn binary_check(t: ExportTarget) -> str {
+    let pg = t.kind == "postgres" || t.kind == "timescaledb"
+    if binary_port(t.kind) == 0 { return "unknown binary export" }
+    for e in t.options {
+        if e.key == "allow_plain" && (pg || t.kind == "kafka" || t.kind == "rabbitmq" || t.kind == "cassandra") {
+            if e.value != "yes" && e.value != "no" { return "allow_plain needs yes or no" }
+        } else if (t.kind == "rabbitmq" && e.key == "exchange") || (t.kind == "mongodb" && e.key == "auth_source") {
+            if e.value.len() > 255 || e.value.contains("\0") { return "bad export option" }
+        } else { return "unknown export option" }
+    }
+    if t.topic.len() > 255 || t.user.len() > 255 || t.database.len() > 255 || t.password.len() > 2048 { return "export setting too long" }
+    if t.user.contains("\0") || t.password.contains("\0") || t.database.contains("\0") || t.topic.contains("\0") { return "zero byte in export setting" }
+    if (pg || t.kind == "rabbitmq" || t.password != "") && t.user == "" { return "user is required" }
+    if (t.kind == "mongodb" || t.kind == "cassandra") && t.database == "" { return "database is required" }
+    if !pg && t.kind != "mongodb" && t.topic == "" { return "topic is required" }
+    if t.kind == "kafka" && t.user != "" && !wire_plain(t) { return "Kafka needs allow_plain = yes" }
+    if t.kind == "zeromq" && t.user != "" { return "ZeroMQ uses no password" }
+    ""
+}
 
-/// The connection is open: queue the first message.
-priv fn binary_open(_t: ExportTarget, mut k: Talk) { k.failed = "not built yet" }
+priv fn binary_open(t: ExportTarget, mut k: Talk) {
+    k.failed = binary_check(t)
+    if k.failed != "" { return }
+    if t.kind == "mongodb" { mongo_open(mut k) }
+    else if t.kind == "kafka" { kafka_request(mut k, 18, 0, std.bytes.Bytes.new()) }
+    else if t.kind == "rabbitmq" {
+        k.outbox.push_str("AMQP\0\0")
+        k.outbox.push_byte(9)
+        k.outbox.push_byte(1)
+    } else if t.kind == "cassandra" { cql_open(mut k) }
+    else if t.kind == "zeromq" { zm_open(mut k) }
+    else { pg_open(t, mut k) }
+}
 
-/// More bytes arrived in `inbox`. Use whole messages, leave the rest.
-priv fn binary_input(_t: ExportTarget, mut k: Talk) { k.failed = "not built yet" }
+// Zero means a short header. Check long ZMTP sizes before adding the header.
+priv fn wire_size(kind: str, step: u64, p: [u8]) -> u64 {
+    if kind == "zeromq" {
+        if step == 0 { return 64 }
+        if p.len() < 2 { return 0 }
+        if (p[0] & 2) == 0 { return 2 + p[1].to_u64() }
+        if p.len() < 9 { return 0 }
+        return 9 + std.num.min(WIRE_MAX, wire_be(p, 1, 8))
+    }
+    if kind == "cassandra" { return if p.len() < 9 { 0 } else { 9 + wire_be(p, 5, 4) } }
+    if kind == "rabbitmq" { return if p.len() < 7 { 0 } else { 8 + wire_be(p, 3, 4) } }
+    if p.len() < 4 { return 0 }
+    if kind == "mongodb" {
+        let n = wire_le(p, 0, 4)
+        return if n < 26 { WIRE_MAX + 1 } else { n }
+    }
+    if kind == "kafka" {
+        let n = wire_be(p, 0, 4)
+        return if n < 4 { WIRE_MAX + 1 } else { 4 + n }
+    }
+    if p.len() < 5 { return 0 }
+    let n = wire_be(p, 1, 4)
+    if n < 4 { WIRE_MAX + 1 } else { 1 + n }
+}
 
-/// Queue one batch. Called only while `ready`.
-priv fn binary_send(_t: ExportTarget, mut k: Talk, _b: Batch) { k.failed = "not built yet" }
+/// Call again on each pass with pending input, even without new bytes:
+/// a SCRAM challenge stays in the inbox until its proof is complete.
+priv fn binary_input(t: ExportTarget, mut k: Talk) {
+    let used = 0u64
+    while used < k.inbox.len() && k.failed == "" {
+        let n = wire_size(t.kind, k.step, k.inbox.view_of()[used..])
+        if n > WIRE_MAX {
+            k.failed = "bad message size"
+            break
+        }
+        if n == 0 || n > k.inbox.len() - used { break }
+        let v = std.bytes.Bytes.new()
+        v.push_bytes(k.inbox.view_range(used, used+n))
+        if t.kind == "mongodb" { mongo_input(t, mut k, v) }
+        else if t.kind == "kafka" { kafka_input(t, mut k, v) }
+        else if t.kind == "rabbitmq" { am_input(t, mut k, v) }
+        else if t.kind == "cassandra" { cql_input(t, mut k, v) }
+        else if t.kind == "zeromq" { zm_input(t, mut k, v) }
+        else { pg_input(t, mut k, v) }
+        if k.memo.len() == 64 && k.count > 0 && ((t.kind == "mongodb" && k.step == 2) || ((t.kind == "postgres" || t.kind == "timescaledb") && k.step == 1)) { break }
+        used += n
+        if k.outbox.len() > WIRE_MAX { k.failed = "reply too large" }
+    }
+    if used > 0 { k.inbox.consume(used) }
+    if k.failed != "" { k.ready = false }
+}
+
+priv fn binary_send(t: ExportTarget, mut k: Talk, b: Batch) {
+    if !k.ready || k.failed != "" || b.samples.len() == 0 { return }
+    k.ready = false
+    if b.at > 9223372036854775 {
+        k.failed = "bad reading time"
+        return
+    }
+    for s in b.samples {
+        if s.table.contains("\0") || s.table.len() > 63 || s.fields.len() > 1500 {
+            k.failed = "bad reading table"
+            return
+        }
+        for f in s.fields {
+            if f.name.contains("\0") || f.name.len() > 63 {
+                k.failed = "bad reading name"
+                return
+            }
+        }
+    }
+    if t.kind == "mongodb" { mongo_send(t, mut k, b) }
+    else if t.kind == "kafka" { kafka_send(t, mut k, b) }
+    else if t.kind == "rabbitmq" { am_send(t, mut k, b) }
+    else if t.kind == "cassandra" { cql_send(mut k, b) }
+    else if t.kind == "zeromq" { zm_send(t, mut k, b) }
+    else { pg_send(t, mut k, b) }
+    if k.outbox.len() > WIRE_MAX { k.failed = "batch too large" }
+}

@@ -1,0 +1,96 @@
+namespace hemovane
+
+// ZMTP 3.0 NULL. A PUB socket receives subscription prefixes, not receipts.
+priv fn zm_frame(mut out: std.bytes.Bytes, flags: u8, data: [u8]) {
+    if data.len() < 256 {
+        out.push_byte(flags)
+        out.push_byte(data.len().to_u8())
+    } else {
+        out.push_byte(flags | 2)
+        out.push_u64_be(data.len())
+    }
+    out.push_bytes(data)
+}
+
+priv fn zm_open(mut k: Talk) {
+    k.outbox.push_byte(255)
+    k.outbox.push_u64_be(1)
+    k.outbox.push_byte(127)
+    k.outbox.push_byte(3)
+    k.outbox.push_byte(0)
+    k.outbox.push_str("NULL")
+    for _ in 0..48 { k.outbox.push_byte(0) }
+}
+
+priv fn zm_matches(t: ExportTarget, k: Talk) -> bool {
+    let p = k.memo[..]
+    let topic = std.bytes.of_str(t.topic)
+    let i = 0u64
+    while i < p.len() {
+        let n = wire_be(p, i, 2)
+        i += 2
+        if topic[0..n].eq(p[i..i + n]) { return true }
+        i += n
+    }
+    false
+}
+
+priv fn zm_input(t: ExportTarget, mut k: Talk, v: std.bytes.Bytes) {
+    let p = v.view_of()
+    if k.step == 0 {
+        if p[0] != 255 || p[9] != 127 || p[10] != 3 || !p[12..16].eq(std.bytes.of_str("NULL")) || wire_be(p, 16, 8) != 0 || wire_be(p, 24, 8) != 0 {
+            k.failed = "need ZMTP 3 NULL"
+            return
+        }
+        let d = std.bytes.Bytes.new()
+        d.push_byte(5)
+        d.push_str("READY")
+        d.push_byte(11)
+        d.push_str("Socket-Type")
+        wire_long(mut d, "PUB")
+        zm_frame(mut k.outbox, 4, d.view_of())
+        k.step = 1
+        return
+    }
+    let i = if (p[0] & 2) == 0 { 2u64 } else { 9u64 }
+    if i >= p.len() {
+        k.failed = "empty ZeroMQ message"
+        return
+    }
+    if k.step == 1 {
+        if (p[0] & 253) != 4 || p.len() < i + 6 || p[i] != 5 || !p[i+1..i+6].eq(std.bytes.of_str("READY")) {
+            k.failed = "expected ZeroMQ READY"
+            return
+        }
+        k.step = 2
+        k.ready = true
+        return
+    }
+    if (p[0] & 253) != 0 || p[i] > 1 {
+        k.failed = "bad subscription"
+        return
+    }
+    let prefix = p[i+1..]
+    if prefix.len() > t.topic.len() || !std.bytes.of_str(t.topic)[..prefix.len()].eq(prefix) { return }
+    let next: Vec<u8> = []
+    let off = 0u64
+    while off < k.memo.len() {
+        let n = wire_be(k.memo[..], off, 2)
+        if !k.memo[off+2..off+2+n].eq(prefix) { next.push_bytes(k.memo[off..off+2+n]) }
+        off += 2 + n
+    }
+    if p[i] == 1 {
+        next.push_u16_be(prefix.len().to_u16())
+        next.push_bytes(prefix)
+    }
+    k.memo = next
+}
+
+priv fn zm_send(t: ExportTarget, mut k: Talk, b: Batch) {
+    if zm_matches(t, k) {
+        zm_frame(mut k.outbox, 1, std.bytes.of_str(t.topic))
+        zm_frame(mut k.outbox, 1, std.bytes.of_str(b.host))
+        zm_frame(mut k.outbox, 0, std.bytes.of_str(wire_json(b)))
+    }
+    k.ready = true
+}

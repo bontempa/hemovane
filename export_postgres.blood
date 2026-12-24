@@ -1,0 +1,144 @@
+namespace hemovane
+
+// Protocol 3.0. A single Sync commits the extended-query group together.
+priv fn pg_message(mut out: std.bytes.Bytes, tag: u8, body: std.bytes.Bytes) {
+    if tag != 0 { out.push_byte(tag) }
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body.view_of())
+}
+
+priv fn pg_open(t: ExportTarget, mut k: Talk) {
+    let v = std.bytes.Bytes.new()
+    v.push_u32_be(196608)
+    wire_z(mut v, "user")
+    wire_z(mut v, t.user)
+    wire_z(mut v, "database")
+    wire_z(mut v, if t.database == "" { t.user } else { t.database })
+    wire_z(mut v, "client_encoding")
+    wire_z(mut v, "UTF8")
+    v.push_byte(0)
+    pg_message(mut k.outbox, 0, v)
+}
+
+priv fn pg_auth(t: ExportTarget, mut k: Talk, v: std.bytes.Bytes) {
+    let code = wire_be(v.view_of(), 5, 4)
+    let reply = std.bytes.Bytes.new()
+    if code == 0 && v.len() == 9 && (k.step == 0 || k.step == 3) {
+        k.step = 4
+        return
+    } else if code == 3 && k.step == 0 && v.len() == 9 {
+        if !wire_plain(t) {
+            k.failed = "plain password needs allow_plain = yes"
+            return
+        }
+        wire_z(mut reply, t.password)
+        k.step = 3
+    } else if code == 5 && k.step == 0 && v.len() == 13 {
+        let hash = std.enc.hex_str(std.crypto.md5(std.bytes.of_str("${t.password}${t.user}")))
+        let salted = std.bytes.Bytes.new()
+        salted.push_str(hash)
+        salted.push_bytes(v.view_range(9, 13))
+        wire_z(mut reply, "md5${std.enc.hex_str(std.crypto.md5(salted.view_of()))}")
+        k.step = 3
+    } else if code == 10 && k.step == 0 && v.len() <= 1024 {
+        let methods = v.to_str_range(9, v.len()) ?? ""
+        if k.seed.len() < 16 {
+            k.failed = "missing sign-in randomness"
+            return
+        }
+        if !"\0$methods".contains("\0SCRAM-SHA-256\0") {
+            k.failed = "need SCRAM-SHA-256"
+            return
+        }
+        wire_z(mut reply, "SCRAM-SHA-256")
+        wire_long(mut reply, "n,,${wire_first(t, k)}")
+        k.step = 1
+    } else if code == 11 && k.step == 1 && v.len() <= 2057 {
+        let proof = wire_proof(t, mut k, v.to_str_range(9, v.len()) ?? "")
+        if proof == "" { return }
+        reply.push_str(proof)
+        k.step = 2
+    } else if code == 12 && k.step == 2 && v.len() == 55 && wire_verified(k, v.to_str_range(9, v.len()) ?? "") {
+        k.memo = []
+        k.step = 3
+        return
+    } else {
+        k.failed = "database sign-in failed"
+        return
+    }
+    pg_message(mut k.outbox, 112, reply)
+}
+
+priv fn pg_input(t: ExportTarget, mut k: Talk, v: std.bytes.Bytes) {
+    let tag = v.byte(0)
+    if tag == 82 { pg_auth(t, mut k, v) }
+    else if tag == 69 { k.failed = if k.step < 5 { "database sign-in failed" } else { "database rejected query" } }
+    else if tag == 67 && k.step == 6 && k.count > 0 { k.count -= 1 }
+    else if tag == 90 {
+        if (k.step != 4 && k.step != 6) || k.count != 0 || v.len() != 6 || v.byte(5) != 73 {
+            k.failed = "unexpected database reply"
+            return
+        }
+        k.step = 5
+        k.ready = true
+    } else if tag != 83 && tag != 75 && tag != 78 && tag != 49 && tag != 50 && tag != 68 && tag != 65 {
+        k.failed = "unknown database reply"
+    }
+}
+
+priv fn pg_query(mut k: Talk, sql: str, params: Vec<str>) {
+    let parse = std.bytes.Bytes.new()
+    parse.push_byte(0)
+    wire_z(mut parse, sql)
+    parse.push_u16_be(0)
+    pg_message(mut k.outbox, 80, parse)
+    let bind = std.bytes.Bytes.new()
+    bind.push_u32_be(0)
+    bind.push_u16_be(params.len().to_u16())
+    for value in params { wire_long(mut bind, value) }
+    bind.push_u16_be(0)
+    pg_message(mut k.outbox, 66, bind)
+    let execute = std.bytes.Bytes.new()
+    execute.push_byte(0)
+    execute.push_u32_be(0)
+    pg_message(mut k.outbox, 69, execute)
+    k.count += 1
+}
+
+priv fn pg_send(t: ExportTarget, mut k: Talk, b: Batch) {
+    k.step = 6
+    let known: Vec<str> = []
+    for s in b.samples {
+        let table = wire_quote(s.table)
+        if !known.contains(table) {
+            pg_query(mut k, "CREATE TABLE IF NOT EXISTS $table (time timestamptz, host text, item text)", [])
+            if t.kind == "timescaledb" {
+                pg_query(mut k, "SELECT create_hypertable($$1::regclass, 'time', if_not_exists => true)", [table.clone()])
+            }
+            known.push(table.clone())
+        }
+        let columns: Vec<str> = ["time", "host", "item"]
+        let slots: Vec<str> = ["to_timestamp($$1)", "$$2", "$$3"]
+        let values: Vec<str> = ["${b.at}", b.host.clone(), s.key.clone()]
+        let add: Vec<str> = []
+        for f in s.fields {
+            let field = wire_quote(f.name)
+            let id = "$table.$field"
+            if !known.contains(id) {
+                let ty = if f.number is .Some(_) { "double precision" } else { "text" }
+                add.push("ADD COLUMN IF NOT EXISTS $field $ty")
+                known.push(id)
+            }
+            columns.push(field)
+            values.push(if f.number is .Some(n) { "$n" } else { f.text.clone() })
+            slots.push("$$${values.len()}")
+        }
+        if add.len() > 0 { pg_query(mut k, "ALTER TABLE $table ${std.text.join(add, ",")}", []) }
+        pg_query(mut k, "INSERT INTO $table (${std.text.join(columns, ",")}) VALUES (${std.text.join(slots, ",")})", values)
+        if k.outbox.len() > WIRE_MAX {
+            k.failed = "database batch too large"
+            return
+        }
+    }
+    pg_message(mut k.outbox, 83, std.bytes.Bytes.new())
+}
