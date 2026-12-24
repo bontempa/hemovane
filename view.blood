@@ -56,7 +56,7 @@ priv fn put(mut p: Page, text: str, tone: Tone) {
     for c in text.chars() {
         if p.used >= p.cols { break }
         // Keep terminal controls, direction overrides and double-width glyphs out of the grid.
-        let safe: u32 = if c < 32 || (c >= 127 && c < 160) || (c >= 768 && c < 880) || (c >= 4352 && c != 9642) { 63 } else { c }
+        let safe: u32 = if c < 32 || (c >= 127 && c < 160) || (c >= 768 && c < 880) || (c >= 4352 && c != 9642 && c != 8230) { 63 } else { c }
         p.out.push_str(std.text.from_scalar(safe))
         p.used += 1
     }
@@ -98,6 +98,38 @@ priv fn left(s: str, width: u64) -> str {
         n += 1
     }
     out
+}
+
+/// Mark shortened identifiers explicitly. Numeric fields are never truncated.
+priv fn shorten(name: str, width: u64) -> str {
+    if width == 0 { return "" }
+    if name.len() <= width || char_count(name) <= width { return name.clone() }
+    "${left(name, width - 1)}…"
+}
+
+/// Double spaces separate optional fields. Preserve interior padding in tables.
+priv fn fit_fields(text: str, width: u64) -> str {
+    if text.len() <= width || char_count(text) <= width { return text.trim_end().clone() }
+    let n: u64 = 0
+    let boundary: u64 = 0
+    let space = false
+    for c in text.chars() {
+        if c == 32 && space { boundary = n - 1 }
+        if n > width { break }
+        space = c == 32
+        n += 1
+    }
+    if boundary == 0 { return "" }
+    left(text, boundary).trim_end().clone()
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn cpu_duration(seconds: u64) -> str {
+    let minutes = two_digits(seconds / 60 % 60)
+    let hours = seconds / 3600 % 24
+    if seconds >= 86400 { return "${seconds / 86400}+${two_digits(hours)}:$minutes" }
+    "$hours:$minutes:${two_digits(seconds % 60)}"
 }
 
 /// At least `width` characters, padded on the left.
@@ -148,7 +180,7 @@ priv fn gauge(mut p: Page, label: str, amount: u64, note: str) {
     meter(mut p, amount, std.num.min(24, p.cols / 4))
     put(mut p, right(tenths(amount), 7), tone_of(amount))
     put(mut p, "%  ", .Quiet)
-    put(mut p, note, .Plain)
+    put(mut p, fit_fields(note, growth(p.used, p.cols)), .Plain)
     end_line(mut p)
 }
 
@@ -175,10 +207,13 @@ priv fn draw_footer(mut p: Page, ui: Screen) {
     else if !ui.note.is_empty() { line(mut p, ui.note, .Warn) }
     else if !ui.panel.is_empty() { line(mut p, "Esc close   up/down scroll", .Quiet) }
     else {
-        put(mut p, "h help  v views  / find  q quit", .Quiet)
-        if ui.section_end > 0 { put(mut p, "  [] more", .Good) }
-        if !ui.filter.is_empty() { put(mut p, "  /${ui.filter}", .Good) }
-        else { put(mut p, "  Enter details  space pause", .Quiet) }
+        put(mut p, if p.cols < 55 { "h help  v views  q quit" } else { "h help  v views  / find  q quit" }, .Quiet)
+        if ui.section_end > 0 {
+            let label = if ui.offset == 0 { "+${ui.omitted} more" } else { "${ui.offset}/${ui.section_end}" }
+            put(mut p, "  [] $label", .Good)
+        }
+        if !ui.filter.is_empty() { put(mut p, shorten("  /${ui.filter}", growth(p.used, p.cols)), .Good) }
+        else { put(mut p, fit_fields("  Enter details  space pause", growth(p.used, p.cols)), .Quiet) }
         end_line(mut p)
     }
 }
@@ -187,17 +222,32 @@ priv fn summary(mut p: Page, r: Report, ui: Screen) {
     put(mut p, "hemovane  ", .Title)
     if ui.stale { put(mut p, "not answering - OLD  ", .Hot) }
     if ui.paused { put(mut p, "paused  ", .Warn) }
-    if !ui.remote.is_empty() { put(mut p, "remote ${ui.remote}  ", .Good) }
-    if !ui.hidden.contains("u") && !r.kernel.machine.host.is_empty() { put(mut p, "${r.kernel.machine.host}  ", .Good) }
-    if !ui.hidden.contains("d") && !r.load.is_empty() { put(mut p, "load ${r.load}  ", .Plain) }
-    line(mut p, "up ${span(r.uptime)}  ${r.task_count} processes", .Quiet)
-    if !ui.hidden.contains("a") {
+    if !ui.remote.is_empty() { put(mut p, "remote ${shorten(ui.remote, growth(p.used + 9, p.cols))}  ", .Good) }
+    if !ui.hidden.contains("u") && !r.kernel.machine.host.is_empty() { put(mut p, "${shorten(r.kernel.machine.host, std.num.min(23, growth(p.used + 2, p.cols)))}  ", .Good) }
+    if !ui.hidden.contains("d") && !r.load.is_empty() {
+        if p.used + 7 + char_count(r.load) <= p.cols { put(mut p, "load ${r.load}  ", .Plain) }
+        else {
+            let first = words(r.load)
+            if !first.is_empty() && p.used + 7 + first[0].len() <= p.cols { put(mut p, "load ${first[0]}  ", .Plain) }
+        }
+    }
+    line(mut p, fit_fields("up ${span(r.uptime)}  ${r.task_count} processes", growth(p.used, p.cols)), .Quiet)
+    if !ui.hidden.contains("a") && (!r.cores.is_empty() || r.cpu > 0 || r.kernel.parts.switches > 0) {
         let cpu = r.kernel.parts
-        let note = "${r.cores.len()} cores"
+        let note = if r.cores.is_empty() { "" } else { "${r.cores.len()} cores" }
         if cpu.user + cpu.system + cpu.iowait + cpu.switches > 0 {
             note = "usr ${tenths(cpu.user)}  sys ${tenths(cpu.system)}  wait ${tenths(cpu.iowait)}  irq ${tenths(cpu.irq)}"
         }
         gauge(mut p, "cpu", r.cpu, note)
+        if ui.cores && !r.cores.is_empty() && (!p.live || p.max_rows >= 16) {
+            put(mut p, "cores ", .Title)
+            for i in 0..std.num.min(4, r.cores.len()) {
+                let part = "$i:${tenths(r.cores[i])}%  "
+                if p.used + part.len() > p.cols { break }
+                put(mut p, part, tone_of(r.cores[i]))
+            }
+            end_line(mut p)
+        }
     }
     let m = r.memory
     if m.total > 0 && !ui.hidden.contains("b") {
@@ -214,7 +264,7 @@ priv fn summary(mut p: Page, r: Report, ui: Screen) {
             if a.ended is .Some(_) { continue }
             if p.live && shown >= std.num.max(1, p.max_rows / 10) { break }
             put(mut p, "! ${level_word(a.level)}  ", level_tone(a.level))
-            line(mut p, "${a.subject}  ${a.value}  since ${a.began}", .Plain)
+            line(mut p, fit_fields("${shorten(a.subject, 21)}  ${a.value}  since ${a.began}", growth(p.used, p.cols)), .Plain)
             shown += 1
         }
     }
@@ -233,7 +283,7 @@ priv fn process_rows(mut p: Page, rows: Vec<Task>, mut ui: Screen) {
     let sort = order_label(ui.order)
     put(mut p, " ${right(what, 7)}   cpu%     mem", .Title)
     if medium { put(mut p, "  user        thr s", .Title) }
-    if wide { put(mut p, "    time   read/s  write/s", .Title) }
+    if wide { put(mut p, "      time   read/s  write/s", .Title) }
     let label = if ui.commands { "cmd" } else { "name" }
     line(mut p, "  $label [$sort]", .Title)
     if rows.is_empty() {
@@ -251,11 +301,11 @@ priv fn process_rows(mut p: Page, rows: Vec<Task>, mut ui: Screen) {
         put(mut p, right("${t.pid}", 7), if chosen { .Title } else { .Quiet })
         put(mut p, right(tenths(t.cpu), 7), tone_of(t.cpu))
         put(mut p, right(size(t.memory), 8), .Plain)
-        if medium { put(mut p, "  ${left(t.user, 10)}${right("${t.threads}", 5)} ${t.state}", .Quiet) }
-        if wide { put(mut p, "${right("${t.seconds}s", 8)}${right(maybe_size(t.read), 9)}${right(maybe_size(t.write), 9)}", .Quiet) }
+        if medium { put(mut p, "  ${left(shorten(t.user, 10), 10)}${right("${t.threads}", 5)} ${t.state}", .Quiet) }
+        if wide { put(mut p, "${right(cpu_duration(t.seconds), 10)}${right(maybe_size(t.read), 9)}${right(maybe_size(t.write), 9)}", .Quiet) }
         put(mut p, "  ", .Plain)
         let title = if ui.commands && !t.command.is_empty() { t.command.clone() } else { t.name.clone() }
-        line(mut p, title, if chosen { .Title } else { .Plain })
+        line(mut p, shorten(title, growth(p.used, p.cols)), if chosen { .Title } else { .Plain })
     }
 }
 

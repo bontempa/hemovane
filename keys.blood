@@ -23,6 +23,7 @@ pub struct Screen {
     pub page: u64 = 1
     pub offset: u64 = 0
     pub section_end: u64 = 0
+    pub omitted: u64 = 0
     pub panel_offset: u64 = 0
     pub quit: bool = false
     pub rebuild: bool = false

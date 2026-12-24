@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run from the built package. Only act on verified, disposable sleep children."""
+"""Usage: python tests/live_pty.py [binary [dump-directory]]. Only act on verified, disposable sleep children."""
 import fcntl
 import os
 from pathlib import Path
@@ -14,7 +14,8 @@ import tempfile
 import termios
 import time
 
-DUMPS = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+BINARY = sys.argv[1] if len(sys.argv) > 1 else './hemovane'
+DUMPS = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 HOME, END = b'\x1b[H', b'\x1b[J'
 SGR = re.compile(rb'\x1b\[[0-9;]+m')
 
@@ -31,7 +32,7 @@ class Terminal:
         def tty():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-        self.proc = subprocess.Popen(['./hemovane', '--interval', '60', *args], stdin=slave,
+        self.proc = subprocess.Popen([BINARY, '--interval', '60', *args], stdin=slave,
                                      stdout=slave, stderr=slave, env=env, preexec_fn=tty)
         os.close(slave)
 
@@ -149,7 +150,7 @@ if __name__ == '__main__':
     for w, h, stop in [(200,60,b'q'), (120,40,b'\x03'), (80,24,signal.SIGTERM), (40,12,signal.SIGHUP)]:
         term = Terminal(w, h, color=w == 200)
         text = term.frame(expect='cpu%')
-        if DUMPS and w in (80,120):
+        if DUMPS and w in (80,120,200):
             (DUMPS/f'screen-{w}.txt').write_text(text+'\n')
         if w == 120:
             exercise(term)
@@ -164,6 +165,6 @@ if __name__ == '__main__':
     assert 'TERM' not in remote.frame(b'h', 'help')
     remote.frame(b'\x1b')
     remote.finish(b'\x1b')
-    with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as path:
+    with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as path:
         actions(Path(path), False)
         actions(Path(path), True)

@@ -36,7 +36,7 @@ priv fn section_lines(ui: Screen) -> Vec<str> {
 }
 
 priv fn detail_lines(t: Task, grouped: bool, cols: u64) -> Vec<str> {
-    let items: Vec<str> = [t.name.clone(), "user ${t.user}  threads ${t.threads}", "cpu ${tenths(t.cpu)}%  time ${t.seconds}s", "rss ${size(t.memory)}  virtual ${size(t.virtual_memory)}", "read ${maybe_size(t.read)}/s  write ${maybe_size(t.write)}/s"]
+    let items: Vec<str> = [t.name.clone(), "user ${t.user}  threads ${t.threads}", "cpu ${tenths(t.cpu)}%  time ${cpu_duration(t.seconds)}", "rss ${size(t.memory)}  virtual ${size(t.virtual_memory)}", "read ${maybe_size(t.read)}/s  write ${maybe_size(t.write)}/s"]
     if grouped { items.push("${t.pid} processes") }
     else {
         items.push("pid ${t.pid}  state ${t.state}")

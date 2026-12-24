@@ -1,0 +1,113 @@
+namespace hemovane
+
+priv fn crowded_report() -> Report {
+    let r = view_fixture()
+    r.network.push(Flow { name: "veth-quiet", input: 0, output: 0 })
+    r.network.push(Flow { name: "br-hidden", input: 999, output: 999 })
+    r.network.push(Flow { name: "docker0", input: 0, output: 0 })
+    r.network.push(Flow { name: "offline", up: false, input: 0, output: 0 })
+    r.disks.push(Flow { name: "mmcblk0boot1", input: 0, output: 0, input_total: 4096 })
+    r.disks.push(Flow { name: "neverused", input: 0, output: 0 })
+    r.filesystems.push(Filesystem { path: "/fullest", kind: "ext4", first: true, total: 100, used: 95, available: 5 })
+    r.sensors.push(Sensor { name: "hottest", milli: 96000 })
+    r.sensors.push(Sensor { name: "Core 0", milli: 78000 })
+    r.sensors.push(Sensor { name: "Core 1", milli: 80000 })
+    let list: Vec<Crate> = []
+    for i in 0..10 {
+        r.network.push(Flow { name: "port$i", input: i, output: 0 })
+        r.disks.push(Flow { name: "nvme$i", input: i, output: 0, output_total: 100 })
+        list.push(Crate { name: "box$i", cpu: i * 10, memory: 200, age: 2, status: "running", image: "app", memory_limit: 800, received: 50, sent: 80, read: 12, written: 32 })
+        r.tasks.push(Task { name: "task$i", pid: 300 + i, memory: 30, cpu: 10, state: "S", threads: 2 })
+    }
+    r.containers = .Some(move list)
+    r.task_count = r.tasks.len()
+    r
+}
+
+/// Section indices must be monotone within a column, and a new section
+/// must start with its only heading. In particular A,B,A is impossible.
+priv fn contiguous(lines: Vec<GridLine>, side: u64, g: Grid) -> bool {
+    let prev: u64 = 0
+    for i in 0..lines.len() {
+        let row = lines[i]
+        if g.sections[row.section].column != side { return false }
+        if i > 0 && row.section < prev { return false }
+        if (i == 0 || row.section != prev) != (row.heading || row.first) { return false }
+        prev = row.section
+    }
+    true
+}
+
+test "complete sections stay in one column at all four live sizes" {
+    let r = crowded_report()
+    let widths = [199u64, 119, 79, 39]
+    let heights = [60u64, 40, 24, 12]
+    for i in 0..4 {
+        let ui = Screen {}
+        let p = new_page(widths[i], false, true)
+        p.max_rows = heights[i]
+        summary(mut p, r, ui)
+        let two = p.cols >= 110
+        let g = screen_grid(r, ui, if two { p.cols / 2 - 1 } else { p.cols }, 1)
+        let room = p.max_rows - p.rows - 2 - std.num.min(ui.top, p.max_rows / 3)
+        let plan = arrange(mut g, room, two, mut ui)
+        assert contiguous(plan.left, 0, g) && contiguous(plan.right, 1, g)
+        assert plan.left.len() <= room && plan.right.len() <= room
+        assert two == !plan.right.is_empty()
+        let page = new_page(widths[i], false, true)
+        page.max_rows = heights[i]
+        draw(mut page, r, r.tasks, mut ui)
+        let text = page.out.to_str()?
+        assert text.contains("heat") && text.contains("a?b") && text.contains("swap")
+        assert !text.contains("veth-quiet") && !text.contains("mmcblk0boot1") && !text.contains("br-hidden")
+        assert !text.contains("Core 0") && !text.contains("Core 1")
+        if widths[i] >= 79 {
+            for title in ["network", "disks", "storage", "containers", "temperature"] { assert std.text.count(text, title) == 1 }
+            for value in ["/fullest", "box9", "hottest", "more", "task5"] { assert text.contains(value) }
+            assert ui.page >= 7
+        }
+    }
+}
+
+test "overview omits noise but the section pages reach every quiet row" {
+    let r = crowded_report()
+    let ui = Screen {}
+    let p = new_page(79, false, true)
+    p.max_rows = 24
+    draw(mut p, r, r.tasks, mut ui)
+    let all = ""
+    let pages = ui.section_end
+    assert pages > 0
+    for page in 1..pages + 1 {
+        keypress(mut ui, "]", r.tasks.len())
+        assert ui.offset == page
+        let q = new_page(79, false, true)
+        q.max_rows = 24
+        draw(mut q, r, r.tasks, mut ui)
+        all.push(q.out.to_str()?)
+    }
+    for name in ["veth-quiet", "br-hidden", "docker0", "offline", "mmcblk0boot1", "neverused", "Core 0", "Core 1", "box0"] { assert all.contains(name) }
+}
+
+test "almost empty reading leaves no empty section labels" {
+    let r = Report { cpu: 0, cores: [], memory: Memory {}, load: "", uptime: 60, network: [], disks: [], filesystems: [], sensors: [], task_count: 0, tasks: [], containers: .None }
+    let ui = Screen {}
+    let p = new_page(119, false, true)
+    p.max_rows = 40
+    draw(mut p, r, r.tasks, mut ui)
+    let text = p.out.to_str()?
+    assert ui.omitted == 0 && ui.section_end == 0
+    assert text.contains("hemovane") && text.contains("no matches")
+    for title in ["network", "disks", "storage", "containers", "temperature", "pressure", "sockets", "machine", "swap"] { assert !text.contains(title) }
+}
+
+test "complete terminal fields, visible ellipsis and readable CPU durations" {
+    assert cpu_duration(3660) == "1:01:00"
+    assert cpu_duration(90061) == "1+01:01"
+    assert cpu_duration(0) == "0:00:00"
+    assert fit_fields("up  2500Mb/s", 8) == "up"
+    assert fit_fields("up  2500Mb/s", 12) == "up  2500Mb/s"
+    let p = new_page(6, false, false)
+    put(mut p, shorten("longname", 6), .Plain)
+    assert p.out.to_str()? == "longn…"
+}

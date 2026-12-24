@@ -1,32 +1,48 @@
-/// Show one reading per source before filling spare space with secondary devices.
+/// A section owns all its rows, including quiet entries available via [ and ].
 namespace hemovane
 
 pub struct Cell {
-    pub rank: u64
-    pub title: str
     pub text: str
     pub tone: Tone
 }
 
-pub struct Grid {
-    pub first: Vec<Cell> = []
-    pub rest: Vec<Cell> = []
-    pub seen: str = ""
-    pub counts: [u64; 24] = [0; 24]
-    pub hidden: str
+pub struct Section {
+    pub key: str
+    pub title: str
+    pub entries: Vec<Cell> = []
+    pub active: u64 = 0
+    pub shown: u64 = 0
+    pub column: u64 = 0
+    pub heading: bool = false
 }
 
-priv fn tile(mut g: Grid, key: str, title: str, text: str, tone: Tone) {
-    if g.hidden.contains(key) { return }
-    let slot = SECTION_KEYS.find(key) ?? 0
-    let ordinal = g.counts[slot]
-    g.counts[slot] += 1
-    let c = Cell { rank: ordinal * 24 + slot, title: title.clone(), text: text.clone(), tone: tone }
-    if g.seen.contains(key) { g.rest.push(move c) }
-    else {
-        g.seen.push(key)
-        g.first.push(move c)
+pub struct Grid {
+    pub sections: Vec<Section> = []
+    pub hidden: str
+    pub width: u64
+}
+
+const DISPLAY_KEYS: str = "fgopijklmnwehbaxqrstvu"
+
+priv fn new_grid(ui: Screen, width: u64) -> Grid {
+    let g = Grid { hidden: ui.hidden.clone(), width: width }
+    let titles = ["network", "disks", "storage", "containers", "temperature", "fans", "battery", "graphics", "raid", "drives", "wireless", "pressure", "sockets", "memory", "cpu", "tasks", "folders", "probes", "watches", "alerts", "interrupts", "machine"]
+    for i in 0..DISPLAY_KEYS.len() {
+        g.sections.push(Section { key: DISPLAY_KEYS[i..i + 1].clone(), title: titles[i].clone() })
     }
+    g
+}
+
+/// Inactive entries follow the active prefix. The overview only budgets for that prefix.
+priv fn entry(mut g: Grid, key: str, text: str, tone: Tone, active: bool) {
+    if g.hidden.contains(key) { return }
+    let i = DISPLAY_KEYS.find(key) ?? 0
+    g.sections[i].entries.push(Cell { text: text.clone(), tone: tone })
+    if active { g.sections[i].active += 1 }
+}
+
+priv fn tile(mut g: Grid, key: str, text: str, tone: Tone) {
+    entry(mut g, key, text, tone, true)
 }
 
 priv fn level_word(l: Level) -> str {
@@ -59,85 +75,188 @@ priv fn net_size(n: u64, bits: bool) -> str {
     "${tenths((amount * 10.0).round().to_u64())}${unit[i]}"
 }
 
+priv fn quiet_flow(f: Flow, net: bool) -> bool {
+    if net {
+        return f.name.starts_with("veth") || f.name.starts_with("br-") || f.name == "docker0" || (!f.up && f.errors_in == 0 && f.errors_out == 0)
+    }
+    // A one-block partition probe at boot is the only I/O many eMMC boot areas see.
+    let boot_area = f.name.starts_with("mmcblk") && (f.name.ends_with("boot0") || f.name.ends_with("boot1"))
+    let idle = f.input == 0 && f.output == 0 && f.reads == 0 && f.writes == 0
+    idle && f.output_total == 0 && (f.input_total == 0 || (boot_area && f.input_total <= 4096))
+}
+
 priv fn flow_tiles(mut g: Grid, all: Vec<Flow>, net: bool, ui: Screen) {
     let rows = busiest(all)
-    // Link failures matter even at zero traffic. Idle veth/bridge pairs do not.
-    for f in all {
-        if f.input != 0 || f.output != 0 { continue }
-        if net && f.up && f.errors_in == 0 && f.errors_out == 0 && (f.name.starts_with("veth") || f.name.starts_with("br-")) { continue }
-        rows.push(f.clone())
-    }
-    for f in rows {
-        let a = if ui.totals { f.input_total } else { f.input }
-        let b = if ui.totals { f.output_total } else { f.output }
-        let unit = if ui.totals { "" } else { "/s" }
-        if net {
-            let state = if f.up { "up" } else { "down" }
-            let text = "${f.name} $state  in ${net_size(a, ui.bits)}$unit out ${net_size(b, ui.bits)}$unit  err ${f.errors_in}/${f.errors_out}"
-            if f.speed > 0 { text.push("  ${f.speed / 1000000}Mb/s") }
-            tile(mut g, "f", "net", text, if !f.up || f.errors_in + f.errors_out > 0 { .Warn } else { .Plain })
-        } else {
-            let text = "${f.name}  read ${size(a)}$unit  write ${size(b)}$unit"
-            if ui.disk == 1 { text = "${f.name}  read ${f.reads}/s  write ${f.writes}/s  ops" }
-            if ui.disk == 2 { text = "${f.name}  read ${f.read_wait}us  write ${f.write_wait}us  wait" }
-            tile(mut g, "g", "disk", text, .Plain)
+    for f in all { if f.input == 0 && f.output == 0 { rows.push(f.clone()) } }
+    for active in [true, false] {
+        for f in rows {
+            if quiet_flow(f, net) == active { continue }
+            let a = if ui.totals { f.input_total } else { f.input }
+            let b = if ui.totals { f.output_total } else { f.output }
+            let unit = if ui.totals { "" } else { "/s" }
+            if net {
+                let state = if f.up { "up" } else { "down" }
+                let field: u64 = if g.width >= 75 { 20 } else { 14 }
+                let link = left("${shorten(f.name, field - 1 - state.len())} $state", field)
+                let text = "$link  in ${net_size(a, ui.bits)}$unit  out ${net_size(b, ui.bits)}$unit  err ${f.errors_in}/${f.errors_out}"
+                if f.speed > 0 { text.push("  ${f.speed / 1000000}Mb/s") }
+                entry(mut g, "f", text, if !f.up || f.errors_in + f.errors_out > 0 { .Warn } else { .Plain }, active)
+            } else {
+                let name = left(shorten(f.name, 12), 12)
+                let text = "$name  read ${right(size(a), 7)}$unit  write ${right(size(b), 7)}$unit"
+                if ui.disk == 1 { text = "$name  read ${f.reads}/s  write ${f.writes}/s  ops" }
+                if ui.disk == 2 { text = "$name  read ${f.read_wait}us  write ${f.write_wait}us  wait" }
+                entry(mut g, "g", text, .Plain, active)
+            }
         }
+    }
+}
+
+priv fn fullness(f: Filesystem) -> u64 { share(f.used, f.used + f.available) }
+
+priv fn storage_tiles(mut g: Grid, r: Report, ui: Screen) {
+    let rows = r.filesystems.clone()
+    rows.sort_by { a, b => fullness(b).cmp(fullness(a)) }
+    for f in rows {
+        if !f.first || f.total == 0 { continue }
+        let used = fullness(f)
+        let amount = if ui.free { "${size(f.available)} free" } else { "${size(f.used)} used" }
+        let ro = if f.read_only { " ro" } else { "" }
+        let name = left("${shorten(f.path, 21 - ro.len())}$ro", 21)
+        tile(mut g, "o", "$name  ${right(tenths(used), 5)}%  ${right(amount, 11)} / ${size(f.total)}  ${f.kind}", tone_of(used))
+    }
+}
+
+/// Round to a short binary unit when two counters must share a nine-cell field.
+priv fn compact_size(n: u64) -> str {
+    if n == 0 { return "0" }
+    let units = ["B", "K", "M", "G", "T", "P", "E"]
+    let x = n.to_f64()
+    let i: u64 = 0
+    while x >= 999.5 && i < 6 {
+        x = x / 1024.0
+        i += 1
+    }
+    if i > 0 && x < 9.95 { return "${tenths((x * 10.0).round().to_u64())}${units[i]}" }
+    "${x.round().to_u64()}${units[i]}"
+}
+
+priv fn pair_size(a: u64, b: u64, wide: bool) -> str {
+    if wide { return "${size(a)}/${size(b)}" }
+    "${compact_size(a)}/${compact_size(b)}"
+}
+
+pub struct ContainerLine {
+    pub name: str = "containers"
+    pub cpu: str = "cpu%"
+    pub mem: str = "mem/lim"
+    pub net: str = "net i/o"
+    pub disk: str = "disk r/w"
+    pub status: str = "status"
+}
+
+priv fn container_columns(width: u64, c: ContainerLine) -> str {
+    let pair: u64 = if width >= 76 { 15 } else { 9 }
+    let label = std.num.min(26, std.num.max(10, growth(pair * 3 + 20, width)))
+    let text = left(shorten(c.name, label), label)
+    for field in [right(c.cpu, 6), right(c.mem, pair), right(c.net, pair), right(c.disk, pair), c.status.clone()] {
+        if char_count(text) + 1 + char_count(field) > width { break }
+        text.push(" $field")
+    }
+    text
+}
+
+priv fn container_tiles(mut g: Grid, list: Vec<Crate>, ui: Screen) {
+    let rows = list.clone()
+    rows.sort_by { a, b =>
+        let busy = b.cpu.cmp(a.cpu)
+        if busy is .Equal { b.memory.cmp(a.memory) } else { busy }
+    }
+    let wide = g.width >= 76
+    for c in rows {
+        let mem = if c.memory_limit > 0 { pair_size(c.memory, c.memory_limit, wide) } else { size(c.memory) }
+        let text = container_columns(g.width, ContainerLine {
+            name: c.name.clone()
+            cpu: tenths(c.cpu)
+            mem: mem
+            net: pair_size(c.received, c.sent, wide)
+            disk: pair_size(c.read, c.written, wide)
+            status: c.status.clone()
+        })
+        if ui.commands && !c.command.is_empty() { text.push("  ${c.command}") }
+        else { text.push("  ${c.engine}  ${c.image}  ${c.ports}  ${span(c.age)}") }
+        tile(mut g, "p", text, if c.status == "unhealthy" { .Hot } else { .Plain })
     }
 }
 
 priv fn machine_tiles(mut g: Grid, r: Report, ui: Screen) {
     let k = r.kernel.clone()
-    if ui.cores {
+    if ui.cores && r.cores.len() > 4 {
         let s = ""
-        for i in 0..r.cores.len() {
+        for i in 4..r.cores.len() {
             s.push("$i:${tenths(r.cores[i])}%  ")
             if i % 4 == 3 || i + 1 == r.cores.len() {
-                tile(mut g, "a", "cores", s, .Plain)
+                tile(mut g, "a", "cores $s", .Plain)
                 s = ""
             }
         }
     }
     flow_tiles(mut g, r.network, true, ui)
     flow_tiles(mut g, r.disks, false, ui)
-    for f in r.filesystems {
-        if !f.first || f.total == 0 { continue }
-        let used = share(f.used, f.used + f.available)
-        let amount = if ui.free { "${size(f.available)} free" } else { "${size(f.used)} used" }
-        let ro = if f.read_only { " ro" } else { "" }
-        tile(mut g, "o", "storage", "${f.path}$ro  ${tenths(used)}%  $amount / ${size(f.total)}  ${f.kind}", tone_of(used))
-    }
+    storage_tiles(mut g, r, ui)
     let pr = k.pressure
     if pr.cpu + pr.memory + pr.io > 0 {
-        tile(mut g, "e", "pressure", "cpu ${tenths(pr.cpu)}%  mem ${tenths(pr.memory)}%  io ${tenths(pr.io)}%", .Plain)
+        tile(mut g, "e", "cpu ${tenths(pr.cpu)}%  mem ${tenths(pr.memory)}%  io ${tenths(pr.io)}%", .Plain)
     }
     let c = k.connections
     if c.listening + c.opening + c.established + c.closing + c.udp + c.tracked_max > 0 {
-        tile(mut g, "h", "sockets", "listen ${c.listening}  open ${c.opening}  est ${c.established}  closing ${c.closing}  udp ${c.udp}", .Plain)
-        if c.tracked_max > 0 { tile(mut g, "h", "tracked", "${c.tracked} / ${c.tracked_max}", .Plain) }
+        tile(mut g, "h", "listen ${c.listening}  open ${c.opening}  est ${c.established}  closing ${c.closing}  udp ${c.udp}", .Plain)
+        if c.tracked_max > 0 { tile(mut g, "h", "tracked ${c.tracked} / ${c.tracked_max}", .Plain) }
     }
-    for w in k.wireless { tile(mut g, "w", "wifi", "${w.name}  -${w.weakness} dBm", .Plain) }
+    for w in k.wireless { tile(mut g, "w", "${w.name}  -${w.weakness} dBm", .Plain) }
     let cpu = k.parts.clone()
     if cpu.switches + cpu.interrupts + cpu.soft_interrupts + cpu.nice + cpu.steal + cpu.guest > 0 {
-        tile(mut g, "a", "cpu", "nice ${tenths(cpu.nice)}%  steal ${tenths(cpu.steal)}%  guest ${tenths(cpu.guest)}%", .Plain)
-        tile(mut g, "v", "events", "ctx ${cpu.switches}/s irq ${cpu.interrupts}/s soft ${cpu.soft_interrupts}/s", .Plain)
+        tile(mut g, "a", "nice ${tenths(cpu.nice)}%  steal ${tenths(cpu.steal)}%  guest ${tenths(cpu.guest)}%", .Plain)
+        tile(mut g, "v", "ctx ${cpu.switches}/s irq ${cpu.interrupts}/s soft ${cpu.soft_interrupts}/s", .Plain)
     }
-    for irq in k.interrupts { tile(mut g, "v", "irq", "${irq.name}  ${irq.rate}/s", .Plain) }
+    for irq in k.interrupts { tile(mut g, "v", "${shorten(irq.name, 23)}  ${irq.rate}/s", .Plain) }
     let mem = r.memory
     if mem.free + mem.buffers + mem.cached + mem.slab + mem.active + mem.inactive + mem.shared > 0 {
-        tile(mut g, "b", "memory", "free ${size(mem.free)}  cache ${size(mem.cached)}  buffers ${size(mem.buffers)}", .Plain)
-        tile(mut g, "b", "memory", "active ${size(mem.active)} idle ${size(mem.inactive)} shared ${size(mem.shared)} slab ${size(mem.slab)}", .Plain)
+        tile(mut g, "b", "free ${size(mem.free)}  cache ${size(mem.cached)}  buffers ${size(mem.buffers)}", .Plain)
+        tile(mut g, "b", "active ${size(mem.active)} idle ${size(mem.inactive)} shared ${size(mem.shared)} slab ${size(mem.slab)}", .Plain)
     }
     let m = k.machine.clone()
-    if !m.os.is_empty() || !m.kernel.is_empty() || !m.arch.is_empty() { tile(mut g, "u", "system", "${m.os}  ${m.kernel}  ${m.arch}", .Plain) }
-    if !m.cpu_name.is_empty() { tile(mut g, "u", "model", m.cpu_name, .Plain) }
-    for addr in m.addresses { tile(mut g, "u", "address", addr, .Plain) }
+    if !m.os.is_empty() || !m.kernel.is_empty() || !m.arch.is_empty() { tile(mut g, "u", "${shorten(m.os, 23)}  ${m.kernel}  ${m.arch}", .Plain) }
+    if !m.cpu_name.is_empty() { tile(mut g, "u", m.cpu_name, .Plain) }
+    for addr in m.addresses { tile(mut g, "u", addr, .Plain) }
     let n = r.counts
-    if n.threads > 0 { tile(mut g, "x", "tasks", "${n.running} run  ${n.sleeping} sleep  ${n.other} other  ${n.threads} threads", .Plain) }
+    if n.threads > 0 { tile(mut g, "x", "${n.running} run  ${n.sleeping} sleep  ${n.other} other  ${n.threads} threads", .Plain) }
 }
 
 priv fn hardware_tiles(mut g: Grid, r: Report) {
-    for t in r.sensors {
-        let text = "${t.name}  ${tenths(t.milli / 100)}°C"
+    let sensors = r.sensors.clone()
+    sensors.sort_by { a, b => b.milli.cmp(a.milli) }
+    let cores: u64 = 0
+    let hottest: u64 = 0
+    let coolest: u64 = 0
+    for t in sensors {
+        if t.name.starts_with("Core ") {
+            if cores == 0 { hottest = t.milli }
+            coolest = t.milli
+            cores += 1
+        }
+    }
+    let collapse = cores > 1 && growth(coolest, hottest) <= 4000
+    let combined = false
+    for t in sensors {
+        let name = shorten(t.name, 20)
+        if collapse && t.name.starts_with("Core ") {
+            if combined { continue }
+            combined = true
+            name = if coolest == hottest { "$cores cores" } else { "$cores cores  ${tenths(coolest / 100)}-" }
+        }
+        let gap = if name.ends_with("-") { "" } else { "  " }
+        let text = "$name$gap${tenths(t.milli / 100)}°C"
         let tone = Tone.Plain
         if t.high > 0 {
             text.push(" high ${tenths(t.high / 100)}")
@@ -147,29 +266,34 @@ priv fn hardware_tiles(mut g: Grid, r: Report) {
             text.push(" crit ${tenths(t.critical / 100)}")
             if t.milli >= t.critical { tone = .Hot }
         }
-        tile(mut g, "i", "temp", text, tone)
+        tile(mut g, "i", text, tone)
     }
-    for f in r.hardware.fans { tile(mut g, "j", "fan", "${f.name}  ${f.rpm} rpm", .Plain) }
+    if collapse {
+        for t in sensors {
+            if t.name.starts_with("Core ") { entry(mut g, "i", "${t.name}  ${tenths(t.milli / 100)}°C", .Plain, false) }
+        }
+    }
+    for f in r.hardware.fans { tile(mut g, "j", "${f.name}  ${f.rpm} rpm", .Plain) }
     for b in r.hardware.batteries {
         let state = if b.charging { "charging" } else { "not charging" }
-        tile(mut g, "k", "battery", "${b.name}  ${tenths(b.charge)}%  $state", .Plain)
+        tile(mut g, "k", "${b.name}  ${tenths(b.charge)}%  $state", .Plain)
     }
     for gpu in r.hardware.gpus {
         let text = "${gpu.name}  ${gpu.driver}"
         if gpu.busy is .Some(n) { text.push("  ${tenths(n)}%") }
         if gpu.milli is .Some(n) { text.push("  ${tenths(n / 100)}°C") }
-        tile(mut g, "l", "gpu", text, .Plain)
+        tile(mut g, "l", text, .Plain)
         let info = ""
         if gpu.memory_used is .Some(n) { info.push("${size(n)} / ${maybe_size(gpu.memory_total)}  ") }
         if gpu.mhz is .Some(n) { info.push("$n MHz") }
         if gpu.mhz_max is .Some(n) { info.push(" max $n MHz") }
-        if !info.is_empty() { tile(mut g, "l", "gpu", "${gpu.name}  $info", .Plain) }
+        if !info.is_empty() { tile(mut g, "l", "${gpu.name}  $info", .Plain) }
     }
     for raid in r.hardware.raids {
         let state = if raid.running { "running" } else { "stopped" }
         let text = "${raid.name} ${raid.level}  ${raid.present}/${raid.expected}  $state"
         if raid.rebuilt is .Some(n) { text.push(" rebuilt ${tenths(n)}%") }
-        tile(mut g, "m", "raid", text, if raid.running && raid.present == raid.expected { .Plain } else { .Hot })
+        tile(mut g, "m", text, if raid.running && raid.present == raid.expected { .Plain } else { .Hot })
     }
     if r.hardware.drives is .Some(drives) {
         for d in drives {
@@ -182,70 +306,30 @@ priv fn hardware_tiles(mut g: Grid, r: Report) {
             if d.celsius is .Some(n) { text.push("  $n°C") }
             if d.hours is .Some(n) { text.push("  ${n}h") }
             text.push("  ${d.model}")
-            tile(mut g, "n", "drive", text, tone)
+            tile(mut g, "n", text, tone)
             let more = ""
             if d.reallocated is .Some(n) { more.push(" reallocated $n") }
             if d.pending is .Some(n) { more.push(" pending $n") }
-            if !more.is_empty() { tile(mut g, "n", "sectors", "${d.name}$more", .Plain) }
+            if !more.is_empty() { tile(mut g, "n", "${d.name}$more", .Plain) }
         }
     }
 }
 
 priv fn check_tiles(mut g: Grid, r: Report, ui: Screen, pinned: u64) {
-    if r.containers is .Some(items) {
-        for c in items {
-            let name = if ui.commands && !c.command.is_empty() { c.command.clone() } else { c.name.clone() }
-            let text = "${left(name, 19)} ${tenths(c.cpu)}% ${size(c.memory)} ${c.status}  ${c.image}"
-            tile(mut g, "p", c.engine, text, if c.status == "unhealthy" { .Hot } else { .Plain })
-            let info = "${left(c.name, 17)}  ${span(c.age)}  ${c.ports}"
-            if c.memory_limit > 0 { info.push("  limit ${size(c.memory_limit)}") }
-            if c.cpu_limit > 0 { info.push(" ${tenths(c.cpu_limit)}%") }
-            tile(mut g, "p", "limits", info, .Plain)
-            if c.received + c.sent + c.read + c.written > 0 { tile(mut g, "p", "traffic", "${left(c.name, 15)} net ${size(c.received)}/${size(c.sent)} disk ${size(c.read)}/${size(c.written)}", .Plain) }
-        }
-    }
-    for f in r.checks.folders { tile(mut g, "q", "folder", "${f.path}  ${maybe_size(f.size)} ${level_word(f.level)}", level_tone(f.level)) }
+    if r.containers is .Some(items) { container_tiles(mut g, items, ui) }
+    for f in r.checks.folders { tile(mut g, "q", "${shorten(f.path, 21)}  ${maybe_size(f.size)} ${level_word(f.level)}", level_tone(f.level)) }
     for p in r.checks.probes {
         let delay = if p.millis is .Some(n) { "${n}ms" } else { "no reply" }
-        tile(mut g, "r", "probe", "${p.name} $delay ${level_word(p.level)} ${p.note}", level_tone(p.level))
+        tile(mut g, "r", "${shorten(p.name, 18)} $delay ${level_word(p.level)} ${p.note}", level_tone(p.level))
     }
-    for w in r.checks.watches { tile(mut g, "s", "watch", "${w.name} x${w.count} ${tenths(w.cpu)}% ${size(w.memory)} ${level_word(w.level)} ${w.note}", level_tone(w.level)) }
+    for w in r.checks.watches { tile(mut g, "s", "${shorten(w.name, 18)} x${w.count} ${tenths(w.cpu)}% ${size(w.memory)} ${level_word(w.level)} ${w.note}", level_tone(w.level)) }
     let seen: u64 = 0
     for a in r.alerts {
-        if a.ended is .Some(end) { tile(mut g, "t", "closed", "${a.subject}  ${a.value}  at $end", .Quiet) }
+        if a.ended is .Some(end) { tile(mut g, "t", "closed ${a.subject}  ${a.value}  at $end", .Quiet) }
         else {
             seen += 1
-            if seen > pinned { tile(mut g, "t", "alert", "${a.subject} ${a.value}", level_tone(a.level)) }
-            for name in a.culprits { tile(mut g, "t", "at start", "${a.subject} $name", .Quiet) }
+            if seen > pinned { tile(mut g, "t", "${a.subject} ${a.value}", level_tone(a.level)) }
+            for name in a.culprits { tile(mut g, "t", "at start ${a.subject} $name", .Quiet) }
         }
-    }
-}
-
-priv fn draw_grid(mut p: Page, r: Report, mut ui: Screen) {
-    let g = Grid { hidden: ui.hidden.clone() }
-    machine_tiles(mut g, r, ui)
-    hardware_tiles(mut g, r)
-    check_tiles(mut g, r, ui, if p.live { std.num.max(1, p.max_rows / 10) } else { r.alerts.len() })
-    g.rest.sort_by { a, b => a.rank.cmp(b.rank) }
-    let columns: u64 = if p.cols >= 110 { 2 } else { 1 }
-    let total = g.first.len() + g.rest.len()
-    let lines = (total + columns - 1) / columns
-    let reserve = if ui.hidden.contains("x") || ui.top == 0 { 1 } else { 2 + std.num.min(ui.top, std.num.max(3, p.max_rows / 3)) }
-    let room = if p.live { growth(p.rows + reserve, p.max_rows) } else { lines }
-    ui.section_end = growth(room, lines)
-    ui.offset = std.num.min(ui.offset, ui.section_end)
-    let width = p.cols
-    for i in ui.offset..std.num.min(lines, ui.offset + room) {
-        for col in 0..columns {
-            let index = i * columns + col
-            if index >= total { break }
-            let cell = if index < g.first.len() { g.first[index].clone() } else { g.rest[index - g.first.len()].clone() }
-            if col == 0 && columns == 2 { p.cols = width / 2 - 2 }
-            else if col == 1 { put(mut p, std.text.repeat(" ", width / 2 - p.used), .Plain) }
-            put(mut p, left(cell.title, 9), .Title)
-            put(mut p, cell.text, cell.tone)
-            p.cols = width
-        }
-        end_line(mut p)
     }
 }

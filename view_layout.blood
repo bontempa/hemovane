@@ -1,0 +1,183 @@
+/// Spend the height budget before painting. The overview gives each major
+/// section a turn, then grows whole blocks in place, never stripes of devices.
+namespace hemovane
+
+@derive(Copy)
+pub struct GridLine {
+    pub section: u64
+    pub index: u64
+    pub heading: bool = false
+    pub inline_title: bool = false
+    pub first: bool = false
+    pub omitted: u64 = 0
+}
+
+pub struct Columns {
+    pub left: Vec<GridLine> = []
+    pub right: Vec<GridLine> = []
+}
+
+priv fn budget(mut g: Grid, room: u64, two: bool) {
+    let height: [u64; 2] = [0, 0]
+    // On a short screen, spend a second row on the main sources before secondary details.
+    let short = (!two && room < 15) || room < 5
+    for pass in 0..3 {
+        for i in 0..g.sections.len() {
+            if g.sections[i].active == 0 { continue }
+            let major = i < 5
+            if (pass == 0 && !major) || (pass == 1 && (!short || !major)) || (pass == 2 && major) { continue }
+            if pass == 1 {
+                let side = g.sections[i].column
+                if g.sections[i].shown > 0 && g.sections[i].active > 1 && height[side] < room {
+                    height[side] += 1
+                    g.sections[i].shown += 1
+                }
+                continue
+            }
+            let col: u64 = if two && height[1] < height[0] { 1 } else { 0 }
+            let separate = (major && !short) || g.sections[i].key == "p"
+            let cost: u64 = if separate { 2 } else { 1 }
+            if height[col] + cost > room { continue }
+            g.sections[i].column = col
+            g.sections[i].heading = separate
+            g.sections[i].shown = 1
+            height[col] += cost
+        }
+    }
+    while true {
+        let grew = false
+        for i in 0..g.sections.len() {
+            let col = g.sections[i].column
+            if height[col] >= room || g.sections[i].shown == 0 || g.sections[i].shown >= g.sections[i].active { continue }
+            g.sections[i].shown += 1
+            height[col] += 1
+            grew = true
+        }
+        if grew { continue }
+        if !two { break }
+        // With uneven inventories, move one complete secondary block to free
+        // room on the taller side. Every move strictly reduces the difference.
+        let high: u64 = if height[1] > height[0] { 1 } else { 0 }
+        let low = 1 - high
+        let gap = height[high] - height[low]
+        if gap < 2 { break }
+        let best = g.sections.len()
+        let distance = gap
+        for i in 5..g.sections.len() {
+            let n = g.sections[i].shown
+            if g.sections[i].column != high || n == 0 || n >= gap { continue }
+            let delta = growth(n * 2, gap) + growth(gap, n * 2)
+            if delta < distance {
+                best = i
+                distance = delta
+            }
+        }
+        if best == g.sections.len() { break }
+        g.sections[best].column = low
+        height[low] += g.sections[best].shown
+        height[high] -= g.sections[best].shown
+    }
+}
+
+priv fn block(mut lines: Vec<GridLine>, section: u64, start: u64, count: u64, heading: bool, omitted: u64) {
+    if count == 0 { return }
+    if heading { lines.push(GridLine { section: section, index: start, heading: true, omitted: omitted }) }
+    for n in 0..count {
+        lines.push(GridLine { section: section, index: start + n, inline_title: !heading, first: n == 0 && !heading, omitted: omitted })
+    }
+}
+
+/// Subsequent pages show a whole section, including inactive rows. Keep a
+/// single section in one column even when it occupies more than one page.
+priv fn arrange(mut g: Grid, room: u64, two: bool, mut ui: Screen) -> Columns {
+    let result = Columns {}
+    budget(mut g, room, two)
+    let capacity = std.num.max(1, growth(1, room))
+    let pages: u64 = 0
+    ui.omitted = 0
+    for s in g.sections {
+        ui.omitted += s.entries.len() - s.shown
+        if s.shown < s.entries.len() { pages += (s.entries.len() + capacity - 1) / capacity }
+    }
+    ui.section_end = pages
+    ui.offset = std.num.min(ui.offset, pages)
+    let page: u64 = 0
+    for i in 0..g.sections.len() {
+        let total = g.sections[i].entries.len()
+        let shown = g.sections[i].shown
+        if ui.offset > 0 {
+            if total == shown { continue }
+            let n = (total + capacity - 1) / capacity
+            if ui.offset <= page + n {
+                let start = (ui.offset - page - 1) * capacity
+                let count = std.num.min(capacity, total - start)
+                block(mut result.left, i, start, count, room > 1, total - start - count)
+                break
+            }
+            page += n
+        } else if g.sections[i].column == 0 {
+            block(mut result.left, i, 0, shown, g.sections[i].heading, total - shown)
+        } else {
+            block(mut result.right, i, 0, shown, g.sections[i].heading, total - shown)
+        }
+    }
+    result
+}
+
+priv fn paint_cell(mut p: Page, s: Section, row: GridLine, width: u64) {
+    let more = if row.omitted > 0 { " +${row.omitted} more" } else { "" }
+    if row.heading {
+        if s.key == "p" {
+            let status = if more.is_empty() { "status" } else { more.trim().clone() }
+            let labels = container_columns(width, ContainerLine { status: status })
+            put(mut p, fit_fields(labels, width), .Title)
+        } else { put(mut p, "${s.title}$more", .Title) }
+        return
+    }
+    let note = ""
+    if row.first {
+        put(mut p, left(s.title, 12), .Title)
+        note = more.clone()
+    } else if row.inline_title {
+        put(mut p, "            ", .Plain)
+    }
+    let room = growth(p.used + note.len(), p.cols)
+    let cell = s.entries[row.index].clone()
+    put(mut p, fit_fields(cell.text, room), cell.tone)
+    put(mut p, note, .Quiet)
+}
+
+priv fn screen_grid(r: Report, ui: Screen, width: u64, pinned: u64) -> Grid {
+    let g = new_grid(ui, width)
+    machine_tiles(mut g, r, ui)
+    hardware_tiles(mut g, r)
+    check_tiles(mut g, r, ui, pinned)
+    g
+}
+
+priv fn draw_grid(mut p: Page, r: Report, mut ui: Screen) {
+    let two = p.cols >= 110
+    let width = p.cols
+    let col = if two { width / 2 - 1 } else { width }
+    let reserve = if ui.hidden.contains("x") || ui.top == 0 { 1 } else { 2 + std.num.min(ui.top, std.num.max(3, p.max_rows / 3)) }
+    let room = if p.live { growth(p.rows + reserve, p.max_rows) } else { 1000000 }
+    if room == 0 { return }
+    let detail_width = if ui.offset > 0 { width } else { col }
+    let g = screen_grid(r, ui, detail_width, if p.live { std.num.max(1, p.max_rows / 10) } else { r.alerts.len() })
+    let plan = arrange(mut g, room, two, mut ui)
+    for i in 0..std.num.max(plan.left.len(), plan.right.len()) {
+        if i < plan.left.len() {
+            let row = plan.left[i]
+            let available = if ui.offset > 0 { width } else { col }
+            p.cols = available
+            paint_cell(mut p, g.sections[row.section], row, available)
+            p.cols = width
+        }
+        if i < plan.right.len() {
+            put(mut p, std.text.repeat(" ", col + 2 - p.used), .Plain)
+            let row = plan.right[i]
+            paint_cell(mut p, g.sections[row.section], row, col)
+        }
+        end_line(mut p)
+    }
+}
