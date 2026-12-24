@@ -1,5 +1,19 @@
 namespace hemovane
 
+priv fn request_path(head: str, own: str) -> Result<str, Reply> {
+    match parse_head(head, own, WebPolicy {}) {
+        .Err(no) => .Err(no.clone())
+        .Ok(q) => .Ok(if q.query.is_empty() { q.path.clone() } else { "${q.path}?${q.query}" })
+    }
+}
+
+priv fn prepare_reply(s: Served, mut io: Exchange, previous: u64, now: u64, room: u64) -> bool {
+    let reply = receive_request(s, mut io, previous)
+    if reply.is_none() && io.bytes.len() > 0 { return true }
+    let answer = reply ?? route(s, io.q)
+    queue_reply(s.policy, mut io, answer, now, room)
+}
+
 priv fn ask(line: str, host: str) -> str {
     match request_path("$line\r\nHost: $host\r\n\r\n", "box") {
         .Ok(path) => path.clone()
@@ -15,7 +29,7 @@ test "requests are read and the query preserved" {
 }
 
 test "writes, foreign names and nonsense are refused" {
-    assert ask("POST / HTTP/1.1", "localhost") == "405 Method Not Allowed"
+    assert ask("POST / HTTP/1.1", "localhost") == "411 Length Required"
     assert ask("GET / HTTP/1.1", "attacker.example") == "403 Forbidden"
     assert ask("GET /", "localhost") == "400 Bad Request"
     assert (request_path("GET / HTTP/1.1\r\n\r\n", "box")).is_err()

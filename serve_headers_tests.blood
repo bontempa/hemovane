@@ -1,0 +1,86 @@
+namespace hemovane
+
+priv fn head_status(headers: str) -> str {
+    match parse_head("POST /api/5/token HTTP/1.1\r\nHost: example.com\r\n$headers\r\n\r\n", "example.com", WebPolicy {}) {
+        .Ok(_) => "ok"
+        .Err(no) => no.status.clone()
+    }
+}
+
+test "one length, JSON for nonempty posts, exact same origin" {
+    assert head_status("Content-Length: 0") == "ok"
+    assert head_status("Content-Length: 65536\r\nContent-Type: application/json; charset=utf-8") == "ok"
+    assert head_status("Content-Length: 65537") == "413 Content Too Large"
+    assert head_status("Content-Length: 1") == "415 Unsupported Media Type"
+    assert head_status("Content-Length: 0\r\nOrigin: https://example.com") == "403 Forbidden"
+    assert head_status("Content-Length: 0\r\nOrigin: http://example.com") == "ok"
+    assert head_status("Content-Length: 0\r\nOrigin: null") == "403 Forbidden"
+    assert head_status("Content-Length: 0\r\ncontent-length: 0") == "400 Bad Request"
+    assert head_status("Content-Length: 0\r\nTransfer-Encoding: chunked") == "400 Bad Request"
+    assert head_status("Transfer-Encoding: chunked") == "411 Length Required"
+    assert head_status("Content-Length: 0\nHost: localhost") == "400 Bad Request"
+    assert head_status("Content-Length : 0") == "400 Bad Request"
+}
+
+test "request fragments include the declared body but not a pipeline" {
+    let s = Served { report: wire_fixture(), host: "example.com", cpu_name: "cpu", interval: 1, prefix: "", now: 10 }
+    let io = Exchange { until: REQUEST_NS }
+    io.bytes.push_str("POST /mcp HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{")
+    assert receive_request(s, mut io, 0).is_none()
+    assert io.bytes.len() > 0 && io.until == REQUEST_NS
+    let pos = io.bytes.len()
+    io.bytes.push_str("}GET / HTTP/1.1\r\n\r\n")
+    assert receive_request(s, mut io, pos).is_none()
+    assert io.bytes.len() == 0 && io.q.body == "{}" && io.q.method == "POST"
+}
+
+test "a token is valid only on its own server and for one hour" {
+    let r = issue_token("key for a test", 42)
+    let token = std.json.Cursor.new(r.body).field("access_token")?.as_str()?
+    assert bearer_ok("key for a test", token, 42)
+    assert bearer_ok("key for a test", token, 3641)
+    assert !bearer_ok("key for a test", token, 3642)
+    assert !bearer_ok("other key", token, 42)
+    assert !bearer_ok("key for a test", "${token}a", 42)
+}
+
+test "web settings reject invalid origins, incomplete keys and unsafe prefixes" {
+    for v in words("/../page //example.com /foo?query /foo/./bar relative") { assert !valid_prefix(v) }
+    assert valid_prefix("/monitor/system-1/")
+    assert web_origin("https://example.com:443") && !web_origin("https://example.com/path")
+    assert !web_origin("https://example.com;script-src")
+    let c = Rules { entries: [Entry { section: "server", key: "key_file", value: "private.pem", line: 3 }] }
+    assert (try open_web(c)).is_err()
+    c.entries[0].key = "unknown"
+    assert (try open_web(c)).is_err()
+}
+
+test "web rate refills in fractions and bounds addresses" {
+    let rows: Vec<Visitor> = []
+    let i = visitor(mut rows, "192.0.2.1", 0, 2)
+    assert take_credit(mut rows[i], 0, 2)
+    assert take_credit(mut rows[i], 0, 2)
+    assert !take_credit(mut rows[i], WEB_MINUTE / 4, 2)
+    assert take_credit(mut rows[i], WEB_MINUTE / 2, 2)
+    for j in 0..1030 { let _ = visitor(mut rows, "client$j", j, 1) }
+    assert rows.len() == 1024
+}
+
+test "docs and history may be disabled; the tools have their own path" {
+    let c = Rules { entries: [
+        Entry { section: "server", key: "docs", value: "no" },
+        Entry { section: "server", key: "history", value: "no" },
+        Entry { section: "server", key: "mcp_path", value: "/tools/read" }
+    ] }
+    let p = open_web(c)?
+    assert !p.docs && !p.history && p.mcp_path == "/tools/read"
+    for path in words("/ /docs /metrics /health /api/history /api/5/cpu /api/process/1 tools //tools") {
+        c.entries[2].value = path.clone()
+        assert (try open_web(c)).is_err()
+    }
+}
+
+test "gzip respects a zero quality" {
+    assert accepts_gzip("br, gzip") && accepts_gzip("gzip;q=0.2")
+    assert !accepts_gzip("gzip;q=0.0, deflate")
+}

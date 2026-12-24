@@ -1,0 +1,79 @@
+namespace hemovane
+
+pub struct LoginJob {
+    pub token: u64
+    pub tag: Vec<u8>
+    pub task: Errand
+}
+
+pub struct Gate {
+    pub key: Vec<u8> = []
+    pub record: str = ""
+    pub cache: Vec<u8> = []
+    pub visitors: Vec<Visitor> = []
+    pub checks: Vec<LoginJob> = []
+}
+
+priv fn stop_gate(move g: Gate) needs { std.sys.Process } {
+    let Gate { checks, .. } = move g
+    for job in move checks {
+        let LoginJob { task, .. } = move job
+        end_errand(move task)
+    }
+}
+
+priv fn hashed_line(line: str) -> bool fails { Usage } {
+    if line.is_empty() { return false }
+    let colon = line.find(":") ?? 0
+    let record = line[colon + 1..].clone()
+    if !record.starts_with("pbkdf2_sha256$") { return false }
+    if hash_parts(record).is_none() { fail Usage { message: "check the password hash in the password file" } }
+    true
+}
+
+priv fn failed_login(mut row: Visitor, now: u64) -> Reply {
+    if now >= row.since + WEB_MINUTE || row.failures == 0 { row.since = now; row.failures = 0 }
+    row.failures += 1
+    refuse("401 Unauthorized")
+}
+
+/// No reply means access granted, unless the socket has been parked for a password check.
+priv fn admit(s: Served, mut g: Gate, mut io: Exchange, token: u64, now: u64) -> Option<Reply> needs { std.sys.Process, std.sys.Clock } {
+    if io.q.path == "/health" && (io.q.method == "GET" || io.q.method == "HEAD") { return .None }
+    let i = visitor(mut g.visitors, io.address, now, s.policy.rate)
+    let slow = refuse("429 Too Many Requests")
+    if !take_credit(mut g.visitors[i], now, s.policy.rate) { return .Some(slow) }
+    if io.q.method == "OPTIONS" { return .Some(Reply { status: "200 OK", kind: "text/plain", body: "" }) }
+    if s.token.len() == 0 { return .None }
+    if g.visitors[i].failures >= s.policy.failures && now < g.visitors[i].since + WEB_MINUTE { return .Some(slow) }
+    let parts = words(io.q.auth)
+    if parts.len() == 0 { return .Some(refuse("401 Unauthorized")) }
+    if parts.len() == 2 && parts[1].len() <= 1368 {
+        let scheme = std.text.lower(parts[0])
+        if scheme == "bearer" && bearer_ok(g.key, parts[1], wall_seconds()) {
+            // A stolen bearer token must not be renewable.
+            if io.q.path == "/api/5/token" { return .Some(refuse("401 Unauthorized")) }
+            return .None
+        }
+        if scheme == "basic" {
+            if g.record.is_empty() {
+                if authorized(io.q.head, s.token) { return .None }
+            } else {
+                let message = "basic:${parts[1]}"
+                if g.cache.len() == 32 && std.crypto.hmac_sha256_verify(g.key, message, g.cache) { return .None }
+                let busy = refuse("503 Service Unavailable")
+                if g.checks.len() >= 2 { return .Some(busy) }
+                let args: Vec<str> = [self_program(), "--check-password-internal"]
+                let .Some(task) = send_errand(args, "${g.record}\n${parts[1]}", 32, now, 5) else { return .Some(busy) }
+                let tag: Vec<u8> = []
+                for b in std.crypto.hmac_sha256(g.key, message) { tag.push(b) }
+                g.checks.push(LoginJob { token: token, tag: move tag, task: move task })
+                io.waiting = true
+                io.q.auth = ""
+                io.q.head = ""
+                return .None
+            }
+        }
+    }
+    .Some(failed_login(mut g.visitors[i], now))
+}
