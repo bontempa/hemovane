@@ -1,0 +1,29 @@
+/// Experimental Win32 baseline. No procfs, Unix sockets or guessed per-core figures.
+namespace hemovane
+
+priv fn windows_sample(mut s: Snapshot, skip: Vec<str>) needs { std.sys.Env, Native } {
+    let buf = std.buf.filled(48, 0u8)
+    let mask: u64 = 0
+    if !skip.contains("cpu") { mask += 1 }
+    if !skip.contains("mem") { mask += 4 }
+    if !skip.contains("uptime") { mask += 32 }
+    if !skip.contains("system") {
+        s.kernel.machine.os = "Windows"
+        s.kernel.machine.host = std.sys.Env.hostname() ?? ""
+        s.kernel.machine.arch = std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? ""
+    }
+    if Native.platform_read(mask, mut buf.view_of_mut()) != 48 { return }
+    let bytes = buf.view_of()
+    let idle = std.bytes.load_u64_le(bytes, 0)
+    let kernel = std.bytes.load_u64_le(bytes, 8)
+    let user = std.bytes.load_u64_le(bytes, 16)
+    if kernel + user > 0 {
+        s.kernel.parts.user = user
+        s.kernel.parts.system = growth(idle, kernel)
+        s.kernel.ticks = kernel + user
+        s.cpus.push(CpuTimes { busy: growth(idle, kernel + user), total: kernel + user })
+    }
+    s.memory.total = std.bytes.load_u64_le(bytes, 24)
+    s.memory.available = std.bytes.load_u64_le(bytes, 32)
+    s.uptime = std.bytes.load_u64_le(bytes, 40)
+}

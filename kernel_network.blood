@@ -107,18 +107,23 @@ priv fn pretty_os(text: str) -> str {
     ""
 }
 
-priv fn read_machine() -> Machine needs { std.sys.Fs, std.sys.Net, std.sys.Env } {
+priv fn read_machine(skip: Vec<str>) -> Machine needs { std.sys.Fs, std.sys.Net, std.sys.Env } {
     let arch = match std.os.host_arch() {
         .Some(.X86_64) => "x86_64"
         .Some(.Aarch64) => "aarch64"
         .None => ""
     }
+    let machine = Machine {}
+    if !skip.contains("ip") {
+        machine.addresses = machine_addresses(std.sys.Net.local_addrs() ?? [], slurp("/proc/net/route"), slurp("/proc/net/if_inet6"))
+    }
+    if skip.contains("system") { return machine }
     Machine {
         host: std.sys.Env.hostname() ?? ""
         kernel: slurp("/proc/sys/kernel/osrelease").trim().clone()
         os: pretty_os(slurp("/etc/os-release"))
         arch: arch
         cpu_name: parse_cpu_name(slurp("/proc/cpuinfo"))
-        addresses: machine_addresses(std.sys.Net.local_addrs() ?? [], slurp("/proc/net/route"), slurp("/proc/net/if_inet6"))
+        addresses: move machine.addresses
     }
 }

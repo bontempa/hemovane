@@ -1,0 +1,160 @@
+/// Convert Darwin's native counters to the same units as the Linux reader.
+namespace hemovane
+
+/// Categories, not Linux PSI percentages or temperature readings.
+pub struct MacConditions {
+    pub pressure: str = ""
+    pub thermal: str = ""
+    pub app: Option<u64> = .None
+    pub wired: Option<u64> = .None
+    pub compressed: Option<u64> = .None
+}
+
+/// These categories have no equivalent Linux PSI percentage. Write only what the OS supplied.
+priv fn mac_conditions_json(mut j: std.json.Writer, c: MacConditions) {
+    if !c.pressure.is_empty() { j.field_str("memory_pressure", c.pressure) }
+    if !c.thermal.is_empty() { j.field_str("thermal_state", c.thermal) }
+    if c.app is .Some(n) { j.field_u64("app_memory", n) }
+    if c.wired is .Some(n) { j.field_u64("wired_memory", n) }
+    if c.compressed is .Some(n) { j.field_u64("compressed_memory", n) }
+}
+
+priv fn mac_mask(skip: Vec<str>) -> u64 {
+    let mask: u64 = 0
+    if !skip.contains("cpu") { mask += if skip.contains("percpu") { 1 } else { 3 } }
+    if !skip.contains("mem") { mask += 4 }
+    if !skip.contains("memswap") { mask += 8 }
+    if !skip.contains("load") { mask += 16 }
+    if !skip.contains("uptime") { mask += 32 }
+    if !skip.contains("system") { mask += 64 }
+    if !skip.contains("ip") { mask += 128 }
+    if !skip.contains("network") { mask += 256 }
+    if !skip.contains("diskio") { mask += 512 }
+    if !skip.contains("fs") { mask += 1024 }
+    if !skip.contains("sensors") { mask += 2048 }
+    if !skip.contains("gpu") { mask += 8192 }
+    mask
+}
+
+priv fn mac_rows(mut s: Snapshot, text: str) {
+    let devices: Set<str> = Set.new()
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 2 { continue }
+        let key = f[0]
+        if (key == "core" || key == "total") && f.len() == 5 {
+            let user = number_at(f, 1)
+            let system = number_at(f, 2)
+            let nice = number_at(f, 3)
+            let busy = user + system + nice
+            let total = busy + number_at(f, 4)
+            s.kernel.parts.user += user
+            s.kernel.parts.system += system
+            s.kernel.parts.nice += nice
+            s.kernel.ticks += total
+            if s.cpus.is_empty() { s.cpus.push(CpuTimes { busy: 0, total: 0 }) }
+            s.cpus[0].busy += busy
+            s.cpus[0].total += total
+            if key == "core" { s.cpus.push(CpuTimes { busy: busy, total: total }) }
+        } else if key == "ram" && f.len() == 9 {
+            let app = number_at(f, 2)
+            let wired = number_at(f, 3)
+            let compressed = number_at(f, 4)
+            s.kernel.conditions.app = .Some(app)
+            s.kernel.conditions.wired = .Some(wired)
+            s.kernel.conditions.compressed = .Some(compressed)
+            s.memory.total = number_at(f, 1)
+            s.memory.available = growth(app + wired + compressed, s.memory.total)
+            s.memory.free = number_at(f, 5)
+            s.memory.cached = number_at(f, 6)
+            s.memory.active = number_at(f, 7)
+            s.memory.inactive = number_at(f, 8)
+        } else if key == "swap" {
+            s.memory.swap_total = number_at(f, 1)
+            s.memory.swap_free = number_at(f, 2)
+        } else if key == "paging" {
+            s.kernel.swap_in = .Some(number_at(f, 1))
+            s.kernel.swap_out = .Some(number_at(f, 2))
+        } else if key == "net" && f.len() == 8 {
+            s.network.push(Counter { name: f[1].clone(), input: number_at(f, 2), output: number_at(f, 3),
+                up: f[4] == "1", speed: number_at(f, 5), errors_in: number_at(f, 6), errors_out: number_at(f, 7) })
+        } else if key == "disk" && f.len() == 8 {
+            s.disks.push(Counter { name: f[1].clone(), input: number_at(f, 2), output: number_at(f, 3),
+                reads: number_at(f, 4), writes: number_at(f, 5), read_ms: number_at(f, 6) / 1000000, write_ms: number_at(f, 7) / 1000000 })
+        } else if key == "fs" && f.len() == 8 {
+            let first = !devices.contains(f[7])
+            let _ = devices.insert(f[7].clone())
+            s.filesystems.push(Filesystem { path: f[1].clone(), kind: f[2].clone(), total: number_at(f, 3),
+                used: number_at(f, 4), available: number_at(f, 5), read_only: f[6] == "1", first: first })
+        } else if key == "battery" && f.len() == 5 {
+            s.hardware.now.batteries.push(Battery { name: f[1].clone(), charge: share(number_at(f, 2), number_at(f, 3)), charging: f[4] == "1" })
+        } else if key == "gpu" && f.len() == 4 {
+            let gpu = Gpu { name: f[1].clone(), driver: "IOAccelerator", busy: percent_tenths(f[2]) }
+            gpu.memory_used = try std.num.parse_u64(f[3])
+            s.hardware.now.gpus.push(move gpu)
+        } else if key == "thermal" { s.kernel.conditions.thermal = f[1].clone() }
+        else if key == "pressure" { s.kernel.conditions.pressure = f[1].clone() }
+        else if key == "host" { s.kernel.machine.host = f[1].clone() }
+        else if key == "os" { s.kernel.machine.os = "macOS ${f[1]}" }
+        else if key == "kernel" { s.kernel.machine.kernel = f[1].clone() }
+        else if key == "arch" { s.kernel.machine.arch = f[1].clone() }
+        else if key == "name" { s.kernel.machine.cpu_name = f[1].clone() }
+        else if key == "ip" { s.kernel.machine.addresses.push(f[1].clone()) }
+        else if key == "load" { s.load = f[1].clone() }
+        else if key == "uptime" { s.uptime = number_at(f, 1) }
+    }
+}
+
+priv fn mac_processes(mut s: Snapshot) needs { std.sys.Fs, std.sys.Env, Native } {
+    // Never ask a network directory to resolve a uid in the sampling loop.
+    let users = passwd_names(slurp("/etc/passwd"))
+    let username = std.sys.Env.var_non_empty("USER") ?? ""
+    if !username.is_empty() && std.os.current_euid() is .Some(uid) { users.insert("$uid", username) }
+    let pids = std.buf.filled(65536, 0u8)
+    let n = Native.platform_read(4096, mut pids.view_of_mut())
+    let info = std.buf.filled(12, 0u64)
+    let text = std.buf.filled(4096, 0u8)
+    for i in 0..n / 4 {
+        let pid = std.bytes.load_u32_le(pids.view_of(), i * 4).to_u64()
+        let size = Native.mac_process(pid, mut info.view_of_mut(), mut text.view_of_mut())
+        if size == 0 || size < info[0] || size > text.len() { continue }
+        let uid = "${info[1]}"
+        let io = ProcIo {}
+        if info[9] != 0 { io = ProcIo { read: .Some(info[10]), write: .Some(info[11]) } }
+        let state = if info[8] == 82 { "R" } else if info[8] == 84 { "T" } else if info[8] == 90 { "Z" } else { "S" }
+        s.processes.push(ProcStat {
+            pid: pid, name: std.text.from_utf8_lossy(text.slice(0, info[0])), user: users.lookup(uid) ?? uid,
+            started: info[2], ticks: info[3], threads: info[4], resident: .Some(info[5]), rss_pages: 0,
+            virtual_memory: info[6], nice: info[7].to_i64() - 20, state: state, io: io,
+            command: command_text(text.view_of()[info[0]..size])
+        })
+    }
+}
+
+priv fn mac_sample(mut s: Snapshot, skip: Vec<str>) needs { std.sys.Fs, std.sys.Env, Native } {
+    let mask = mac_mask(skip)
+    if mask != 0 {
+        let buf = std.buf.filled(131072, 0u8)
+        let n = Native.platform_read(mask, mut buf.view_of_mut())
+        mac_rows(mut s, std.text.from_utf8_lossy(buf.slice(0, n)))
+    }
+    if !skip.contains("processlist") { mac_processes(mut s) }
+}
+
+priv fn mac_act(mut ui: Screen, action: str) -> str needs { Native, std.sys.Clock } {
+    let op: i32 = if action == "check" { 0 } else if action == "+" { -1 } else if action == "-" { 1 }
+        else if action == "TERM" { 15 } else if action == "KILL" { 9 } else { return "Unknown action" }
+    let result = [0i64]
+    let code = Native.mac_action(ui.target, ui.started, op, mut result)
+    if code == 3 { return "Process exited or identity changed" }
+    if code == 34 { return "Priority limit reached" }
+    if code != 0 { return action_error(code) }
+    if op == 0 { return "" }
+    if op == 1 || op == -1 { return "PID ${ui.target} nice ${result[0]}" }
+    if op == 15 {
+        ui.sent_at = std.sys.Clock.now()
+        return "TERM sent to ${ui.target}; k again if still running"
+    }
+    ui.sent_at = 0
+    "KILL sent to ${ui.target}"
+}

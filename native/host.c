@@ -1,10 +1,41 @@
 // What hemovane needs from libc that Blood's standard library does not expose.
 #define _GNU_SOURCE
-#include <sys/resource.h>
-#include <sys/syscall.h>
-#include <errno.h>
-#include <stddef.h>
 #include <stdint.h>
+#include <stddef.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <string.h>
+uint64_t hemovane_page_size(void) {
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+}
+uint64_t hemovane_clock_ticks(void) { return 10000000; }
+uint64_t hemovane_platform_read(uint64_t mask, uint8_t *buf, size_t cap) {
+    uint64_t values[6]={0};
+    if (cap<sizeof values) return 0;
+    FILETIME idle,kernel,user;
+    if ((mask&1) && GetSystemTimes(&idle,&kernel,&user)) {
+        memcpy(&values[0],&idle,sizeof idle);
+        memcpy(&values[1],&kernel,sizeof kernel);
+        memcpy(&values[2],&user,sizeof user);
+    }
+    MEMORYSTATUSEX m={sizeof m};
+    if ((mask&4) && GlobalMemoryStatusEx(&m)) { values[3]=m.ullTotalPhys; values[4]=m.ullAvailPhys; }
+    if (mask&32) values[5]=GetTickCount64()/1000;
+    memcpy(buf,values,sizeof values);
+    return sizeof values;
+}
+// Do not run configured commands when ownership cannot be checked.
+int32_t hemovane_check_stat(int32_t fd,const uint8_t *s,size_t n,uint64_t *o,size_t count) { return -1; }
+void hemovane_check_alarm(uint64_t seconds) {}
+#else
+#include <sys/resource.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+#include <errno.h>
 #include <string.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -15,8 +46,12 @@ uint64_t hemovane_page_size(void) {
 }
 
 uint64_t hemovane_clock_ticks(void) {
+#ifdef __APPLE__
+    return 1000000; // libproc totals are converted to microseconds.
+#else
     long n = sysconf(_SC_CLK_TCK);
     return n > 0 ? (uint64_t)n : 100;
+#endif
 }
 
 // Fills out[0..3] with total, used and available bytes. Returns 0, or -1 on any failure.
@@ -38,6 +73,7 @@ int32_t hemovane_fs_usage(const uint8_t *path, size_t path_len, uint64_t *out, s
     out[2] = (uint64_t)st.f_bavail * unit;
     return 0;
 }
+#ifdef __linux__
 // Pin the signal target before checking its start time. Never fall back to kill(pid).
 int32_t hemovane_pin(uint64_t pid) {
     int fd = syscall(SYS_pidfd_open, pid, 0);
@@ -53,6 +89,8 @@ int32_t hemovane_signal(int32_t fd, int32_t sig) {
 int32_t hemovane_priority(uint64_t pid, int64_t nice) {
     return setpriority(PRIO_PROCESS, (id_t)pid, (int)nice) ? errno : 0;
 }
+
+#endif
 
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -91,7 +129,22 @@ void hemovane_check_alarm(uint64_t seconds) {
     alarm((unsigned)seconds);
 }
 
+#ifdef __linux__
 // Fs.list materializes the whole directory before an entry budget can be applied.
 int64_t hemovane_check_entries(int32_t fd, uint8_t *buf, size_t len) {
     return syscall(SYS_getdents64, fd, buf, len);
 }
+#endif
+#endif
+
+#if !defined(__linux__)
+// Never emulate a pinned pid or Linux dirent on another system.
+int32_t hemovane_pin(uint64_t pid) { (void)pid; return -1; }
+void hemovane_release(int32_t fd) { (void)fd; }
+int32_t hemovane_signal(int32_t fd, int32_t sig) { (void)fd; (void)sig; return 1; }
+int32_t hemovane_priority(uint64_t pid, int64_t nice) { (void)pid; (void)nice; return 1; }
+int64_t hemovane_check_entries(int32_t fd, uint8_t *buf, size_t len) {
+    (void)fd; (void)buf; (void)len;
+    return -1;
+}
+#endif

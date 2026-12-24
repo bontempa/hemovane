@@ -1,0 +1,125 @@
+name: Build and test
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+            file: hemovane
+          - runner: macos-15
+            target: macos-arm64
+            file: hemovane
+          - runner: windows-2025
+            target: windows-x86_64
+            file: hemovane.exe
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.target == 'windows-x86_64' }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: 0.0.22
+      TARGET: ${{ matrix.target }}
+      PROGRAM: ${{ matrix.file }}
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Verify and unpack Blood
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          url="https://github.com/anomalyco/blood/releases/download/v$VERSION"
+          file="blood-$VERSION-$TARGET.tar.gz"
+          if [[ $RUNNER_OS == Windows ]]; then file="blood-$VERSION-$TARGET.zip"; fi
+          curl -fsSL --retry 3 "$url/SHA256SUMS.txt" -o SHA256SUMS.txt
+          curl -fsSL --retry 3 "$url/$file" -o "$file"
+          python3 - "$file" <<'PY'
+          import hashlib, os, pathlib, shutil, sys
+          file = pathlib.Path(sys.argv[1])
+          sums = pathlib.Path('SHA256SUMS.txt').read_text().splitlines()
+          expected, = [line.split()[0] for line in sums if line.split()[-1] == file.name]
+          if hashlib.sha256(file.read_bytes()).hexdigest() != expected:
+              sys.exit('Blood checksum mismatch')
+          shutil.unpack_archive(file, 'sdk')
+          name = 'blood.exe' if os.name == 'nt' else 'blood'
+          compiler, = [p for p in pathlib.Path('sdk').rglob(name) if p.is_file()]
+          with open(os.environ['GITHUB_PATH'], 'a') as path:
+              print(compiler.resolve().parent, file=path)
+          PY
+      - name: Check and build
+        run: |
+          blood --version
+          blood check
+          blood lint
+          blood build hemovane.main -o "$PROGRAM"
+      - name: Test
+        id: tests
+        continue-on-error: ${{ runner.os == 'Windows' }}
+        run: blood test
+      - name: Run once, read JSON and query the loopback server
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys, time, urllib.request
+          exe = str(pathlib.Path(os.environ['PROGRAM']).resolve())
+          def check(report):
+              assert report['memory']['total'] > 0
+              assert 0 <= report['cpu_percent'] <= 100
+              assert report['uptime_seconds'] > 0
+              if os.name != 'nt':
+                  assert report['core_percent'] and report['process_count'] > 0
+          assert subprocess.check_output([exe,'--once'], timeout=20).strip()
+          report = json.loads(subprocess.check_output([exe,'--json'], timeout=20))
+          check(report)
+          if sys.platform == 'darwin':
+              def read(*args):
+                  return subprocess.check_output(args, timeout=10, text=True).strip()
+              assert report['memory']['total'] == int(read('sysctl','-n','hw.memsize'))
+              assert len(report['core_percent']) == int(read('sysctl','-n','hw.logicalcpu'))
+              assert report['network'] and report['machine']['os'].startswith('macOS ')
+              # A read-only APFS root uses only its own blocks, not the whole container.
+              root = next(fs for fs in report['filesystems'] if fs['path'] == '/')
+              used = int(read('df','-k','/').splitlines()[-1].split()[2])*1024
+              assert abs(root['used']-used) < 1024**3
+              native = str(pathlib.Path('native').resolve())
+              assert int(read(exe,'--helper','folder',native,'3')) > 0
+          with subprocess.Popen([exe,'--serve','--bind','127.0.0.1','--port','61380']) as server:
+              try:
+                  for _ in range(60):
+                      if server.poll() is not None:
+                          raise RuntimeError('Server exited')
+                      try:
+                          with urllib.request.urlopen('http://127.0.0.1:61380/api/report',timeout=2) as response:
+                              body = json.load(response)
+                          check(body)
+                          if sys.platform == 'darwin':
+                              assert int(read(exe,'--helper','tcp','127.0.0.1:61380','3')) >= 0
+                          break
+                      except OSError:
+                          time.sleep(.15)
+                  else:
+                      raise RuntimeError('No report')
+              finally:
+                  server.terminate()
+                  try:
+                      server.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      server.kill()
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: ${{ !cancelled() }}
+        with:
+          name: hemovane-${{ matrix.target }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
+      - name: Report experimental test failure
+        if: steps.tests.outcome == 'failure'
+        run: exit 1

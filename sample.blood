@@ -15,6 +15,7 @@ pub struct Snapshot {
     pub processes: Vec<ProcStat>
     /// Nothing when no engine has a recent valid list.
     pub containers: Option<Vec<Container>>
+    pub count_processes: bool = true
     pub kernel: KernelRaw = KernelRaw {}
     pub hardware: HardwareRaw = HardwareRaw {}
 }
@@ -113,36 +114,53 @@ priv fn read_filesystems() -> Vec<Filesystem> needs { std.sys.Fs, Native } {
     out
 }
 
-/// Reads the whole machine once.
-/// `skip` names readings to leave out, as on the command line.
-priv fn take_snapshot(mut engines: Engines, _skip: Vec<str>) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Env, Native } {
-    let containers = read_containers(mut engines, Native.clock_ticks())
-    let load = words(slurp("/proc/loadavg"))
-    let load_text = ""
-    for i in 0..3 {
-        if i < load.len() {
-            if i > 0 { load_text.push(" ") }
-            load_text.push(load[i])
+/// All platform readers return the same cumulative counters. Skip at the source,
+/// before opening files, contacting an engine or enumerating processes.
+priv fn take_snapshot(mut engines: Engines, skip: Vec<str>) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Env, Native } {
+    let containers: Option<Vec<Container>> = if skip.contains("containers") { .None } else { read_containers(mut engines, Native.clock_ticks()) }
+    let snapshot = empty_sample(std.sys.Clock.now())
+    snapshot.containers = move containers
+    snapshot.count_processes = !skip.contains("processcount")
+    match std.os.target() {
+        .Linux => linux_sample(mut snapshot, skip)
+        .MacOs => mac_sample(mut snapshot, skip)
+        .Windows => windows_sample(mut snapshot, skip)
+        .Wasm => {}
+    }
+    snapshot
+}
+
+priv fn empty_sample(now: u64) -> Snapshot {
+    Snapshot {
+        at_ns: now, cpus: [], memory: Memory {}, load: "", uptime: 0, network: [], disks: [],
+        filesystems: [], sensors: [], processes: [], containers: .None
+    }
+}
+
+priv fn linux_sample(mut s: Snapshot, skip: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Clock, Native } {
+    if !skip.contains("load") {
+        let load = words(slurp("/proc/loadavg"))
+        for i in 0..std.num.min(3, load.len()) {
+            if i > 0 { s.load.push(" ") }
+            s.load.push(load[i])
         }
     }
-    let at = std.sys.Clock.now()
-    let stat = slurp("/proc/stat")
+    s.at_ns = std.sys.Clock.now()
+    let stat = if skip.contains("cpu") { "" } else { slurp("/proc/stat") }
     let fans: Vec<Fan> = []
-    let sensors = read_sensors(mut fans)
-    let hardware = read_hardware(move fans)
-    Snapshot {
-        at_ns: at
-        cpus: parse_cpus(stat)
-        memory: parse_memory(slurp("/proc/meminfo"))
-        load: load_text
-        uptime: parse_uptime(slurp("/proc/uptime"))
-        network: read_network()
-        disks: parse_disk_io(slurp("/proc/diskstats"), disk_names())
-        filesystems: read_filesystems()
-        sensors: sensors
-        processes: read_processes()
-        containers: containers
-        kernel: read_kernel(stat, Native.page_size())
-        hardware: hardware
+    if !skip.contains("sensors") { s.sensors = read_sensors(mut fans) }
+    s.hardware = read_hardware(move fans, skip)
+    s.cpus = cpu_lines(stat, !skip.contains("percpu"))
+    if !skip.contains("mem") || !skip.contains("memswap") {
+        let ram = parse_memory(slurp("/proc/meminfo"))
+        if !skip.contains("mem") { s.memory = ram }
+        if skip.contains("memswap") { s.memory.swap_total = 0; s.memory.swap_free = 0 }
+        else { s.memory.swap_total = ram.swap_total; s.memory.swap_free = ram.swap_free }
     }
+    if !skip.contains("uptime") { s.uptime = parse_uptime(slurp("/proc/uptime")) }
+    if !skip.contains("network") { s.network = read_network() }
+    if !skip.contains("diskio") { s.disks = parse_disk_io(slurp("/proc/diskstats"), disk_names()) }
+    if !skip.contains("fs") { s.filesystems = read_filesystems() }
+    if !skip.contains("processlist") { s.processes = read_processes() }
+    s.kernel = read_kernel(stat, Native.page_size(), skip)
 }

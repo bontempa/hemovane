@@ -49,9 +49,12 @@ priv fn number_at(fields: Vec<str>, i: u64) -> u64 {
 }
 
 /// CPU lines of `/proc/stat`: the first entry is the whole machine, then one per core.
-priv fn parse_cpus(text: str) -> Vec<CpuTimes> {
+priv fn parse_cpus(text: str) -> Vec<CpuTimes> { cpu_lines(text, true) }
+
+priv fn cpu_lines(text: str, per_core: bool) -> Vec<CpuTimes> {
     let out: Vec<CpuTimes> = []
     for line in text.lines() {
+        if !per_core && !out.is_empty() { break }
         if line.starts_with("cpu") {
             let f = words(line)
             let total: u64 = 0

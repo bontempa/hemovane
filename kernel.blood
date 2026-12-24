@@ -2,6 +2,7 @@
 namespace hemovane
 
 pub struct KernelRaw {
+    pub conditions: MacConditions = MacConditions {}
     pub machine: Machine = Machine {}
     pub parts: CpuParts = CpuParts {}
     pub ticks: u64 = 0
@@ -140,19 +141,19 @@ priv fn parse_wireless(text: str) -> Vec<Wireless> {
     rows
 }
 
-priv fn read_kernel(stat: str, page: u64) -> KernelRaw needs { std.sys.Fs, std.sys.Net, std.sys.Env } {
+priv fn read_kernel(stat: str, page: u64, skip: Vec<str>) -> KernelRaw needs { std.sys.Fs, std.sys.Net, std.sys.Env } {
     let raw = KernelRaw {}
     parse_stat_totals(mut raw, stat)
-    parse_swap(mut raw, slurp("/proc/vmstat"), page)
-    raw.interrupts = parse_interrupts(slurp("/proc/interrupts"))
-    raw.wireless = parse_wireless(slurp("/proc/net/wireless"))
+    if !skip.contains("memswap") { parse_swap(mut raw, slurp("/proc/vmstat"), page) }
+    if !skip.contains("irq") { raw.interrupts = parse_interrupts(slurp("/proc/interrupts")) }
+    if !skip.contains("wifi") { raw.wireless = parse_wireless(slurp("/proc/net/wireless")) }
     raw.pressure = Pressure {
-        cpu: parse_pressure(slurp("/proc/pressure/cpu"))
-        memory: parse_pressure(slurp("/proc/pressure/memory"))
-        io: parse_pressure(slurp("/proc/pressure/io"))
+        cpu: if skip.contains("cpu") { 0 } else { parse_pressure(slurp("/proc/pressure/cpu")) }
+        memory: if skip.contains("mem") { 0 } else { parse_pressure(slurp("/proc/pressure/memory")) }
+        io: if skip.contains("diskio") { 0 } else { parse_pressure(slurp("/proc/pressure/io")) }
     }
-    raw.machine = read_machine()
-    raw.connections = read_connections()
+    raw.machine = read_machine(skip)
+    if !skip.contains("connections") { raw.connections = read_connections() }
     raw
 }
 
