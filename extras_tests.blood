@@ -22,18 +22,20 @@ test "no settings means no commands and skip wins over sections or enable" {
 }
 
 test "an absent engine is mentioned only when it was named or no other answers" {
-    let x = ExtrasState {}
-    x.libvirt.note = "virsh unavailable"
-    let r = fixture_check_report()
-    let before = r.checks.probes.len()
-    copy_extras(x, mut r)
-    assert r.checks.probes.len() == before + 1
-    x.guests = .Some([])
-    let quiet = fixture_check_report()
-    copy_extras(x, mut quiet)
-    assert quiet.checks.probes.len() == before
-    x.opts.virsh_named = true
-    copy_extras(x, mut quiet)
-    assert quiet.checks.probes.len() == before + 1
-    close_extras(move x)
+    provide { std.sys.SystemProcess } {
+        let x = ExtrasState {}
+        x.libvirt.note = "virsh unavailable"
+        let r = fixture_check_report()
+        let before = r.checks.probes.len()
+        copy_extras(x, mut r)
+        assert r.checks.probes.len() == before + 1
+        x.guests = .Some([])
+        let quiet = fixture_check_report()
+        copy_extras(x, mut quiet)
+        assert quiet.checks.probes.len() == before
+        x.opts.virsh_named = true
+        copy_extras(x, mut quiet)
+        assert quiet.checks.probes.len() == before + 1
+        close_extras(move x)
+    }
 }
