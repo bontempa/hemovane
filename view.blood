@@ -1,0 +1,337 @@
+/// Draws a report as terminal text or JSON.
+namespace vitals
+
+/// What a piece of text means; colour follows from it.
+@derive(Copy, Eq)
+pub enum Tone {
+    Plain
+    Quiet
+    Title
+    Good
+    Warn
+    Hot
+}
+
+/// A page under construction. Text past the right edge is dropped, so colour codes never split.
+pub struct Page {
+    pub out: std.bytes.Bytes
+    pub cols: u64
+    pub used: u64 = 0
+    pub rows: u64 = 0
+    pub color: bool
+    /// Live pages clear the rest of each line and return the cursor, as raw mode requires.
+    pub live: bool
+    /// Screen height; later lines are dropped. Zero means no limit.
+    pub max_rows: u64 = 0
+}
+
+const ESC: u8 = 27
+
+priv fn new_page(cols: u64, color: bool, live: bool) -> Page {
+    Page { out: std.bytes.Bytes.new(), cols: cols, color: color, live: live }
+}
+
+priv fn tone_code(t: Tone) -> str {
+    match t {
+        .Plain => "0"
+        .Quiet => "2"
+        .Title => "1;35"
+        .Good => "36"
+        .Warn => "33"
+        .Hot => "1;31"
+    }
+}
+
+priv fn is_full(p: Page) -> bool { p.max_rows > 0 && p.rows >= p.max_rows }
+
+priv fn put(mut p: Page, text: str, tone: Tone) {
+    if is_full(p) { return }
+    let paint = p.color && tone != Tone.Plain
+    if paint {
+        p.out.push_byte(ESC)
+        p.out.push_str("[")
+        p.out.push_str(tone_code(tone))
+        p.out.push_str("m")
+    }
+    for c in text.chars() {
+        if p.used < p.cols {
+            // names come from other programs: never let one send control codes to the terminal
+            let safe: u32 = if c < 32 || (c >= 127 && c < 160) { 63 } else { c }
+            p.out.push_str(std.text.from_scalar(safe))
+            p.used += 1
+        }
+    }
+    if paint {
+        p.out.push_byte(ESC)
+        p.out.push_str("[0m")
+    }
+}
+
+priv fn end_line(mut p: Page) {
+    if is_full(p) { return }
+    if p.live {
+        p.out.push_byte(ESC)
+        p.out.push_str("[K\r")
+    }
+    p.used = 0
+    p.rows += 1
+    // a newline after the bottom row would scroll the screen
+    if !is_full(p) { p.out.push_str("\n") }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// Exactly `width` characters: cut or padded on the right.
+priv fn left(s: str, width: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n < width {
+            out.push(std.text.from_scalar(c))
+            n += 1
+        }
+    }
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out
+}
+
+/// At least `width` characters, padded on the left.
+priv fn right(s: str, width: u64) -> str {
+    let n = char_count(s)
+    let out = ""
+    if n < width { out.push(std.text.repeat(" ", width - n)) }
+    out.push(s)
+    out
+}
+
+/// Tenths as a decimal: `425` is `42.5`.
+priv fn tenths(n: u64) -> str { "${n / 10}.${n % 10}" }
+
+/// A size in binary units, such as `1.5G`.
+priv fn size(bytes: u64) -> str {
+    let units = ["B", "K", "M", "G", "T", "P"]
+    if bytes < 1024 { return "${bytes}B" }
+    let i: u64 = 0
+    let v = bytes.to_f64()
+    while v >= 1024.0 && i < 5 {
+        v = v / 1024.0
+        i += 1
+    }
+    "${tenths((v * 10.0).round().to_u64())}${units[i]}"
+}
+
+priv fn span(seconds: u64) -> str {
+    let days = seconds / 86400
+    let hours = seconds % 86400 / 3600
+    let minutes = seconds % 3600 / 60
+    if days > 0 { "${days}d ${hours}h ${minutes}m" } else { "${hours}h ${minutes}m" }
+}
+
+priv fn tone_of(share: u64) -> Tone {
+    if share >= 900 { .Hot } else if share >= 700 { .Warn } else { .Good }
+}
+
+/// A meter `width` cells wide for a share in tenths.
+priv fn meter(mut p: Page, amount: u64, width: u64) {
+    let filled = (std.num.min(amount, 1000) * width + 500) / 1000
+    put(mut p, std.text.repeat("▪", filled), tone_of(amount))
+    put(mut p, std.text.repeat("·", width - filled), .Quiet)
+}
+
+priv fn gauge(mut p: Page, label: str, amount: u64, note: str) {
+    put(mut p, left(label, 6), .Title)
+    meter(mut p, amount, 24)
+    put(mut p, right(tenths(amount), 7), tone_of(amount))
+    put(mut p, "%  ", .Quiet)
+    put(mut p, note, .Plain)
+    end_line(mut p)
+}
+
+priv fn heading(mut p: Page, text: str) {
+    end_line(mut p)
+    put(mut p, text, .Title)
+    end_line(mut p)
+}
+
+/// The busiest devices first, idle ones left out.
+priv fn busiest(rows: Vec<Flow>) -> Vec<Flow> {
+    let out: Vec<Flow> = []
+    for f in rows {
+        if f.input + f.output > 0 { out.push(f.clone()) }
+    }
+    out.sort_by { a, b => (b.input + b.output).cmp(a.input + a.output) }
+    out
+}
+
+const FLOW_ROWS: u64 = 4
+
+priv fn flow_rows(mut p: Page, all: Vec<Flow>, into: str, from: str) {
+    // container hosts have dozens of virtual interfaces, so only the busiest get a row
+    let rows = busiest(all)
+    for i in 0..rows.len() {
+        if i < FLOW_ROWS {
+            let f = rows[i].clone()
+            put(mut p, "  ", .Plain)
+            put(mut p, left(f.name, 16), .Plain)
+            put(mut p, " $into ", .Quiet)
+            put(mut p, right(size(f.input), 8), .Plain)
+            put(mut p, "/s  $from ", .Quiet)
+            put(mut p, right(size(f.output), 8), .Plain)
+            put(mut p, "/s", .Quiet)
+            end_line(mut p)
+        }
+    }
+    if rows.len() > FLOW_ROWS {
+        put(mut p, "  and ${rows.len() - FLOW_ROWS} quieter", .Quiet)
+        end_line(mut p)
+    }
+}
+
+priv fn draw_devices(mut p: Page, r: Report) {
+    heading(mut p, "network")
+    flow_rows(mut p, r.network, "in", "out")
+    heading(mut p, "disk activity")
+    flow_rows(mut p, r.disks, "read", "write")
+
+    heading(mut p, "storage")
+    for f in r.filesystems {
+        // like df: of the space ordinary users can reach, how much is gone
+        let full = share(f.used, f.used + f.available)
+        put(mut p, "  ", .Plain)
+        put(mut p, left(f.path, 24), .Plain)
+        put(mut p, " ", .Plain)
+        meter(mut p, full, 12)
+        put(mut p, right(tenths(full), 7), tone_of(full))
+        put(mut p, "%  ", .Quiet)
+        put(mut p, "${size(f.available)} free of ${size(f.total)}", .Plain)
+        end_line(mut p)
+    }
+}
+
+/// Below this height the device sections give way to the process table.
+const COMPACT_ROWS: u64 = 30
+
+/// Draws the report. `limit` caps process rows.
+priv fn draw(mut p: Page, r: Report, limit: u64, status: str) {
+    put(mut p, "vitals", .Title)
+    put(mut p, "  up ${span(r.uptime)}  load ${r.load}  ${r.task_count} processes", .Plain)
+    if !status.is_empty() { put(mut p, "  $status", .Quiet) }
+    end_line(mut p)
+    end_line(mut p)
+
+    gauge(mut p, "cpu", r.cpu, "${r.cores.len()} cores")
+    let m = r.memory
+    let used = growth(m.available, m.total)
+    gauge(mut p, "mem", share(used, m.total), "${size(used)} of ${size(m.total)}")
+    if m.swap_total > 0 {
+        let swapped = growth(m.swap_free, m.swap_total)
+        gauge(mut p, "swap", share(swapped, m.swap_total), "${size(swapped)} of ${size(m.swap_total)}")
+    }
+    put(mut p, left("cores", 6), .Title)
+    for c in r.cores { put(mut p, right(tenths(c), 6), tone_of(c)) }
+    end_line(mut p)
+    if !r.sensors.is_empty() {
+        put(mut p, left("temp", 6), .Title)
+        for s in r.sensors { put(mut p, "${s.name} ${tenths(s.milli / 100)}°C   ", .Plain) }
+        end_line(mut p)
+    }
+
+    if p.max_rows == 0 || p.max_rows >= COMPACT_ROWS { draw_devices(mut p, r) }
+
+    heading(mut p, "    pid    cpu%     mem  thr  s  name")
+    let shown: u64 = 0
+    for t in r.tasks {
+        if shown < limit && !is_full(p) {
+            put(mut p, right("${t.pid}", 7), .Quiet)
+            put(mut p, right(tenths(t.cpu), 8), tone_of(t.cpu))
+            put(mut p, right(size(t.memory), 8), .Plain)
+            put(mut p, right("${t.threads}", 5), .Quiet)
+            put(mut p, "  ${t.state}  ", .Quiet)
+            put(mut p, t.name, .Plain)
+            end_line(mut p)
+            shown += 1
+        }
+    }
+}
+
+priv fn percent(n: u64) -> f64 { n.to_f64() / 10.0 }
+
+priv fn write_flows(mut j: std.json.Writer, name: str, rows: Vec<Flow>, into: str, from: str) {
+    j.key(name)
+    j.begin_array()
+    for f in rows {
+        j.begin_object()
+        j.field_str("name", f.name)
+        j.field_u64(into, f.input)
+        j.field_u64(from, f.output)
+        j.end_object()
+    }
+    j.end_array()
+}
+
+/// The report as one JSON object. Sizes are bytes; rates are bytes per second.
+priv fn to_json(r: Report, limit: u64) -> str {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_u64("uptime_seconds", r.uptime)
+    j.field_str("load", r.load)
+    j.field_f64("cpu_percent", percent(r.cpu))
+    j.key("core_percent")
+    j.begin_array()
+    for c in r.cores { j.f64(percent(c)) }
+    j.end_array()
+    j.key("memory")
+    j.begin_object()
+    j.field_u64("total", r.memory.total)
+    j.field_u64("available", r.memory.available)
+    j.field_u64("swap_total", r.memory.swap_total)
+    j.field_u64("swap_free", r.memory.swap_free)
+    j.end_object()
+    write_flows(mut j, "network", r.network, "in", "out")
+    write_flows(mut j, "disks", r.disks, "read", "write")
+    j.key("filesystems")
+    j.begin_array()
+    for f in r.filesystems {
+        j.begin_object()
+        j.field_str("path", f.path)
+        j.field_str("type", f.kind)
+        j.field_u64("total", f.total)
+        j.field_u64("used", f.used)
+        j.field_u64("available", f.available)
+        j.end_object()
+    }
+    j.end_array()
+    j.key("sensors")
+    j.begin_array()
+    for s in r.sensors {
+        j.begin_object()
+        j.field_str("name", s.name)
+        j.field_f64("celsius", s.milli.to_f64() / 1000.0)
+        j.end_object()
+    }
+    j.end_array()
+    j.field_u64("process_count", r.task_count)
+    j.key("processes")
+    j.begin_array()
+    let n = std.num.min(limit, r.tasks.len())
+    for i in 0..n {
+        j.begin_object()
+        j.field_u64("pid", r.tasks[i].pid)
+        j.field_str("name", r.tasks[i].name)
+        j.field_str("state", r.tasks[i].state)
+        j.field_f64("cpu_percent", percent(r.tasks[i].cpu))
+        j.field_u64("memory", r.tasks[i].memory)
+        j.field_u64("threads", r.tasks[i].threads)
+        j.end_object()
+    }
+    j.end_array()
+    j.end_object()
+    j.finish()
+}

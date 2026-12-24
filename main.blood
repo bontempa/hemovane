@@ -1,0 +1,225 @@
+/// Command line and live screen.
+namespace vitals
+
+const VERSION: str = "0.1.0"
+
+/// What the command line asked for.
+@derive(Copy)
+pub struct Settings {
+    pub once: bool = false
+    pub json: bool = false
+    pub help: bool = false
+    pub version: bool = false
+    pub interval: u64 = 2
+    pub top: u64 = 15
+    pub order: Order = Order.Cpu
+}
+
+/// An argument vitals does not understand.
+pub struct Usage { pub message: str }
+
+priv fn help_text() -> str {
+    """
+    vitals - a small Linux system monitor
+
+    usage: vitals [options]
+
+      --once            print one report and exit
+      --json            print one report as JSON and exit
+      --interval SECS   seconds between readings, 1 to 3600 (default 2)
+      --top N           process rows to show (default 15)
+      --sort KEY        cpu, memory or pid (default cpu)
+      --version         print the version
+      --help            print this help
+
+    live keys: c cpu, m memory, p pid, space pause, q quit
+
+    """
+}
+
+priv fn count_arg(args: Vec<str>, i: u64, low: u64, high: u64) -> u64 fails { Usage } {
+    let flag = args[i - 1].clone()
+    if i >= args.len() { fail Usage { message: "$flag needs a value" } }
+    let n = std.num.parse_u64(args[i]) ?? std.u64.MAX
+    if n < low || n > high { fail Usage { message: "$flag takes a number from $low to $high" } }
+    n
+}
+
+priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
+    let s = Settings {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--once" {
+            s.once = true
+        } else if a == "--json" {
+            s.json = true
+        } else if a == "--help" || a == "-h" {
+            s.help = true
+        } else if a == "--version" {
+            s.version = true
+        } else if a == "--interval" {
+            i += 1
+            s.interval = count_arg(args, i, 1, 3600)?
+        } else if a == "--top" {
+            i += 1
+            s.top = count_arg(args, i, 0, 100000)?
+        } else if a == "--sort" {
+            i += 1
+            let key = if i < args.len() { args[i].clone() } else { "" }
+            if key == "cpu" {
+                s.order = .Cpu
+            } else if key == "memory" {
+                s.order = .Memory
+            } else if key == "pid" {
+                s.order = .Pid
+            } else {
+                fail Usage { message: "--sort takes cpu, memory or pid" }
+            }
+        } else {
+            fail Usage { message: "unknown option $a" }
+        }
+        i += 1
+    }
+    s
+}
+
+/// One report over a one-second window, printed and done.
+priv fn run_once(s: Settings) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, Native } fails { std.sys.IoError } {
+    let before = take_snapshot()
+    std.sys.Clock.sleep(std.time.seconds(1))
+    let after = take_snapshot()
+    let r = compare(before, after, Native.page_size(), Native.clock_ticks(), s.order)
+    if s.json {
+        let text = to_json(r, s.top)
+        text.push("\n")
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text))?
+        return
+    }
+    let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    let p = new_page(100, color, false)
+    draw(mut p, r, s.top, "")
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(p.out.view_of())?
+}
+
+priv fn control(codes: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(ESC)
+    b.push_str(codes)
+    let _ = try std.sys.Stdio.write_out(b.view_of())
+}
+
+/// Leaves the alternate screen, shows the cursor and restores the line discipline.
+priv fn leave_screen(tty: std.os.Fd, mode: std.sys.TtyMode) needs { std.sys.Tty, std.sys.Stdio } {
+    control("[?25h")
+    control("[?1049l")
+    let _ = try std.sys.Tty.restore(tty, mode)
+}
+
+priv fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try std.sys.Poll.close(mut poll)
+}
+
+priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move w)
+}
+
+priv fn run_live(s: Settings) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError } {
+    let page = Native.page_size()
+    let hz = Native.clock_ticks()
+    let color = (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    let tty = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move tty)
+    // a kill or closed window must still put the terminal back
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer close_signals(move watcher)
+    let poll = std.sys.Poll.open()?
+    defer close_poll(mut poll)
+    std.sys.Poll.register(mut poll, tty.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
+        std.sys.Poll.register(mut poll, fd.raw_fd(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    }
+    let mode = std.sys.Tty.raw_mode(tty)?
+    defer leave_screen(tty, mode)
+    control("[?1049h")
+    control("[?25l")
+
+    let order = s.order
+    let paused = false
+    let events: Vec<std.sys.PollEvent> = []
+    let keys = std.bytes.Bytes.new()
+    let before = take_snapshot()
+    std.sys.Clock.sleep(std.time.millis(300))
+    let after = take_snapshot()
+    let due = std.sys.Clock.now() + s.interval * 1000000000
+    while true {
+        let r = compare(before, after, page, hz, order)
+        let window = std.sys.Tty.winsize(tty)?
+        let p = new_page(std.num.max(window.cols.to_u64(), 20), color, true)
+        p.max_rows = std.num.max(window.rows.to_u64(), 1)
+        draw(mut p, r, s.top, if paused { "paused" } else { "" })
+        // home, page, then clear whatever an earlier taller page left below
+        let frame = std.bytes.Bytes.new()
+        frame.push_byte(ESC)
+        frame.push_str("[H")
+        frame.push_bytes(p.out.view_of())
+        frame.push_byte(ESC)
+        frame.push_str("[J")
+        std.sys.Stdio.write_out(frame.view_of())?
+
+        let now = std.sys.Clock.now()
+        let left_ns = if due > now { due - now } else { 0 }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(left_ns))?
+        for e in events {
+            if e.token.raw == 2 { return }
+            keys.clear()
+            if std.sys.Fs.read_some(tty, mut keys)? == 0 { return }
+            for i in 0..keys.len() {
+                let k = keys.view_of()[i]
+                // raw mode delivers ctrl-c as byte 3
+                if k == 'q' || k == 3 { return }
+                if k == 'c' { order = .Cpu }
+                if k == 'm' { order = .Memory }
+                if k == 'p' { order = .Pid }
+                if k == ' ' { paused = !paused }
+            }
+        }
+        if std.sys.Clock.now() >= due {
+            if !paused {
+                before = after.clone()
+                after = take_snapshot()
+            }
+            due = std.sys.Clock.now() + s.interval * 1000000000
+        }
+    }
+}
+
+/// Runs the command line and answers the exit status.
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } {
+    try {
+        let s = parse_args(std.os.args())?
+        if s.help {
+            std.sys.Stdio.write_out(help_text())?
+        } else if s.version {
+            std.sys.Stdio.write_out("vitals $VERSION\n")?
+        } else if s.once || s.json || !std.sys.Stdio.is_tty(1) {
+            run_once(s)?
+        } else {
+            run_live(s)?
+        }
+        0
+    } catch {
+        Usage { message } => {
+            std.sys.Stdio.eprintln("vitals: $message (try --help)")
+            2
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("vitals: could not use $path")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals } {
+    provide { Native } { run() }
+}

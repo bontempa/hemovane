@@ -1,0 +1,169 @@
+/// Pure parsers for the Linux `/proc` text formats. Nothing here touches the host.
+namespace vitals
+
+/// Scheduler ticks one CPU has spent, in total and doing work.
+@derive(Copy, Eq)
+pub struct CpuTimes {
+    pub busy: u64
+    pub total: u64
+}
+
+/// Memory figures in bytes.
+@derive(Copy, Eq)
+pub struct Memory {
+    pub total: u64 = 0
+    pub available: u64 = 0
+    pub swap_total: u64 = 0
+    pub swap_free: u64 = 0
+}
+
+/// Two running byte counters for a named device.
+pub struct Counter {
+    pub name: str
+    pub input: u64
+    pub output: u64
+}
+
+/// One mounted filesystem.
+pub struct Mount {
+    pub device: str
+    pub path: str
+    pub kind: str
+}
+
+/// What `/proc/PID/stat` says about a process.
+pub struct ProcStat {
+    pub pid: u64
+    pub name: str
+    pub state: str
+    pub ticks: u64
+    pub threads: u64
+    pub started: u64
+    pub rss_pages: u64
+}
+
+/// Splits on runs of spaces and tabs, dropping empty pieces.
+priv fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in line.replace("\t", " ").split(" ") {
+        if !piece.is_empty() { out.push(piece.clone()) }
+    }
+    out
+}
+
+/// The number at `i`, or zero when it is missing or malformed.
+priv fn number_at(fields: Vec<str>, i: u64) -> u64 {
+    if i >= fields.len() { return 0 }
+    std.num.parse_u64(fields[i]) ?? 0
+}
+
+/// CPU lines of `/proc/stat`: the first entry is the whole machine, then one per core.
+priv fn parse_cpus(text: str) -> Vec<CpuTimes> {
+    let out: Vec<CpuTimes> = []
+    for line in text.lines() {
+        if line.starts_with("cpu") {
+            let f = words(line)
+            let total: u64 = 0
+            // guest time (fields 9 and 10) is already counted inside user and nice
+            for i in 1..9 { total += number_at(f, i) }
+            let idle = number_at(f, 4) + number_at(f, 5)
+            out.push(CpuTimes { busy: total - idle, total: total })
+        }
+    }
+    out
+}
+
+/// `/proc/meminfo`, converted from kibibytes to bytes.
+priv fn parse_memory(text: str) -> Memory {
+    let m = Memory {}
+    for line in text.lines() {
+        let f = words(line)
+        if f.len() >= 2 {
+            let bytes = number_at(f, 1) * 1024
+            if f[0] == "MemTotal:" { m.total = bytes }
+            if f[0] == "MemAvailable:" { m.available = bytes }
+            if f[0] == "SwapTotal:" { m.swap_total = bytes }
+            if f[0] == "SwapFree:" { m.swap_free = bytes }
+        }
+    }
+    m
+}
+
+/// `/proc/net/dev`, without the loopback interface.
+priv fn parse_network(text: str) -> Vec<Counter> {
+    let out: Vec<Counter> = []
+    for line in text.lines() {
+        let halves = line.split(":")
+        if halves.len() == 2 {
+            let name = halves[0].trim()
+            let f = words(halves[1])
+            if name != "lo" && f.len() >= 9 {
+                out.push(Counter { name: name, input: number_at(f, 0), output: number_at(f, 8) })
+            }
+        }
+    }
+    out
+}
+
+/// `/proc/diskstats`, keeping only the names in `whole` (devices rather than partitions).
+/// The kernel always counts these sectors as 512 bytes.
+priv fn parse_disk_io(text: str, whole: Vec<str>) -> Vec<Counter> {
+    let out: Vec<Counter> = []
+    for line in text.lines() {
+        let f = words(line)
+        if f.len() >= 10 && whole.contains(f[2]) {
+            out.push(Counter {
+                name: f[2].clone()
+                input: number_at(f, 5) * 512
+                output: number_at(f, 9) * 512
+            })
+        }
+    }
+    out
+}
+
+/// Undoes the octal escapes the kernel writes for spaces, tabs, newlines and backslashes.
+priv fn unescape_mount(path: str) -> str {
+    path.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+}
+
+/// Mounts backed by a block device, one per device: the first mount of a device wins.
+priv fn parse_mounts(text: str) -> Vec<Mount> {
+    let out: Vec<Mount> = []
+    let seen: Vec<str> = []
+    for line in text.lines() {
+        let f = words(line)
+        if f.len() >= 3 && f[0].starts_with("/dev/") && !seen.contains(f[0]) {
+            seen.push(f[0].clone())
+            out.push(Mount { device: f[0].clone(), path: unescape_mount(f[1]), kind: f[2].clone() })
+        }
+    }
+    out
+}
+
+/// `/proc/PID/stat`. The name sits in parentheses and may itself hold spaces and parentheses,
+/// so the last `)` ends it.
+priv fn parse_process(text: str) -> Option<ProcStat> {
+    let open = text.find("(") ?? 0
+    let close = std.text.rfind(text, ")") ?? 0
+    if open == 0 || close <= open { return .None }
+    let pid = std.num.parse_u64(text[0..open].trim()) ?? 0
+    let f = words(text[close + 1..].trim())
+    if pid == 0 || f.len() < 22 { return .None }
+    .Some(ProcStat {
+        pid: pid
+        name: text[open + 1..close].clone()
+        state: f[0].clone()
+        ticks: number_at(f, 11) + number_at(f, 12)
+        threads: number_at(f, 17)
+        started: number_at(f, 19)
+        rss_pages: number_at(f, 21)
+    })
+}
+
+/// The whole seconds in `/proc/uptime`.
+priv fn parse_uptime(text: str) -> u64 {
+    let parts = text.trim().split(".")
+    if parts.is_empty() { return 0 }
+    std.num.parse_u64(parts[0]) ?? 0
+}

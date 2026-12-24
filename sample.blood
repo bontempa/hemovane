@@ -1,0 +1,134 @@
+/// Reads one snapshot of the machine through `std.sys.Fs` and the small C shim.
+namespace vitals
+
+/// Facts only libc can answer; see `native/host.c`.
+pub extern service Native {
+    fn page_size() -> u64 = "vitals_page_size";
+    fn clock_ticks() -> u64 = "vitals_clock_ticks";
+    fn fs_usage(path: [u8], mut out: [u64]) -> i32 = "vitals_fs_usage";
+}
+
+/// How full one filesystem is, in bytes.
+pub struct Filesystem {
+    pub path: str
+    pub kind: str
+    pub total: u64
+    pub used: u64
+    pub available: u64
+}
+
+/// One temperature sensor, in thousandths of a degree Celsius.
+pub struct Sensor {
+    pub name: str
+    pub milli: u64
+}
+
+/// Everything read from the machine at one instant. Counters are running totals.
+pub struct Snapshot {
+    pub at_ns: u64
+    pub cpus: Vec<CpuTimes>
+    pub memory: Memory
+    pub load: str
+    pub uptime: u64
+    pub network: Vec<Counter>
+    pub disks: Vec<Counter>
+    pub filesystems: Vec<Filesystem>
+    pub sensors: Vec<Sensor>
+    pub processes: Vec<ProcStat>
+}
+
+/// A file's text, or nothing when it is unreadable: processes and devices come and go mid-read.
+priv fn slurp(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) ?? []
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries { out.push(e.name.clone()) }
+    out
+}
+
+priv fn is_number(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// Physical and mapped disks, leaving out loop, RAM and compressed-memory devices.
+priv fn disk_names() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for name in names_in("/sys/block") {
+        if !name.starts_with("loop") && !name.starts_with("ram") && !name.starts_with("zram") {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+priv fn read_sensors() -> Vec<Sensor> needs { std.sys.Fs } {
+    let out: Vec<Sensor> = []
+    for zone in names_in("/sys/class/thermal") {
+        if zone.starts_with("thermal_zone") {
+            let name = slurp("/sys/class/thermal/$zone/type").trim()
+            let milli = std.num.parse_u64(slurp("/sys/class/thermal/$zone/temp").trim()) ?? 0
+            if milli > 0 && !name.is_empty() { out.push(Sensor { name: name, milli: milli }) }
+        }
+    }
+    out
+}
+
+priv fn read_processes() -> Vec<ProcStat> needs { std.sys.Fs } {
+    let out: Vec<ProcStat> = []
+    for name in names_in("/proc") {
+        if is_number(name) {
+            if parse_process(slurp("/proc/$name/stat")) is .Some(p) { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+priv fn read_filesystems() -> Vec<Filesystem> needs { std.sys.Fs, Native } {
+    let out: Vec<Filesystem> = []
+    for m in parse_mounts(slurp("/proc/mounts")) {
+        let room: [u64; 3] = [0, 0, 0]
+        if Native.fs_usage(std.bytes.of_str(m.path), mut room) == 0 && room[0] > 0 {
+            out.push(Filesystem {
+                path: m.path.clone()
+                kind: m.kind.clone()
+                total: room[0]
+                used: room[1]
+                available: room[2]
+            })
+        }
+    }
+    out
+}
+
+/// Reads the whole machine once.
+priv fn take_snapshot() -> Snapshot needs { std.sys.Fs, std.sys.Clock, Native } {
+    let load = words(slurp("/proc/loadavg"))
+    let load_text = ""
+    for i in 0..3 {
+        if i < load.len() {
+            if i > 0 { load_text.push(" ") }
+            load_text.push(load[i])
+        }
+    }
+    Snapshot {
+        at_ns: std.sys.Clock.now()
+        cpus: parse_cpus(slurp("/proc/stat"))
+        memory: parse_memory(slurp("/proc/meminfo"))
+        load: load_text
+        uptime: parse_uptime(slurp("/proc/uptime"))
+        network: parse_network(slurp("/proc/net/dev"))
+        disks: parse_disk_io(slurp("/proc/diskstats"), disk_names())
+        filesystems: read_filesystems()
+        sensors: read_sensors()
+        processes: read_processes()
+    }
+}

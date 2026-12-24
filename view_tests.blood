@@ -1,0 +1,73 @@
+namespace vitals
+
+test "sizes use binary units" {
+    assert size(0) == "0B"
+    assert size(1536) == "1.5K"
+    assert size(1073741824) == "1.0G"
+}
+
+test "columns are cut and padded by character" {
+    assert left("héllo", 3) == "hél"
+    assert left("ab", 4) == "ab  "
+    assert right("ab", 4) == "  ab"
+}
+
+test "text stops at the right edge" {
+    let p = new_page(4, false, false)
+    put(mut p, "abcdef", .Plain)
+    end_line(mut p)
+    assert p.out.to_str()? == "abcd\n"
+}
+
+test "control codes in names never reach the terminal" {
+    let p = new_page(20, false, false)
+    let name = "a"
+    name.push(std.text.from_scalar(27))
+    name.push("[2J")
+    put(mut p, name, .Plain)
+    assert p.out.to_str()? == "a?[2J"
+}
+
+test "a meter is always its full width" {
+    let p = new_page(40, false, false)
+    meter(mut p, 500, 10)
+    meter(mut p, 5000, 10)
+    assert p.used == 20
+}
+
+test "uptime is readable" {
+    assert span(90061) == "1d 1h 1m"
+    assert span(120) == "0h 2m"
+}
+
+test "arguments are checked" {
+    let s = parse_args(["--once", "--top", "3", "--sort", "memory"])?
+    assert s.once
+    assert s.top == 3
+    assert s.order == Order.Memory
+    assert (try parse_args(["--interval", "0"])).is_err()
+    assert (try parse_args(["--interval"])).is_err()
+    assert (try parse_args(["--nope"])).is_err()
+}
+
+test "a live page never exceeds the screen height" {
+    let p = new_page(20, false, true)
+    p.max_rows = 3
+    for _ in 0..10 {
+        put(mut p, "x", .Plain)
+        end_line(mut p)
+    }
+    assert p.rows == 3
+    assert std.text.count(p.out.to_str()?, "\n") == 2
+}
+
+test "busiest devices come first and idle ones are dropped" {
+    let rows: Vec<Flow> = [
+        Flow { name: "idle", input: 0, output: 0 }
+        Flow { name: "slow", input: 1, output: 1 }
+        Flow { name: "fast", input: 0, output: 90 }
+    ]
+    let b = busiest(rows)
+    assert b.len() == 2
+    assert b[0].name == "fast"
+}

@@ -1,0 +1,135 @@
+/// Turns two snapshots into the rates a person wants to read.
+namespace vitals
+
+/// Which column orders the process table.
+@derive(Copy, Eq)
+pub enum Order {
+    Cpu
+    Memory
+    Pid
+}
+
+/// Bytes per second in each direction for one device.
+pub struct Flow {
+    pub name: str
+    pub input: u64
+    pub output: u64
+}
+
+/// A process row. `cpu` is in tenths of a percent of one core.
+pub struct Task {
+    pub pid: u64
+    pub name: str
+    pub state: str
+    pub cpu: u64
+    pub memory: u64
+    pub threads: u64
+}
+
+/// One finished reading. Percentages are in tenths, sizes in bytes.
+pub struct Report {
+    pub cpu: u64
+    pub cores: Vec<u64>
+    pub memory: Memory
+    pub load: str
+    pub uptime: u64
+    pub network: Vec<Flow>
+    pub disks: Vec<Flow>
+    pub filesystems: Vec<Filesystem>
+    pub sensors: Vec<Sensor>
+    pub task_count: u64
+    pub tasks: Vec<Task>
+}
+
+/// `part` of `whole` in tenths of a percent, never above 100.0%.
+priv fn share(part: u64, whole: u64) -> u64 {
+    if whole == 0 { return 0 }
+    std.num.min((part.to_f64() * 1000.0 / whole.to_f64()).round().to_u64(), 1000)
+}
+
+/// A counter's growth, or zero when it went backwards (a device was replaced or reset).
+priv fn growth(before: u64, after: u64) -> u64 {
+    if after > before { after - before } else { 0 }
+}
+
+priv fn per_second(delta: u64, elapsed_ns: u64) -> u64 {
+    if elapsed_ns == 0 { return 0 }
+    (delta.to_f64() * 1000000000.0 / elapsed_ns.to_f64()).round().to_u64()
+}
+
+priv fn cpu_share(before: CpuTimes, after: CpuTimes) -> u64 {
+    share(growth(before.busy, after.busy), growth(before.total, after.total))
+}
+
+/// Rates for devices present in both readings.
+priv fn flows(before: Vec<Counter>, after: Vec<Counter>, elapsed_ns: u64) -> Vec<Flow> {
+    let out: Vec<Flow> = []
+    for a in after {
+        for b in before {
+            if a.name == b.name {
+                out.push(Flow {
+                    name: a.name.clone()
+                    input: per_second(growth(b.input, a.input), elapsed_ns)
+                    output: per_second(growth(b.output, a.output), elapsed_ns)
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Process rows. A pid counts as the same process only if its start time matches, so a reused
+/// pid never inherits another process's CPU time.
+priv fn tasks(before: Vec<ProcStat>, after: Vec<ProcStat>, elapsed_ns: u64, page: u64, hz: u64) -> Vec<Task> {
+    let earlier: Map<u64, (u64, u64)> = Map.new()
+    for b in before { earlier.insert(b.pid, (b.started, b.ticks)) }
+    let out: Vec<Task> = []
+    for a in after {
+        let old = earlier.lookup(a.pid) ?? (a.started, a.ticks)
+        let spent = if old.0 == a.started { growth(old.1, a.ticks) } else { 0 }
+        out.push(Task {
+            pid: a.pid
+            name: a.name.clone()
+            state: a.state.clone()
+            cpu: per_second(spent * 1000, elapsed_ns) / std.num.max(hz, 1)
+            memory: a.rss_pages * page
+            threads: a.threads
+        })
+    }
+    out
+}
+
+/// Orders busiest or largest first; ties fall back to the lower pid so rows do not jump around.
+priv fn sort_tasks(mut rows: Vec<Task>, order: Order) {
+    rows.sort_by { a, b =>
+        let first = match order {
+            .Cpu => b.cpu.cmp(a.cpu)
+            .Memory => b.memory.cmp(a.memory)
+            .Pid => a.pid.cmp(b.pid)
+        }
+        if first is .Equal { a.pid.cmp(b.pid) } else { first }
+    }
+}
+
+/// Compares two snapshots.
+priv fn compare(before: Snapshot, after: Snapshot, page: u64, hz: u64, order: Order) -> Report {
+    let elapsed = growth(before.at_ns, after.at_ns)
+    let cores: Vec<u64> = []
+    let n = std.num.min(before.cpus.len(), after.cpus.len())
+    for i in 1..n { cores.push(cpu_share(before.cpus[i], after.cpus[i])) }
+    let rows = tasks(before.processes, after.processes, elapsed, page, hz)
+    sort_tasks(mut rows, order)
+    Report {
+        cpu: if n > 0 { cpu_share(before.cpus[0], after.cpus[0]) } else { 0 }
+        cores: cores
+        memory: after.memory
+        load: after.load.clone()
+        uptime: after.uptime
+        network: flows(before.network, after.network, elapsed)
+        disks: flows(before.disks, after.disks, elapsed)
+        filesystems: after.filesystems.clone()
+        sensors: after.sensors.clone()
+        task_count: rows.len()
+        tasks: rows
+    }
+}

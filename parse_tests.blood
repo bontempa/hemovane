@@ -1,0 +1,64 @@
+namespace vitals
+
+test "cpu lines count idle and iowait as rest" {
+    let c = parse_cpus("cpu  10 0 20 60 10 0 0 0 5 0\ncpu0 1 0 1 8 0 0 0 0 0 0\nintr 9\n")
+    assert c.len() == 2
+    assert c[0].total == 100
+    assert c[0].busy == 30
+    assert c[1].busy == 2
+}
+
+test "memory is reported in bytes" {
+    let m = parse_memory("MemTotal:  1000 kB\nMemAvailable:\t400 kB\nSwapTotal: 8 kB\nSwapFree: 2 kB\n")
+    assert m.total == 1024000
+    assert m.available == 409600
+    assert m.swap_total == 8192
+    assert m.swap_free == 2048
+}
+
+test "network skips headers and loopback" {
+    let n = parse_network("Inter-| Receive | Transmit\n face |bytes packets\n    lo: 5 0 0 0 0 0 0 0 5 0 0 0\n  eth0: 100 1 0 0 0 0 0 0 200 2 0 0\n")
+    assert n.len() == 1
+    assert n[0].name == "eth0"
+    assert n[0].input == 100
+    assert n[0].output == 200
+}
+
+test "disk counters keep whole devices only" {
+    let text = "   8  0 sda 1 0 10 0 2 0 20 0 0 0 0\n   8  1 sda1 1 0 10 0 2 0 20 0 0 0 0\n"
+    let d = parse_disk_io(text, ["sda"])
+    assert d.len() == 1
+    assert d[0].input == 5120
+    assert d[0].output == 10240
+}
+
+test "mounts are deduplicated and unescaped" {
+    let m = parse_mounts("proc /proc proc rw 0 0\n/dev/sda1 /my\\040disk ext4 rw 0 0\n/dev/sda1 /again ext4 rw 0 0\n")
+    assert m.len() == 1
+    assert m[0].path == "/my disk"
+}
+
+test "a process name may contain spaces and parentheses" {
+    let text = "42 (odd) (name) S 1 1 1 0 -1 0 0 0 0 0 30 12 0 0 20 0 7 0 999 4096 25 0"
+    let .Some(p) = parse_process(text) else {
+        assert false
+        return
+    }
+    assert p.pid == 42
+    assert p.name == "odd) (name"
+    assert p.state == "S"
+    assert p.ticks == 42
+    assert p.threads == 7
+    assert p.started == 999
+    assert p.rss_pages == 25
+}
+
+test "truncated process text is refused" {
+    assert parse_process("") is .None
+    assert parse_process("42 (short) S 1 1") is .None
+}
+
+test "uptime keeps whole seconds" {
+    assert parse_uptime("25057.50 51771.81\n") == 25057
+    assert parse_uptime("") == 0
+}
