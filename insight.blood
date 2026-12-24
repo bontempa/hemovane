@@ -22,7 +22,7 @@ pub struct InsightState {
     pub due: u64 = 0
     pub jobs: Vec<Errand> = []
     pub points: Vec<str> = []
-    pub data: str = ""
+    pub facts: InsightFacts = InsightFacts {}
 }
 
 priv fn link_flag(e: Entry) -> bool fails { Usage } {
@@ -61,6 +61,7 @@ priv fn open_insight(c: Rules, _s: Settings) -> InsightState needs { std.sys.Fs,
     let x = InsightOptions {}
     let section: u64 = 0
     let url_line: u64 = 0
+    let interval_line: u64 = 0
     for e in c.entries {
         if e.section != "ai" { continue }
         let v = e.value
@@ -74,11 +75,12 @@ priv fn open_insight(c: Rules, _s: Settings) -> InsightState needs { std.sys.Fs,
         } else if e.key == "url" { x.url = v.clone(); url_line = e.line }
         else if e.key == "open" { x.report.open = link_flag(e)? }
         else if e.key == "key_file" { x.key = secret_file(v) ?? fail invalid_line(e.line, "cannot read a private key file") }
-        else if e.key == "min_interval" { x.interval = setting_num(v, e.line, 86400)? }
+        else if e.key == "min_interval" { x.interval = setting_num(v, e.line, 86400)?; interval_line = e.line }
         else if e.key == "max_tokens" { x.tokens = link_number(e, 65536)? }
         else { fail invalid_line(e.line, "unknown ai setting") }
     }
     if !x.on { return InsightState {} }
+    if x.report.open && x.interval < 10 { fail invalid_line(interval_line, "min_interval must be at least 10 when open = yes") }
     if x.provider.is_empty() || x.report.model.is_empty() { fail invalid_line(section, "ai needs provider and model") }
     if x.provider == "ollama" && !x.key.is_empty() { fail invalid_line(section, "ollama needs no key") }
     if x.url.is_empty() {
@@ -112,24 +114,26 @@ priv fn link_curl(url: str, lines: str, cap: u64, tick: u64, seconds: u64) -> Op
 
 priv fn insight_error(code: str) -> str {
     if code == "401" || code == "403" { return "bad key" }
-    if code == "404" { return "unknown model" }
+    if code == "404" { return "unknown model or address" }
     if code == "429" { return "too many requests" }
-    "no answer"
+    if code.starts_with("4") { return "request refused" }
+    if code.starts_with("5") { return "the service has a problem" }
+    "answer not understood"
 }
 
 priv fn ask_insight(mut x: InsightState, tick: u64, now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {
-    if !x.on || tick < x.due || !x.jobs.is_empty() { return false }
+    if !x.on || x.points.is_empty() || tick < x.due || !x.jobs.is_empty() { return false }
     x.due = tick + x.interval * 1000000000
     x.report = Insight { state: "writing", model: x.report.model.clone(), open: x.report.open, next_at: now + x.interval }
     let lines = curl_line("header", "Content-Type: application/json")
     if x.provider == "anthropic" {
-        lines.push(curl_line("header", "anthropic-version: 2023-06-01"))
+        lines.push(curl_line("header", "anthropic-version: 2026-10-21"))
         if !x.key.is_empty() { lines.push(curl_line("header", "x-api-key: ${x.key}")) }
     } else if !x.key.is_empty() { lines.push(curl_line("header", "Authorization: Bearer ${x.key}")) }
     lines.push(curl_line("data-binary", insight_body(x)))
     match link_curl(x.url, lines, 262144, tick, 60) {
         .Some(e) => x.jobs.push_linear(move e)
-        .None => { x.report.state = "failed"; x.report.error = "curl unavailable" }
+        .None => { x.report.state = "failed"; x.report.error = "curl is not installed" }
     }
     true
 }
@@ -140,12 +144,15 @@ priv fn step_insight(mut x: InsightState, tick: u64, now: u64) needs { std.sys.F
     let job = x.jobs.remove(0) ?? return
     end_errand(move job)
     x.report.state = "failed"
-    x.report.error = "no answer"
+    x.report.error = "answer not understood"
+    if result.code == 28 || result.code == 124 { x.report.error = "no answer in time"; return }
+    if result.code == 127 { x.report.error = "curl is not installed"; return }
     if result.code != 0 || result.text.len() < 3 { return }
     let end = result.text.len() - 3
     let code = result.text[end..].clone()
     if code != "200" { x.report.error = insight_error(code); return }
     let answer = insight_decode(x.provider, result.text[0..end].clone()) ?? return
+    if answer.trim().is_empty() { x.report.error = "answer cut short; raise max_tokens"; return }
     if !x.key.is_empty() && answer.contains(x.key) { return }
     insight_accept(mut x.report, answer, now)
 }
@@ -154,13 +161,13 @@ priv fn fill_insight(mut x: InsightState, mut r: Report, now: u64) {
     if !x.on { return }
     if x.points.len() == 120 { let _ = x.points.remove(0) ?? "" }
     x.points.push(insight_point(r, now))
-    x.data = insight_data(r, x.points)
+    x.facts = insight_facts(r)
     r.extras.insight = .Some(x.report.clone())
 }
 
 priv fn wait_insight(x: InsightState, tick: u64) -> u64 {
     if x.jobs.is_empty() { return std.u64.MAX }
-    std.num.min(10000000, growth(tick, x.jobs[0].deadline))
+    std.num.min(100000000, growth(tick, x.jobs[0].deadline))
 }
 
 pub fn close_insight(move x: InsightState) needs { std.sys.Process } {

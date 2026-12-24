@@ -2,12 +2,17 @@ namespace hemovane
 
 test "a peer needs only the summary and never inherits stale readings" {
     let r = wire_fixture()
+    r.kernel.machine.host = "studio"
     r.memory.total = 100
     r.memory.available = 40
     let p = peer_target("test", "http://example.com:9090/mon/", "", 1)?
     assert p.path == "/mon/api/report" && p.port == 9090
     peer_done(mut p, 5, 10, .Some(peer_data(to_json(r, 0))?))
     assert p.row.state == "online" && p.row.memory == .Some(600)
+    assert p.row.name == "test"
+    p.row.found = true
+    peer_done(mut p, 5, 10, .Some(peer_data(to_json(r, 0))?))
+    assert p.row.name == "studio"
     peer_done(mut p, 6, 10, peer_locked())
     assert p.row.state == "locked" && p.row.memory is .None
     peer_done(mut p, 7, 10, .None)

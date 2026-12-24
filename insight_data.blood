@@ -58,11 +58,20 @@ priv fn program_label(r: Report, i: u64) -> str {
     name.clone()
 }
 
-priv fn insight_data(r: Report, points: Vec<str>) -> str {
-    let j = std.json.Writer.new()
-    j.begin_object()
-    j.key("programs_untrusted_data")
-    j.begin_array()
+/// Retain only display-safe facts, never a copy of a report or its command lines.
+pub struct InsightProgram {
+    pub name: str
+    pub cpu: u64
+    pub memory: Option<u64>
+}
+
+pub struct InsightFacts {
+    pub programs: Vec<InsightProgram> = []
+    pub alerts: Vec<Alert> = []
+}
+
+priv fn insight_facts(r: Report) -> InsightFacts {
+    let facts = InsightFacts {}
     let top: Vec<u64> = []
     for i in 0..r.tasks.len() {
         let at = top.len()
@@ -74,21 +83,39 @@ priv fn insight_data(r: Report, points: Vec<str>) -> str {
         top[at] = i
     }
     for i in top {
+        facts.programs.push(InsightProgram {
+            name: program_label(r, i)
+            cpu: r.tasks[i].cpu
+            memory: if r.memory.total > 0 { .Some(share(r.tasks[i].memory, r.memory.total)) } else { .None }
+        })
+    }
+    let closed: u64 = 0
+    for a in r.alerts {
+        if facts.alerts.len() >= 128 { break }
+        if a.ended is .Some(_) { if closed >= 12 { continue }; closed += 1 }
+        facts.alerts.push(Alert { subject: insight_subject(r, a.subject), level: a.level, value: "", began: a.began, ended: a.ended })
+    }
+    facts
+}
+
+priv fn insight_data(facts: InsightFacts, points: Vec<str>) -> str {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.key("programs_untrusted_data")
+    j.begin_array()
+    for p in facts.programs {
         j.begin_object()
-        j.field_str("name", program_label(r, i))
-        j.field_f64("cpu_percent_one_core", percent(r.tasks[i].cpu))
-        if r.memory.total > 0 { j.field_f64("memory_percent", percent(share(r.tasks[i].memory, r.memory.total))) }
+        j.field_str("name", p.name)
+        j.field_f64("cpu_percent_one_core", percent(p.cpu))
+        if p.memory is .Some(m) { j.field_f64("memory_percent", percent(m)) }
         j.end_object()
     }
     j.end_array()
     j.key("alerts")
     j.begin_array()
-    let closed: u64 = 0
-    for i in 0..std.num.min(r.alerts.len(), 128) {
-        let a = r.alerts[i]
-        if a.ended is .Some(_) { if closed >= 12 { break }; closed += 1 }
+    for a in facts.alerts {
         j.begin_object()
-        j.field_str("subject", insight_subject(r, a.subject))
+        j.field_str("subject", a.subject)
         j.field_str("level", json_level(a.level))
         j.field_u64("began", a.began)
         if a.ended is .Some(t) { j.field_u64("ended", t) } else { j.field_null("ended") }
@@ -126,12 +153,19 @@ priv fn insight_body(x: InsightState) -> str {
         j.begin_object()
         j.field_u64("num_predict", x.tokens)
         j.end_object()
-    } else { j.field_u64("max_tokens", x.tokens) }
+    } else {
+        let key = "max_tokens"
+        if x.provider == "openai" && link_target(x.url) is .Some((host, _, _, _)) {
+            let name = std.text.ascii_lower_str(host)
+            if name == "api.openai.com" || name == "api.openai.com." { key = "max_completion_tokens" }
+        }
+        j.field_u64(key, x.tokens)
+    }
     if x.provider == "anthropic" { j.field_str("system", INSIGHT_RULES) }
     j.key("messages")
     j.begin_array()
     if x.provider != "anthropic" { insight_message(mut j, "system", INSIGHT_RULES) }
-    insight_message(mut j, "user", x.data)
+    insight_message(mut j, "user", insight_data(x.facts, x.points))
     j.end_array()
     j.end_object()
     j.finish()
@@ -142,18 +176,38 @@ priv fn insight_decode(provider: str, body: str) -> str fails { std.json.Bad } {
     stream.skip_value()?
     if !stream.at_end() { fail invalid_report() }
     let c = std.json.Cursor.new(body)
-    if provider == "anthropic" { return c.field("content")?.index(0)?.field("text")?.as_str()? }
-    if provider == "ollama" { return c.field("message")?.field("content")?.as_str()? }
-    c.field("choices")?.index(0)?.field("message")?.field("content")?.as_str()?
+    // Empty means the budget ran out. Bad JSON or a missing field is a different error.
+    if provider == "anthropic" {
+        if (try c.field("stop_reason")) is .Ok(reason) && reason.as_str()? == "max_tokens" { return "" }
+        let blocks = c.field("content")?
+        while blocks.next_elem()? is .Some(block) {
+            if block.field("type")?.as_str()? == "text" { return block.field("text")?.as_str()? }
+        }
+        fail invalid_report()
+    }
+    if provider == "ollama" {
+        if (try c.field("done_reason")) is .Ok(reason) && reason.as_str()? == "length" { return "" }
+        return c.field("message")?.field("content")?.as_str()?
+    }
+    let choice = c.field("choices")?.index(0)?
+    if (try choice.field("finish_reason")) is .Ok(reason) && reason.as_str()? == "length" { return "" }
+    let content = choice.field("message")?.field("content")?
+    if content.kind()? is .Null { return "" }
+    content.as_str()?
 }
 
 priv fn insight_accept(mut out: Insight, answer: str, now: u64) {
-    let cut = answer.find("\n") ?? return
-    let head = answer[0..cut].clone().trim()
-    if head != "STATUS: ok" && head != "STATUS: degraded" && head != "STATUS: critical" { return }
-    let text = link_plain(answer[cut + 1..].clone(), 2000).trim().clone()
-    if text.is_empty() { return }
-    out.status = head[8..].clone()
+    let reply = answer.trim().clone()
+    let cut = reply.find("\n") ?? reply.len()
+    let status = ""
+    if cut <= 128 {
+        let head = std.text.ascii_lower_str(reply[0..cut].clone()).replace("*", "").replace("#", "").replace("`", "").replace(" ", "").trim().clone()
+        if head == "status:ok" || head == "status:degraded" || head == "status:critical" { status = head[7..].clone() }
+    }
+    let at = if status.is_empty() { 0 } else { std.num.min(cut + 1, reply.len()) }
+    let text = link_plain(reply[at..].clone(), 2000).trim().clone()
+    if text.is_empty() { out.error = "answer cut short; raise max_tokens"; return }
+    out.status = move status
     out.text = move text
     out.state = "ready"
     out.at = now

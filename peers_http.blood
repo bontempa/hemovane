@@ -21,6 +21,11 @@ pub struct PeerJob {
     pub fallback: bool = false
 }
 
+priv fn peer_host(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if (try c.field("host")) is .Ok(v) { return v.as_str()? }
+    c.field("machine")?.field("host")?.as_str()?
+}
+
 priv fn peer_data(text: str) -> Peer fails { std.json.Bad } {
     let stream = std.json.Cursor.new(text)
     stream.skip_value()?
@@ -40,7 +45,8 @@ priv fn peer_data(text: str) -> Peer fails { std.json.Bad } {
         seen += 1
     }
     let version = if (try c.field("version")) is .Ok(v) { link_plain(v.as_str()?, 64) } else { "" }
-    Peer { name: "", address: "", state: "online", cpu: .Some(cpu), memory: if total == 0 { .None } else { .Some(share(growth(avail, total), total)) }, load: link_plain(c.field("load")?.as_str()?, 64), alerts: count, version: version }
+    let host = peer_host(c) ?? ""
+    Peer { name: link_plain(host, 128).trim().clone(), address: "", state: "online", cpu: .Some(cpu), memory: if total == 0 { .None } else { .Some(share(growth(avail, total), total)) }, load: link_plain(c.field("load")?.as_str()?, 64), alerts: count, version: version }
 }
 
 priv fn peer_locked() -> Option<Peer> { .Some(Peer { name: "", address: "", state: "locked" }) }

@@ -12,6 +12,8 @@ pub struct Discovery {
     pub port: u64 = 0
     pub sockets: Vec<std.os.Fd> = []
     pub ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 0 }
+    pub label: str = ""
+    pub serial: u64 = 1
     pub host: str = ""
     pub instance: str = ""
     pub phase: u64 = 0
@@ -20,6 +22,32 @@ pub struct Discovery {
     pub retry: u64 = 0
     pub last: u64 = 0
     pub answer: u64 = std.u64.MAX
+}
+
+/// Keep one DNS label and reserve room for the conflict suffix. The separate
+/// SRV target avoids claiming the system responder's own host record.
+priv fn mdns_label(host: str, serial: u64) -> str {
+    let suffix = if serial > 1 { "-$serial" } else { "" }
+    let label = ""
+    let dash = false
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b == '.' { break }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            if label.len() + suffix.len() + (if dash { 2 } else { 1 }) > 63 { break }
+            if dash { label.push("-"); dash = false }
+            label.push(host[i..i + 1].clone())
+        } else if !label.is_empty() { dash = true }
+    }
+    if label.is_empty() { label = "hemovane" }
+    "$label$suffix"
+}
+
+priv fn mdns_identity(mut d: Discovery) {
+    let label = mdns_label(d.label, d.serial)
+    d.instance = "$label.$HV_SERVICE"
+    let target = mdns_label("hv-${d.label}", d.serial)
+    d.host = "${std.text.ascii_lower_str(target)}.local"
 }
 
 priv fn mdns_group() -> std.sys.Ipv4Addr { std.sys.Ipv4Addr { addr: 0xe00000fb } }
@@ -156,7 +184,7 @@ priv fn mdns_receive(mut d: Discovery, mut peers: Vec<PeerTarget>, raw: [u8], ip
         let key = std.text.ascii_lower_str(name)
         let kind = mdns_word(raw, at)
         if key == HV_SERVICE && (kind == 12 || kind == 255) { wanted = true }
-        if (key == d.host && (kind == 1 || kind == 255)) || (key == d.instance && (kind == 33 || kind == 16 || kind == 255)) {
+        if (key == d.host && (kind == 1 || kind == 255)) || (key == std.text.ascii_lower_str(d.instance) && (kind == 33 || kind == 16 || kind == 255)) {
             wanted = true
             defend = kind == 255
         }
@@ -172,11 +200,11 @@ priv fn mdns_receive(mut d: Discovery, mut peers: Vec<PeerTarget>, raw: [u8], ip
         if pos > raw.len() { return }
         if (mdns_word(raw, at + 2) & 32767) != 1 { continue }
         let key = std.text.ascii_lower_str(name)
-        if d.announce && d.phase > 0 && d.phase <= 3 && ttl != 0 && (key == d.instance || key == d.host) && (response || ip.addr > d.ip.addr) {
+        if d.announce && d.phase > 0 && d.phase <= 3 && ttl != 0 && (key == std.text.ascii_lower_str(d.instance) || key == d.host) && (response || ip.addr > d.ip.addr) {
             d.phase = 0
             d.next = tick + 5000000000
-            d.host = "hv-${d.port}-$tick.local"
-            d.instance = "hv-${d.port}-$tick.$HV_SERVICE"
+            d.serial += 1
+            mdns_identity(mut d)
             return
         }
         if !response && key == HV_SERVICE && kind == 12 && ttl >= 60 {
@@ -222,9 +250,7 @@ priv fn mdns_open(mut d: Discovery, tick: u64) needs { std.sys.Net, std.os.Libc,
     let setup: Option<()> = try mdns_setup(fd, d.ip)
     if setup is .None { std.sys.Net.close_quiet(move fd); return }
     d.sockets.push_linear(move fd)
-    let label = "hv-${d.ip.addr}-${d.port}"
-    d.host = "$label.local"
-    d.instance = "$label.$HV_SERVICE"
+    mdns_identity(mut d)
     d.next = tick + (std.rand.below(250000000) ?? 125000000)
 }
 

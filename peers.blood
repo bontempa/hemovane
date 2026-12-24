@@ -59,13 +59,15 @@ priv fn open_peers(c: Rules, s: Settings) -> PeersState needs { std.sys.Fs, std.
         targets.push(peer_target(e.name, url, token, line)?)
     }
     announce = announce && s.serve && !s.bind.starts_with("127.") && !s.bind.contains(":")
-    PeersState { on: announce || discover || !targets.is_empty(), interval: interval, targets: move targets, dns: Discovery { announce: announce, discover: discover, bind: s.bind.clone(), port: s.port } }
+    let label = if announce { std.sys.Env.hostname() ?? "hemovane" } else { "" }
+    PeersState { on: announce || discover || !targets.is_empty(), interval: interval, targets: move targets, dns: Discovery { label: move label, announce: announce, discover: discover, bind: s.bind.clone(), port: s.port } }
 }
 
 priv fn peer_done(mut x: PeerTarget, tick: u64, interval: u64, result: Option<Peer>) {
     x.busy = false
     let row = Peer { name: x.row.name.clone(), address: x.row.address.clone(), state: "offline", found: x.row.found }
     if result is .Some(data) {
+        if row.found && !data.name.is_empty() { row.name = data.name.clone() }
         row.state = data.state.clone()
         row.cpu = data.cpu
         row.memory = data.memory
