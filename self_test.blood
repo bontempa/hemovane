@@ -1,0 +1,11 @@
+/// Blood treats *_test.blood as test-only, even for a command named self-test.
+namespace hemovane
+
+test "diagnostics never include the values under test" {
+    let r = view_fixture()
+    r.kernel.machine.host = "private.example.com"
+    r.kernel.machine.addresses = ["192.0.2.5"]
+    let text = diagnostic(line_source(r, 10))
+    for s in ["private.example.com", "192.0.2.5", "hello world", "sam", "database"] { assert !text.contains(s) }
+    for n in reading_names() { assert text.contains("| $n |") }
+}

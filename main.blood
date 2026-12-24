@@ -6,163 +6,94 @@ const VERSION: str = "0.2.1"
 /// An argument hemovane does not understand.
 pub struct Usage { pub message: str }
 
-priv fn help_text() -> str {
-    """
-    hemovane - a small Linux system monitor
-
-    usage: hemovane [options]
-
-      --once            print one report and exit
-      --json            print one report as JSON and exit
-      --interval SECS   seconds between readings, 1 to 3600 (default 2)
-      --top N           process rows to show (default 15)
-      --sort KEY        cpu, memory, pid, name, user, time or io (default cpu)
-      --config FILE     read settings from FILE
-      --password-file FILE  read name:password from FILE (never from the command line)
-      --show-commands   allow full command lines in public reports
-      --connect ADDRESS watch another hemovane (read only)
-      --export FILE     append readings as CSV (.csv) or JSON lines
-      --serve           run the web page and API
-      --bind ADDRESS    address to serve on (default 127.0.0.1)
-      --port N          port to serve on (default 61209)
-      --mount-prefix P  put P before mount paths on the /api/5 routes
-      --version         print the version
-      --help            print this help
-
-    live keys: h help, v sections, / filter, arrows select, Enter details, space pause, q quit
-
-    """
+/// SERVER INTEGRATION: delete only this temporary definition when joining auth.blood.
+priv fn hash_password() fails { Usage } {
+    fail Usage { message: "password hashing needs the server module" }
 }
 
-priv fn count_arg(args: Vec<str>, i: u64, low: u64, high: u64) -> u64 fails { Usage } {
-    let flag = args[i - 1].clone()
-    if i >= args.len() { fail Usage { message: "$flag needs a value" } }
-    let n = std.num.parse_u64(args[i]) ?? std.u64.MAX
-    if n < low || n > high { fail Usage { message: "$flag takes a number from $low to $high" } }
-    n
-}
-
-priv fn text_arg(args: Vec<str>, i: u64) -> str fails { Usage } {
-    if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { fail Usage { message: "${args[i - 1]} needs a value" } }
-    args[i].clone()
-}
-
-priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
-    let s = Settings {}
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i].clone()
-        if a == "--once" {
-            s.once = true
-        } else if a == "--json" {
-            s.json = true
-        } else if a == "--help" || a == "-h" {
-            s.help = true
-        } else if a == "--version" {
-            s.version = true
-        } else if a == "--serve" {
-            s.serve = true
-        } else if a == "--show-commands" {
-            s.show_commands = true
-        } else if a == "--config" {
-            i += 1
-            s.config = text_arg(args, i)?
-        } else if a == "--password-file" {
-            i += 1
-            s.password_file = text_arg(args, i)?
-        } else if a == "--export" {
-            i += 1
-            s.export = text_arg(args, i)?
-        } else if a == "--connect" {
-            i += 1
-            s.connect = text_arg(args, i)?
-            if s.connect.contains("@") { fail Usage { message: "use --password-file instead of credentials in --connect" } }
-        } else if a == "--bind" {
-            i += 1
-            s.bind = text_arg(args, i)?
-        } else if a == "--mount-prefix" {
-            i += 1
-            s.prefix = text_arg(args, i)?
-        } else if a == "--port" {
-            i += 1
-            s.port = count_arg(args, i, 1, 65535)?
-        } else if a == "--interval" {
-            i += 1
-            s.interval = count_arg(args, i, 1, 3600)?
-        } else if a == "--top" {
-            i += 1
-            s.top = count_arg(args, i, 0, 100000)?
-        } else if a == "--sort" {
-            i += 1
-            let key = if i < args.len() { args[i].clone() } else { "" }
-            if key == "cpu" {
-                s.order = .Cpu
-            } else if key == "memory" {
-                s.order = .Memory
-            } else if key == "pid" {
-                s.order = .Pid
-            } else if key == "name" {
-                s.order = .Name
-            } else if key == "user" {
-                s.order = .User
-            } else if key == "time" {
-                s.order = .Time
-            } else if key == "io" {
-                s.order = .Io
-            } else {
-                fail Usage { message: "--sort takes cpu, memory, pid, name, user, time or io" }
-            }
-        } else if a.starts_with("--password") {
-            fail Usage { message: "use --password-file FILE" }
-        } else {
-            fail Usage { message: "unknown option $a" }
-        }
-        i += 1
-    }
-    if s.serve && !s.connect.is_empty() { fail Usage { message: "--serve and --connect cannot be combined" } }
-    s
-}
-
-/// One report over a one-second window, printed and done.
+/// Read once unless a line mode asks for a stream.
 priv fn run_once(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, Native } fails { std.sys.IoError, Usage } {
+    let warned = false
+    let beats: u64 = 0
     if !s.connect.is_empty() {
-        let .Some(remote) = fetch_report(s) else { fail Usage { message: "remote not answering" } }
-        let copy = remote.clone()
-        sort_tasks(mut copy.tasks, s.order)
-        finish_once(s, copy)?
-        return
+        while true {
+            let .Some(remote) = next_remote(s) else { fail Usage { message: "remote not answering" } }
+            let copy = remote.clone()
+            sort_tasks(mut copy.tasks, s.order)
+            if !finish_beat(s, copy, Rules {}, mut warned, beats)? { return }
+            beats += 1
+            std.sys.Clock.sleep(std.time.seconds(s.interval.to_i64()))
+        }
     }
     let w = new_watcher(s)?
     defer stop_watcher(move w)
     let engines = open_engines()
     defer close_engines(move engines)
     let before = take_snapshot(mut engines, s.skip)
-    std.sys.Clock.sleep(std.time.seconds(1))
-    let after = take_snapshot(mut engines, s.skip)
-    let r = compare(before, after, Native.page_size(), Native.clock_ticks(), s.order)
-    observe(mut w, mut r, wall_seconds())
-    finish_once(s, r)?
-}
-
-priv fn finish_once(s: Settings, r: Report) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
-    let warned = false
-    let now = wall_seconds()
-    export_report(s.export, r, now, mut warned)
-    print_report(s, r, now)?
-}
-
-priv fn print_report(s: Settings, r: Report, now: u64) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
-    if s.json {
-        let text = to_json(r, s.top)
-        text.push("\n")
-        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text))?
-        return
+    let due = std.sys.Clock.now() + 1000000000
+    while true {
+        let now = std.sys.Clock.now()
+        step_watcher(mut w, now, wall_seconds())
+        if now < due {
+            let delay = std.num.min(due - now, wait_watcher(w, now))
+            std.sys.Clock.sleep(std.time.nanos(delay))
+            continue
+        }
+        let after = take_snapshot(mut engines, s.skip)
+        let r = compare(before, after, Native.page_size(), Native.clock_ticks(), s.order)
+        observe(mut w, mut r, wall_seconds())
+        if !finish_beat(s, r, w.rules, mut warned, beats)? { return }
+        beats += 1
+        before = move after
+        let step = s.interval * 1000000000
+        due += ((std.sys.Clock.now() - due) / step + 1) * step
     }
-    let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+}
+
+/// Only the one-shot child may call the synchronous resolver. A stream uses
+/// the same bounded job as the live screen, even for its first reading.
+priv fn next_remote(s: Settings) -> Option<Report> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if !streaming(s) { return fetch_report(s) }
+    let made = remote_job(s.connect, s.password_file, std.sys.Clock.now())
+    match move made {
+        .None => .None
+        .Some(job) => {
+            defer end_errand(move job)
+            while true {
+                if poll_errand(mut job, std.sys.Clock.now()) is .Some(result) { return from_json(result.text) }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            .None
+        }
+    }
+}
+
+priv fn finish_beat(s: Settings, r: Report, rules: Rules, mut warned: bool, beats: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage } {
+    let now = wall_seconds()
+    if s.self_test {
+        std.sys.Stdio.write_out(diagnostic(line_source(r, now)))?
+        return false
+    }
+    export_report(s.export, r, now, mut warned)
+    if streaming(s) {
+        let text = line_output(s, line_source(r, now), beats == 0)?
+        let open = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text))?
+        return open && beats + 1 != s.stop_after
+    }
+    if s.json || !s.template.is_empty() {
+        let text = if s.json { to_json(r, s.top) } else { fill_template(template_text(s.template)?, line_source(r, now), s.skip)? }
+        if !text.ends_with("\n") { text.push("\n") }
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text))?
+        return false
+    }
+    let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") is .None)
     let p = new_page(100, color, false)
-    let ui = Screen { order: s.order, top: s.top, remote: s.connect.clone(), now: now }
-    draw(mut p, r, r.tasks, mut ui)
+    let ui = initial_screen(s)
+    ui.now = now
+    if s.fetch { fetch_page(mut p, r, rules, s) }
+    else { draw(mut p, r, screen_rows(r.tasks, ui), mut ui) }
     let _ = std.sys.Stdio.write_out_or_broken_pipe(p.out.view_of())?
+    false
 }
 
 /// Runs the command line and answers the exit status.
@@ -174,9 +105,16 @@ priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sy
             std.sys.Stdio.write_out(help_text())?
         } else if s.version {
             std.sys.Stdio.write_out("hemovane $VERSION\n")?
+        } else if s.list {
+            std.sys.Stdio.write_out(list_output())?
+        } else if !s.completion.is_empty() {
+            std.sys.Stdio.write_out(completion_script(s.completion))?
+        } else if s.hash_password {
+            hash_password()?
         } else if s.serve {
             run_server(s)?
-        } else if s.once || s.json || !std.sys.Stdio.is_tty(1) {
+        } else if s.once || s.json || s.fetch || s.self_test || streaming(s) || !std.sys.Stdio.is_tty(1) {
+            std.sys.Process.ignore_sigpipe()
             run_once(s)?
         } else {
             run_live(s)?

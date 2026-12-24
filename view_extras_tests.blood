@@ -1,0 +1,57 @@
+namespace hemovane
+
+test "new sections stay together and missing values use a dash" {
+    let r = view_fixture()
+    r.extras = Extras {
+        vms: .Some([Vm { name: "guest", engine: "multipass", status: "running" }])
+        cloud: .Some(Cloud { provider: "sample" })
+        npus: [Npu { name: "neuron", driver: "sample" }]
+        video: [VideoEngine { name: "engine", kind: "encode" }]
+        public_ip: .Some(PublicIp { address: "192.0.2.1" })
+        outlets: [Outlet { name: "archive", kind: "csv" }]
+        peers: [Peer { name: "remote", address: "http://example.com" }]
+        insight: .Some(Insight { state: "ready", text: "Cool and quiet" })
+    }
+    let ui = Screen { fahrenheit: true, mean_gpu: true, combined: true }
+    r.hardware.gpus = [Gpu { name: "one", driver: "a", busy: .Some(400) }, Gpu { name: "two", driver: "a", busy: .Some(800) }]
+    let p = new_page(100, false, false)
+    draw(mut p, r, r.tasks, mut ui)
+    let text = p.out.to_str()?
+    for label in ["guest", "sample", "neuron", "encode", "192.0.2.1", "archive", "remote", "Cool and quiet", "mean 60.0%", "177.8°F", "sum 700B/s"] { assert text.contains(label) }
+    assert optional_percent(.None) == "-"
+}
+
+test "browse by state, then return from read only mode" {
+    let peers: Vec<Peer> = [Peer { name: "beta", address: "http://example.com", state: "online" }, Peer { name: "alpha", address: "http://192.0.2.1", state: "offline" }]
+    assert ordered_peers(peers, 1)[0].name == "alpha"
+    assert ordered_peers(peers, 2)[0].name == "alpha"
+    assert ordered_peers(peers, 3)[0].name == "beta"
+    let ui = Screen { browse: true, peer_order: 3 }
+    let .Some(picked) = chosen_peer(ui, peers) else { assert false; return }
+    assert picked.address == "http://example.com"
+    ui.remote = picked.address.clone()
+    keypress(mut ui, "q", 0)
+    assert !ui.quit && ui.remote.is_empty() && ui.refresh
+    keypress(mut ui, "q", 0)
+    assert ui.quit
+}
+
+test "auto sort, kernel flags and a manual sort override" {
+    let r = view_fixture()
+    assert pressure_order(r) == .Memory
+    r.kernel.parts.iowait = 900
+    assert pressure_order(r) == .Io
+    r.kernel.parts.iowait = 0
+    r.cpu = 980
+    assert pressure_order(r) == .Cpu
+    let ui = Screen {}
+    ui.kernel_ids.insert(123, true)
+    keypress(mut ui, "K", 1)
+    assert screen_rows(r.tasks, ui).is_empty()
+    keypress(mut ui, "A", 0)
+    assert ui.automatic
+    keypress(mut ui, "o", 0)
+    assert ui.by_core && !ui.automatic
+    keypress(mut ui, "m", 0)
+    assert !ui.by_core && ui.order == .Memory
+}

@@ -1,0 +1,12 @@
+namespace hemovane
+
+test "fetch templates resolve named filesystem rows and reject missing fields" {
+    let src = line_source(view_fixture(), 10)
+    let out = fill_template("{host} {memory.used} {fs./home.used} {cpu.percent}", src, [])?
+    assert out.starts_with("here 724 300 25")
+    assert (try fill_template("{unknown}", src, [])).is_err()
+    assert (try fill_template("{cpu.nope}", src, [])).is_err()
+    assert (try fill_template("{fs./other.percent}", src, [])).is_err()
+    assert (try fill_template("{host", src, [])).is_err()
+    assert (try fill_template("{memory.used}", src, ["mem"])).is_err()
+}

@@ -1,0 +1,260 @@
+/// Terminal and service options share one set of reading names.
+namespace hemovane
+
+priv fn help_text() -> str {
+    """
+    hemovane - watch a machine in a terminal or over the web
+    usage: hemovane [options]     Without a terminal, print one report.
+
+    Output
+      --once               one report, then exit
+      --json               one JSON report
+      --fetch              short summary with bars
+      --template FILE      with --fetch: replace {host}, {cpu.percent}, etc.
+      --lines LIST         one line per field or group on each beat
+      --lines-json LIST    one JSON object per beat
+      --lines-csv LIST     one row per beat, with column names first
+                           e.g. cpu.user,memory.percent,network.eth0.in,load
+      --export FILE        append CSV (.csv) or JSON lines to a file
+
+    Readings
+      --config FILE        use this settings file
+      --interval SECS      seconds between readings (1 to 3600, default 2)
+      --stop-after N       finish after N readings (live, lines or server)
+      --list               describe readings and exports
+      --disable LIST       omit readings by name, separated by commas
+      --enable LIST        add readings (also use with --disable all)
+      --self-test          check readings and print a private-data-free table
+
+    Screen (h for keys, v for sections, q to leave)
+      --top N              process rows (default 15; 0 hides the table)
+      --sort KEY           cpu, memory, pid, name, user, time or io
+      --programs           group processes by name
+      --filter TEXT        match part of a name, user or command (* wildcard)
+      --light              show only the top bar and gauges
+      --cores              show each core
+      --fahrenheit         show temperatures in degrees Fahrenheit
+      --bits               show network traffic in bits
+
+    Other machines
+      --connect ADDRESS    watch another hemovane, read only
+      --browse             choose a machine from the peer list
+      --password-file FILE read name:password for a connection or server
+      --hash-password      read a password from standard input and hash it
+
+    Server
+      --serve              run the web page and API
+      --bind ADDRESS       listen here (default 127.0.0.1)
+      --port N             listen on this port (default 61209)
+      --mount-prefix P     put P before mount paths on /api/5
+      --show-commands      allow full command lines in public reports
+      --no-page            serve the API without the page
+      --mcp                enable the assistant endpoint at /mcp
+
+    Shell
+      --completion SHELL   print a script for bash, zsh or fish
+      --version            print the version
+      --help, -h           print this help
+
+    """
+}
+
+priv fn reading_names() -> Vec<str> {
+    let names = words(READINGS)
+    for n in words("vms cloud npus video_engines public_ip peers insight exports") {
+        if !names.contains(n) { names.push(n.clone()) }
+    }
+    names
+}
+
+priv fn canonical(n: str) -> str {
+    if n == "memory" { return "mem" }
+    if n == "swap" { return "memswap" }
+    if n == "host" { return "system" }
+    if n == "npu" { return "npus" }
+    if n == "video" || n == "mpp" { return "video_engines" }
+    n.clone()
+}
+
+priv fn select_names(mut dst: Vec<str>, list: str) fails { Usage } {
+    let names = reading_names()
+    for item in list.split(",") {
+        let n = canonical(item.trim())
+        if !names.contains(n) && n != "all" { fail Usage { message: "unknown reading '$item'; see --list" } }
+        if !dst.contains(n) { dst.push(n.clone()) }
+    }
+}
+
+priv fn streaming(s: Settings) -> bool {
+    !s.lines.is_empty() || !s.lines_json.is_empty() || !s.lines_csv.is_empty()
+}
+
+priv fn check_options(mut s: Settings) fails { Usage } {
+    let modes: u64 = 0
+    for mode in [s.once || s.json, s.fetch, !s.lines.is_empty(), !s.lines_csv.is_empty(), !s.lines_json.is_empty(), s.browse, s.serve, s.self_test, s.hash_password, s.list, !s.completion.is_empty()] {
+        if mode { modes += 1 }
+    }
+    if modes > 1 { fail Usage { message: "choose one output mode at a time" } }
+    if !s.template.is_empty() && !s.fetch { fail Usage { message: "--template needs --fetch" } }
+    if (s.no_page || s.mcp) && !s.serve { fail Usage { message: "--no-page and --mcp need --serve" } }
+    if !s.completion.is_empty() && s.completion != "bash" && s.completion != "zsh" && s.completion != "fish" {
+        fail Usage { message: "--completion takes bash, zsh or fish" }
+    }
+    if !s.connect.is_empty() && (s.browse || s.self_test || s.hash_password || s.list || !s.completion.is_empty()) { fail Usage { message: "--connect needs a report, lines or the live screen" } }
+    if s.stop_after > 0 && modes > 0 && !s.serve && !streaming(s) && !s.browse { fail Usage { message: "--stop-after needs lines, a live screen or --serve" } }
+    if s.per_core && s.skip.contains("percpu") { fail Usage { message: "--cores needs percpu" } }
+    if s.grouped && s.skip.contains("programlist") { fail Usage { message: "--programs needs programlist" } }
+    if s.want.contains("all") { fail Usage { message: "--enable needs individual reading names" } }
+    if s.skip.contains("all") {
+        if s.want.is_empty() || s.skip.len() != 1 { fail Usage { message: "use --disable all with --enable LIST" } }
+        s.skip = []
+        for name in reading_names() { if !s.want.contains(name) { s.skip.push(name.clone()) } }
+    }
+    for n in s.want { if s.skip.contains(n) { fail Usage { message: "$n is both enabled and disabled" } } }
+    if s.browse && s.skip.contains("peers") { fail Usage { message: "--browse needs peers" } }
+    if streaming(s) { let _ = line_keys(s)? }
+}
+
+priv fn count_arg(args: Vec<str>, i: u64, low: u64, high: u64) -> u64 fails { Usage } {
+    let flag = args[i - 1].clone()
+    if i >= args.len() { fail Usage { message: "$flag needs a value" } }
+    let n = std.num.parse_u64(args[i]) ?? std.u64.MAX
+    if n < low || n > high { fail Usage { message: "$flag takes a number from $low to $high" } }
+    n
+}
+
+priv fn text_arg(args: Vec<str>, i: u64) -> str fails { Usage } {
+    if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { fail Usage { message: "${args[i - 1]} needs a value" } }
+    args[i].clone()
+}
+
+priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
+    let s = Settings {}
+    let server_flag = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--port" || a == "--bind" || a == "--mount-prefix" { server_flag = a.clone() }
+        if a == "--once" {
+            s.once = true
+        } else if a == "--json" {
+            s.json = true
+        } else if a == "--help" || a == "-h" {
+            s.help = true
+        } else if a == "--version" {
+            s.version = true
+        } else if a == "--serve" {
+            s.serve = true
+        } else if a == "--show-commands" {
+            s.show_commands = true
+        } else if a == "--config" {
+            i += 1
+            s.config = text_arg(args, i)?
+        } else if a == "--password-file" {
+            i += 1
+            s.password_file = text_arg(args, i)?
+        } else if a == "--export" {
+            i += 1
+            s.export = text_arg(args, i)?
+        } else if a == "--connect" {
+            i += 1
+            s.connect = text_arg(args, i)?
+            if s.connect.contains("@") { fail Usage { message: "use --password-file instead of credentials in --connect" } }
+        } else if a == "--bind" {
+            i += 1
+            s.bind = text_arg(args, i)?
+        } else if a == "--mount-prefix" {
+            i += 1
+            s.prefix = text_arg(args, i)?
+        } else if a == "--port" {
+            i += 1
+            s.port = count_arg(args, i, 1, 65535)?
+        } else if a == "--interval" {
+            i += 1
+            s.interval = count_arg(args, i, 1, 3600)?
+        } else if a == "--top" {
+            i += 1
+            s.top = count_arg(args, i, 0, 100000)?
+        } else if a == "--sort" {
+            i += 1
+            let key = if i < args.len() { args[i].clone() } else { "" }
+            if key == "cpu" {
+                s.order = .Cpu
+            } else if key == "memory" {
+                s.order = .Memory
+            } else if key == "pid" {
+                s.order = .Pid
+            } else if key == "name" {
+                s.order = .Name
+            } else if key == "user" {
+                s.order = .User
+            } else if key == "time" {
+                s.order = .Time
+            } else if key == "io" {
+                s.order = .Io
+            } else {
+                fail Usage { message: "--sort takes cpu, memory, pid, name, user, time or io" }
+            }
+        } else if a == "--fetch" {
+            s.fetch = true
+        } else if a == "--programs" {
+            s.grouped = true
+        } else if a == "--light" {
+            s.light = true
+        } else if a == "--cores" {
+            s.per_core = true
+        } else if a == "--fahrenheit" {
+            s.fahrenheit = true
+        } else if a == "--bits" {
+            s.bits = true
+        } else if a == "--browse" {
+            s.browse = true
+        } else if a == "--no-page" {
+            s.no_page = true
+        } else if a == "--mcp" {
+            s.mcp = true
+        } else if a == "--list" {
+            s.list = true
+        } else if a == "--self-test" {
+            s.self_test = true
+        } else if a == "--hash-password" {
+            s.hash_password = true
+        } else if a == "--template" {
+            i += 1
+            s.template = text_arg(args, i)?
+        } else if a == "--lines" {
+            i += 1
+            s.lines = text_arg(args, i)?
+        } else if a == "--lines-json" {
+            i += 1
+            s.lines_json = text_arg(args, i)?
+        } else if a == "--lines-csv" {
+            i += 1
+            s.lines_csv = text_arg(args, i)?
+        } else if a == "--stop-after" {
+            i += 1
+            s.stop_after = count_arg(args, i, 1, 4294967295)?
+        } else if a == "--disable" {
+            i += 1
+            select_names(mut s.skip, text_arg(args, i)?)?
+        } else if a == "--enable" {
+            i += 1
+            select_names(mut s.want, text_arg(args, i)?)?
+        } else if a == "--filter" {
+            i += 1
+            s.filter = text_arg(args, i)?
+        } else if a == "--completion" {
+            i += 1
+            s.completion = text_arg(args, i)?
+        } else if a.starts_with("--password") {
+            fail Usage { message: "use --password-file FILE" }
+        } else {
+            fail Usage { message: "unknown option $a" }
+        }
+        i += 1
+    }
+    if s.serve && !s.connect.is_empty() { fail Usage { message: "--serve and --connect cannot be combined" } }
+    if !s.serve && !server_flag.is_empty() { fail Usage { message: "$server_flag needs --serve" } }
+    check_options(mut s)?
+    s
+}

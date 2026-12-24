@@ -1,0 +1,73 @@
+/// One page, no terminal controls from the machine or its programs.
+namespace hemovane
+
+priv fn template_text(path: str) -> str needs { std.sys.Fs } fails { Usage } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? fail Usage { message: "cannot open template $path" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 65536) ?? fail Usage { message: "expected a template of at most 64 KiB" }
+    std.text.from_utf8_slice(bytes.view_of()) ?? fail Usage { message: "expected a UTF-8 template" }
+}
+
+priv fn fill_template(text: str, src: Served, skip: Vec<str>) -> str fails { Usage } {
+    let out = ""
+    let pos: u64 = 0
+    while pos < text.len() {
+        let start = std.text.find_from(text, "{", pos) ?? text.len()
+        if text[pos..start].contains("}") { fail Usage { message: "unexpected } in template" } }
+        out.push(text[pos..start])
+        if start == text.len() { break }
+        let end = std.text.find_from(text, "}", start + 1) ?? fail Usage { message: "missing } in template" }
+        let key = text[start + 1..end].trim().clone()
+        if skip.contains(canonical(key[0..(key.find(".") ?? key.len())].clone())) { fail Usage { message: "$key is disabled" } }
+        let value = selected_value(src, key, true)?
+        if out.len() + value.len() > 1048576 { fail Usage { message: "template result exceeds 1 MiB" } }
+        out.push(scalar_text(value))
+        pos = end + 1
+    }
+    out
+}
+
+priv fn fetch_meter(mut p: Page, rules: Rules, key: str, label: str, amount: u64, detail: str) {
+    let level = level_for(rules, key, amount)
+    let tone = if level == .Fine { Tone.Good } else { level_tone(level) }
+    let n = (std.num.min(1000, amount) * 20 + 500) / 1000
+    put(mut p, left(shorten(label, 15), 17), .Title)
+    put(mut p, std.text.repeat("▪", n), tone)
+    put(mut p, std.text.repeat("·", 20 - n), .Quiet)
+    put(mut p, "${right(tenths(amount), 7)}%  ", tone)
+    line(mut p, detail, .Plain)
+}
+
+priv fn fetch_page(mut p: Page, r: Report, rules: Rules, s: Settings) {
+    let x = r.kernel.machine
+    put(mut p, "hemovane  /  ", .Title)
+    if !s.skip.contains("system") { put(mut p, x.host, .Good) }
+    if !s.skip.contains("uptime") { put(mut p, "    up ${span(r.uptime)}", .Quiet) }
+    end_line(mut p)
+    if !s.skip.contains("system") {
+        line(mut p, "${x.os}  ${x.kernel}  ${x.arch}", .Plain)
+        line(mut p, x.cpu_name, .Plain)
+    }
+    if !s.skip.contains("ip") { for addr in x.addresses { line(mut p, addr, .Quiet) } }
+    end_line(mut p)
+    if !s.skip.contains("cpu") { fetch_meter(mut p, rules, "cpu", "Processor", r.cpu, "${r.cores.len()} cores") }
+    let m = r.memory
+    let used = growth(m.available, m.total)
+    if !s.skip.contains("mem") && m.total > 0 { fetch_meter(mut p, rules, "memory", "Memory", share(used, m.total), "${size(used)} / ${size(m.total)}") }
+    if !s.skip.contains("fs") {
+        for f in r.filesystems {
+            if f.first && f.total > 0 { fetch_meter(mut p, rules, "fs.${f.path}", f.path, fullness(f), "${size(f.used)} / ${size(f.total)}  ${f.kind}") }
+        }
+    }
+    if s.top == 0 || s.skip.contains("programlist") || s.skip.contains("processlist") { return }
+    let ui = initial_screen(s)
+    ui.grouped = true
+    let rows = screen_rows(r.tasks, ui)
+    if rows.is_empty() { return }
+    end_line(mut p)
+    line(mut p, "Programs               CPU     Memory   Count", .Title)
+    for i in 0..std.num.min(5, std.num.min(rows.len(), s.top)) {
+        let t = rows[i]
+        line(mut p, "${left(shorten(t.name, 17), 18)}${right(tenths(t.cpu), 7)}%${right(size(t.memory), 11)}${right("${t.pid}", 8)}", .Plain)
+    }
+}

@@ -2,6 +2,22 @@
 namespace hemovane
 
 pub struct Screen {
+    pub light: bool = false
+    pub fahrenheit: bool = false
+    pub mean_gpu: bool = false
+    pub combined: bool = false
+    pub automatic: bool = false
+    pub by_core: bool = false
+    pub hide_kernel: bool = false
+    pub kernel_ids: Map<u64, bool> = Map.new()
+    pub shift: u64 = 0
+    pub refresh: bool = false
+    pub ask: bool = false
+    pub browse: bool = false
+    pub peer_order: u64 = 1
+    pub peer_cursor: u64 = 0
+    pub disabled: str = ""
+    pub skip: Vec<str> = []
     pub order: Order = .Cpu
     pub top: u64 = 15
     pub remote: str = ""
@@ -75,6 +91,8 @@ priv fn decode_key(mut pending: str, byte: u8) -> str {
         }
         let seq = pending.clone()
         pending = ""
+        if ch == "~" && seq == "[15" { return "refresh" }
+        if ch == "~" && seq == "[14" { return "/" }
         if ch == "A" { return "up" }
         if ch == "B" { return "down" }
         if ch == "C" { return "right" }
@@ -87,6 +105,7 @@ priv fn decode_key(mut pending: str, byte: u8) -> str {
     }
     if byte == 13 || byte == 10 { return "enter" }
     if byte == 127 || byte == 8 { return "backspace" }
+    if byte == 18 { return "refresh" }
     if byte == 21 { return "clear" }
     if byte >= 32 && byte < 127 { return ch }
     ""
@@ -131,13 +150,30 @@ priv fn screen_rows(rows: Vec<Task>, ui: Screen) -> Vec<Task> {
     let pattern = std.text.lower(ui.filter)
     let out: Vec<Task> = []
     for t in rows {
+        if ui.hide_kernel && (ui.kernel_ids.lookup(t.pid) ?? false) { continue }
         if pattern.is_empty() || field_match(t.name, pattern) || field_match(t.command, pattern) || field_match(t.user, pattern) {
             out.push(t.clone())
         }
     }
     if ui.grouped { out = screen_programs(out) }
     sort_tasks(mut out, ui.order)
+    if ui.by_core && !ui.grouped {
+        out.sort_by { a, b =>
+            let by = a.core.cmp(b.core)
+            if by is .Equal { b.cpu.cmp(a.cpu) } else { by }
+        }
+    }
     out
+}
+
+priv fn pressure_order(r: Report) -> Order {
+    let p = r.kernel.pressure
+    let disk = std.num.max(p.io, r.kernel.parts.iowait)
+    let mem = std.num.max(p.memory, share(growth(r.memory.available, r.memory.total), r.memory.total))
+    let cpu = std.num.max(p.cpu, r.cpu)
+    if disk >= 600 && disk * 7 >= std.num.max(cpu, mem) * 6 { return .Io }
+    if mem >= 700 && mem > cpu { return .Memory }
+    .Cpu
 }
 
 priv fn combined_rate(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -173,7 +209,7 @@ priv fn screen_programs(rows: Vec<Task>) -> Vec<Task> {
     out
 }
 
-const SECTION_KEYS: str = "abcdefghijklmnopqrstuvwx"
+const SECTION_KEYS: str = "abcdefghijklmnopqrstuvwxyzABCDEF"
 
 priv fn keypress(mut ui: Screen, k: str, count: u64) {
     if k.is_empty() { return }
@@ -181,6 +217,24 @@ priv fn keypress(mut ui: Screen, k: str, count: u64) {
     if k == "quit" {
         ui.quit = true
         return
+    }
+    if ui.panel.is_empty() && ui.browse {
+        if !ui.remote.is_empty() && (k == "q" || k == "escape") {
+            ui.remote = ""
+            ui.stale = false
+            ui.paused = false
+            ui.refresh = true
+            return
+        }
+        if ui.remote.is_empty() {
+            if k == "q" || k == "escape" { ui.quit = true }
+            if k == "h" { ui.panel = "help"; ui.panel_offset = 0 }
+            if k == "up" { ui.peer_cursor = growth(1, ui.peer_cursor) }
+            if k == "down" { ui.peer_cursor += 1 }
+            if k == "1" || k == "2" || k == "3" { ui.peer_order = std.num.parse_u64(k) ?? 1; ui.peer_cursor = 0 }
+            if k == "refresh" { ui.refresh = true }
+            return
+        }
     }
     if k == "escape" {
         if !ui.panel.is_empty() { ui.panel = "" }
@@ -204,6 +258,7 @@ priv fn keypress(mut ui: Screen, k: str, count: u64) {
         return
     }
     if ui.panel == "sections" && k.len() == 1 && SECTION_KEYS.contains(k) {
+        if ui.disabled.contains(k) { ui.note = "Disabled on the command line"; return }
         if ui.hidden.contains(k) { ui.hidden = ui.hidden.replace(k, "") } else { ui.hidden.push(k) }
         ui.offset = 0
         return
@@ -228,21 +283,39 @@ priv fn keypress(mut ui: Screen, k: str, count: u64) {
         ui.panel = "filter"
         ui.draft = ui.filter.clone()
     }
-    if k == "1" {
+    if k == "1" && !ui.skip.contains("percpu") {
         ui.cores = !ui.cores
         ui.offset = 0
     }
-    if k == "r" { ui.totals = !ui.totals }
+    if k == "r" || k == "U" { ui.totals = !ui.totals; ui.disk = 0 }
+    if k == "T" { ui.combined = !ui.combined; ui.disk = 0 }
+    if k == "6" { ui.mean_gpu = !ui.mean_gpu; ui.note = if ui.mean_gpu { "Mean graphics load" } else { "Individual graphics cards" } }
+    if k == "2" { ui.light = !ui.light; ui.section_end = 0 }
+    if k == "F" { ui.fahrenheit = !ui.fahrenheit }
+    if k == "H" { ui.ask = true }
+    if k == "refresh" { ui.refresh = true }
+    if k == "E" { ui.filter = ""; ui.rebuild = true }
+    if k == "K" {
+        if ui.remote.is_empty() {
+            ui.hide_kernel = !ui.hide_kernel
+            ui.rebuild = true
+            ui.note = if ui.hide_kernel { "Kernel threads hidden" } else { "Kernel threads shown" }
+        } else { ui.note = "Kernel flags are local only" }
+    }
     if k == "b" { ui.bits = !ui.bits }
-    if k == "d" { ui.disk = (ui.disk + 1) % 3 }
+    if k == "d" { ui.disk = (ui.disk + 1) % 3; ui.totals = false; ui.combined = false }
     if k == "f" { ui.free = !ui.free }
-    if k == "a" { ui.commands = !ui.commands }
-    if k == "g" {
+    if k == "a" { ui.commands = !ui.commands; ui.shift = 0 }
+    if k == "g" && !ui.skip.contains("programlist") {
+        ui.by_core = false
         ui.grouped = !ui.grouped
         ui.rebuild = true
     }
+    if k == "<" || (ui.commands && k == "left") { ui.shift = growth(8, ui.shift); ui.commands = true; return }
+    if k == ">" || (ui.commands && k == "right") { ui.shift += 8; ui.commands = true; return }
     if k == "left" || k == "[" { ui.offset = growth(1, ui.offset) }
     if k == "right" || k == "]" { ui.offset = std.num.min(ui.offset + 1, ui.section_end) }
+    let prior = ui.cursor
     if k == "up" { ui.cursor = growth(1, ui.cursor) }
     if k == "down" { ui.cursor += 1 }
     if k == "prev" { ui.cursor = growth(ui.page, ui.cursor) }
@@ -250,9 +323,16 @@ priv fn keypress(mut ui: Screen, k: str, count: u64) {
     if k == "home" { ui.cursor = 0 }
     if k == "end" { ui.cursor = count }
     ui.cursor = std.num.min(ui.cursor, growth(1, count))
-    if k == "enter" && count > 0 && !ui.hidden.contains("x") {
+    if ui.cursor != prior { ui.shift = 0 }
+    if k == "enter" && !ui.light && count > 0 && !ui.hidden.contains("x") {
         ui.panel = "details"
         ui.panel_offset = 0
+    }
+    if k.len() == 1 && "cmpnutioA".contains(k) {
+        ui.by_core = k == "o"
+        ui.automatic = k == "A"
+        if ui.by_core { ui.grouped = false }
+        ui.rebuild = true
     }
     let old = ui.order
     if k == "c" { ui.order = .Cpu }
@@ -264,4 +344,20 @@ priv fn keypress(mut ui: Screen, k: str, count: u64) {
     if k == "i" { ui.order = .Io }
     if old != ui.order { ui.rebuild = true }
     if ui.rebuild { ui.cursor = 0 }
+}
+priv fn initial_screen(s: Settings) -> Screen {
+    let ui = Screen {
+        top: s.top, order: s.order, remote: s.connect.clone(), skip: s.skip.clone()
+        light: s.light, fahrenheit: s.fahrenheit, cores: s.per_core, bits: s.bits
+        grouped: s.grouped, filter: s.filter.clone(), browse: s.browse
+    }
+    let mapping = ["cpu", "mem", "memswap", "load", "pressure", "network", "diskio", "connections", "sensors", "sensors", "sensors", "gpu", "raid", "smart", "fs", "containers", "folders", "ports", "amps", "alert", "system", "irq", "wifi", "processlist", "vms", "cloud", "npus", "video_engines", "public_ip", "exports", "peers", "insight"]
+    for i in 0..mapping.len() {
+        if s.skip.contains(mapping[i]) { ui.hidden.push(SECTION_KEYS[i..i + 1]) }
+    }
+    if s.skip.contains("percpu") { ui.cores = false }
+    if s.skip.contains("programlist") { ui.grouped = false }
+    if s.skip.contains("quicklook") && !ui.hidden.contains("e") { ui.hidden.push("e") }
+    ui.disabled = ui.hidden.clone()
+    ui
 }

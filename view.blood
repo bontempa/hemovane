@@ -205,6 +205,7 @@ priv fn draw_footer(mut p: Page, ui: Screen) {
     while p.rows + 1 < p.max_rows { end_line(mut p) }
     if ui.panel == "filter" { line(mut p, "filter / ${ui.draft}_", .Good) }
     else if !ui.note.is_empty() { line(mut p, ui.note, .Warn) }
+    else if ui.browse && ui.remote.is_empty() && ui.panel.is_empty() { line(mut p, "1 name 2 state 3 online Enter open q", .Quiet) }
     else if !ui.panel.is_empty() { line(mut p, "Esc close   up/down scroll", .Quiet) }
     else {
         put(mut p, if p.cols < 55 { "h help  v views  q quit" } else { "h help  v views  / find  q quit" }, .Quiet)
@@ -231,7 +232,9 @@ priv fn summary(mut p: Page, r: Report, ui: Screen) {
             if !first.is_empty() && p.used + 7 + first[0].len() <= p.cols { put(mut p, "load ${first[0]}  ", .Plain) }
         }
     }
-    line(mut p, fit_fields("up ${span(r.uptime)}  ${r.task_count} processes", growth(p.used, p.cols)), .Quiet)
+    let time = if ui.skip.contains("uptime") { "" } else { "up ${span(r.uptime)}" }
+    if !ui.skip.contains("processcount") { time.push("  ${r.task_count} processes") }
+    line(mut p, fit_fields(time, growth(p.used, p.cols)), .Quiet)
     if !ui.hidden.contains("a") && (!r.cores.is_empty() || r.cpu > 0 || r.kernel.parts.switches > 0) {
         let cpu = r.kernel.parts
         let note = if r.cores.is_empty() { "" } else { "${r.cores.len()} cores" }
@@ -258,7 +261,7 @@ priv fn summary(mut p: Page, r: Report, ui: Screen) {
         let used = growth(m.swap_free, m.swap_total)
         gauge(mut p, "swap", share(used, m.swap_total), "${size(used)} / ${size(m.swap_total)}  in ${size(r.kernel.swap_in)}/s out ${size(r.kernel.swap_out)}/s")
     }
-    if !ui.hidden.contains("t") {
+    if !ui.light && !ui.hidden.contains("t") {
         let shown: u64 = 0
         for a in r.alerts {
             if a.ended is .Some(_) { continue }
@@ -280,7 +283,7 @@ priv fn process_rows(mut p: Page, rows: Vec<Task>, mut ui: Screen) {
     let wide = p.cols >= 90
     let medium = p.cols >= 59
     let what = if ui.grouped { "count" } else { "pid" }
-    let sort = order_label(ui.order)
+    let sort = if ui.by_core { "core" } else if ui.automatic && !medium { "auto:${left(order_label(ui.order), 1)}" } else if ui.automatic { "auto:${order_label(ui.order)}" } else { order_label(ui.order) }
     put(mut p, " ${right(what, 7)}   cpu%     mem", .Title)
     if medium { put(mut p, "  user        thr s", .Title) }
     if wide { put(mut p, "      time   read/s  write/s", .Title) }
@@ -305,6 +308,14 @@ priv fn process_rows(mut p: Page, rows: Vec<Task>, mut ui: Screen) {
         if wide { put(mut p, "${right(cpu_duration(t.seconds), 10)}${right(maybe_size(t.read), 9)}${right(maybe_size(t.write), 9)}", .Quiet) }
         put(mut p, "  ", .Plain)
         let title = if ui.commands && !t.command.is_empty() { t.command.clone() } else { t.name.clone() }
+        if chosen && ui.commands && ui.shift > 0 {
+            let skip = std.num.min(ui.shift, growth(1, char_count(title)))
+            let rest = ""
+            let n: u64 = 0
+            for c in title.chars() { if n >= skip { rest.push(std.text.from_scalar(c)) }; n += 1 }
+            title = "…$rest"
+        }
+        if ui.by_core { title = "${t.core}: $title" }
         line(mut p, shorten(title, growth(p.used, p.cols)), if chosen { .Title } else { .Plain })
     }
 }
@@ -312,8 +323,11 @@ priv fn process_rows(mut p: Page, rows: Vec<Task>, mut ui: Screen) {
 priv fn draw(mut p: Page, r: Report, rows: Vec<Task>, mut ui: Screen) {
     if ui.panel != "" && ui.panel != "filter" {
         draw_panel(mut p, mut ui)
+    } else if ui.browse && ui.remote.is_empty() {
+        browse_page(mut p, r.extras.peers, mut ui)
     } else {
         summary(mut p, r, ui)
+        if ui.light { draw_footer(mut p, ui); return }
         draw_grid(mut p, r, mut ui)
         process_rows(mut p, rows, mut ui)
     }

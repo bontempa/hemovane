@@ -137,7 +137,7 @@ priv fn paint_cell(mut p: Page, s: Section, row: GridLine, width: u64) {
     let note = ""
     if row.first {
         put(mut p, left(s.title, 12), .Title)
-        note = more.clone()
+        note = if width < 54 && row.omitted > 0 { " +${row.omitted}" } else { more.clone() }
     } else if row.inline_title {
         put(mut p, "            ", .Plain)
     }
@@ -150,7 +150,8 @@ priv fn paint_cell(mut p: Page, s: Section, row: GridLine, width: u64) {
 priv fn screen_grid(r: Report, ui: Screen, width: u64, pinned: u64) -> Grid {
     let g = new_grid(ui, width)
     machine_tiles(mut g, r, ui)
-    hardware_tiles(mut g, r)
+    hardware_tiles(mut g, r, ui)
+    extra_tiles(mut g, r.extras, ui)
     check_tiles(mut g, r, ui, pinned)
     g
 }

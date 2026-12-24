@@ -1,0 +1,25 @@
+namespace hemovane
+
+test "device names can contain dots and a disappeared device is null" {
+    let r = view_fixture()
+    r.network[0].name = "eth0.12"
+    let src = line_source(r, 10)
+    assert selected_value(src, "network.eth0.12.in", false)? == "300"
+    assert selected_value(src, "network.gone.in", false)? == "null"
+    assert (try selected_value(src, "cpu.clockswrong", false)).is_err()
+    let s = Settings { lines_json: "cpu.user,memory.used,network.eth0.12.out,load" }
+    let text = line_output(s, src, true)?
+    let root = std.json.Cursor.new(text)
+    assert root.field("cpu.user")?.as_f64()? == 1.0
+    assert root.field("memory.used")?.as_u64()? == 724
+    assert root.field("network.eth0.12.out")?.as_u64()? == 400
+    assert root.field("load")?.field("min1")?.as_f64()? == 1.0
+}
+
+test "CSV headers appear once and values with quotes are escaped" {
+    let s = Settings { lines_csv: "host,cpu.user" }
+    let src = line_source(view_fixture(), 10)
+    src.host = "a,\"b"
+    assert line_output(s, src, true)?.starts_with("host,cpu.user\n\"a,\"\"b\",")
+    assert !line_output(s, src, false)?.contains("cpu.user")
+}

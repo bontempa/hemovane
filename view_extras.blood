@@ -1,0 +1,106 @@
+namespace hemovane
+
+priv fn temp_number(milli: u64, ui: Screen) -> str {
+    if ui.fahrenheit { return tenths(milli / 500 * 9 + (milli % 500 * 9 + 250) / 500 + 320) }
+    tenths(milli / 100)
+}
+
+priv fn degrees(milli: u64, ui: Screen) -> str {
+    let unit = if ui.fahrenheit { "F" } else { "C" }
+    "${temp_number(milli, ui)}°$unit"
+}
+
+priv fn optional_percent(v: Option<u64>) -> str {
+    if v is .Some(n) { return "${tenths(n)}%" }
+    "-"
+}
+
+priv fn extra_tiles(mut g: Grid, x: Extras, ui: Screen) {
+    let width: u64 = if g.width >= 60 { 16 } else { 9 }
+    if x.vms is .Some(rows) {
+        for v in rows {
+            let label = left(shorten(v.name, width), width)
+            tile(mut g, "y", "$label  ${left(shorten(v.status, 9), 9)}  ${right(optional_percent(v.cpu), 6)}  ${right(maybe_size(v.memory), 7)}  ${v.engine}", .Plain)
+        }
+    }
+    if x.cloud is .Some(c) { tile(mut g, "z", "${c.provider}  ${c.kind}  ${c.zone}  ${c.name}", .Plain) }
+    for n in x.npus {
+        let label = left(shorten(n.name, width), width)
+        let text = "$label  ${right(optional_percent(n.busy), 6)}  ${right(maybe_size(n.memory_used), 7)}"
+        if n.milli is .Some(t) { text.push("  ${degrees(t, ui)}") }
+        if n.mhz is .Some(mhz) { text.push("  $mhz MHz") }
+        tile(mut g, "A", text, .Plain)
+    }
+    for v in x.video {
+        let label = left(shorten(v.name, width), width)
+        let text = "$label  ${left(shorten(v.kind, 8), 8)}  ${right(optional_percent(v.busy), 6)}"
+        if v.sessions is .Some(n) { text.push("  $n sessions") }
+        tile(mut g, "B", text, .Plain)
+    }
+    if x.public_ip is .Some(ip) { tile(mut g, "C", "${ip.address}  ${ip.place}", .Plain) }
+    for e in x.outlets {
+        let label = left(shorten(e.name, width), width)
+        tile(mut g, "D", "$label  ${left(e.state, 9)}  ${right("${e.sent}", 6)} sent  ${e.kind}  ${e.error}", if e.state == "failed" { .Warn } else { .Plain })
+    }
+    for peer in x.peers { tile(mut g, "E", peer_line(peer, width), if peer.state == "offline" { .Warn } else { .Plain }) }
+    if x.insight is .Some(info) {
+        let tone = if info.status == "critical" { Tone.Hot } else if info.state == "failed" || info.status == "degraded" { Tone.Warn } else { Tone.Plain }
+        tile(mut g, "F", "${info.state}  ${info.status}  ${info.model}", tone)
+        let chunk = ""
+        let n: u64 = 0
+        for c in "${info.text}${info.error}".chars() {
+            if c == 10 || n >= std.num.max(8, growth(13, g.width)) {
+                if n > 0 { tile(mut g, "F", chunk, tone) }
+                chunk = ""
+                n = 0
+            }
+            if c != 10 { chunk.push(std.text.from_scalar(c)); n += 1 }
+        }
+        if n > 0 { tile(mut g, "F", chunk, tone) }
+    }
+}
+
+priv fn peer_line(peer: Peer, width: u64) -> str {
+    let name = left(shorten(peer.name, width), width)
+    "$name  ${left(peer.state, 7)}  ${right(optional_percent(peer.cpu), 6)}  ${right(optional_percent(peer.memory), 6)}  ${right("${peer.alerts}", 3)}"
+}
+
+priv fn peer_rank(state: str) -> u64 {
+    if state == "online" { return 3 }
+    if state == "locked" { return 2 }
+    if state == "offline" { return 1 }
+    0
+}
+
+priv fn ordered_peers(list: Vec<Peer>, order: u64) -> Vec<Peer> {
+    let rows = list.clone()
+    rows.sort_by { a, b =>
+        let by = if order == 3 { peer_rank(b.state).cmp(peer_rank(a.state)) } else { peer_rank(a.state).cmp(peer_rank(b.state)) }
+        if order == 1 || by is .Equal { a.name.cmp(b.name) } else { by }
+    }
+    rows
+}
+
+priv fn browse_page(mut p: Page, peers: Vec<Peer>, mut ui: Screen) {
+    let rows = ordered_peers(peers, ui.peer_order)
+    let order = if ui.peer_order == 1 { "name" } else if ui.peer_order == 2 { "state" } else { "online first" }
+    line(mut p, "hemovane  /  machines  [$order]", .Title)
+    let width = std.num.min(30, growth(32, p.cols))
+    line(mut p, "  ${left("name", width)}  state       cpu     mem    !", .Quiet)
+    if rows.is_empty() { line(mut p, "No peers yet. Check [peers] or [peer].", .Warn) }
+    ui.peer_cursor = std.num.min(ui.peer_cursor, growth(1, rows.len()))
+    let room = if p.live { std.num.max(1, growth(3, p.max_rows)) } else { rows.len() + 1 }
+    let start = ui.peer_cursor / room * room
+    for i in start..std.num.min(rows.len(), start + room) {
+        let selected = ui.peer_cursor == i && p.live
+        let mark = if selected { "> " } else { "  " }
+        line(mut p, "$mark${peer_line(rows[i], width)}", if selected { .Title } else { .Plain })
+    }
+}
+
+priv fn chosen_peer(ui: Screen, peers: Vec<Peer>) -> Option<Peer> {
+    if ui.peer_cursor >= peers.len() { return .None }
+    let rows = ordered_peers(peers, ui.peer_order)
+    if rows[ui.peer_cursor].address.is_empty() { return .None }
+    .Some(rows[ui.peer_cursor].clone())
+}

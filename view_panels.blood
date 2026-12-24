@@ -4,7 +4,7 @@ priv fn help_lines(ui: Screen) -> Vec<str> {
     let lines: Vec<str> = [
         "c cpu   m memory   p pid   n name"
         "u user  t CPU time  i disk I/O"
-        "arrows / PgUp PgDn / Home End  select"
+        "Up Down PgUp PgDn Home End  select"
         "Enter details   / filter (* wildcard)"
         "Ctrl-U clear filter input   g group"
         "v sections   [ ] scroll device rows"
@@ -16,16 +16,28 @@ priv fn help_lines(ui: Screen) -> Vec<str> {
         lines.push("k TERM (confirm), again for KILL")
         lines.push("+ raise priority   - lower priority")
     }
+    lines.push("A automatic sort   o sort by core")
+    lines.push("K kernel threads (local)   E clear")
+    lines.push("2 top only   6 mean GPU   F °C/°F")
+    lines.push("T combine in/out   U totals (or r)")
+    lines.push("Left Right scroll views or command")
+    lines.push("< > scroll command   F4 filter")
+    lines.push("H health report   Ctrl-R/F5 refresh")
+    lines.push("h help   Esc back/clear   Ctrl-C quit")
+    lines.push("Panels: Up/Down scroll, Esc close")
+    lines.push("Filter: Backspace edit, Enter apply")
+    lines.push("Browse: 1 name  2 state  3 online")
+    lines.push("Up/Down pick, Enter open, q return")
     lines
 }
 
 priv fn section_lines(ui: Screen) -> Vec<str> {
-    let names = ["cpu", "memory", "swap", "load", "pressure", "network", "disks", "sockets", "temperature", "fans", "battery", "graphics", "raid", "drives", "storage", "containers", "folders", "probes", "watches", "alerts", "machine", "interrupts", "wireless", "processes"]
+    let names = ["cpu", "memory", "swap", "load", "pressure", "network", "disks", "sockets", "temperature", "fans", "battery", "graphics", "raid", "drives", "storage", "containers", "folders", "probes", "watches", "alerts", "machine", "interrupts", "wireless", "processes", "VMs", "cloud", "neural", "video", "public IP", "exports", "peers", "health"]
     let lines: Vec<str> = []
-    for i in 0..12 {
+    for i in 0..16 {
         let row = ""
         for j in 0..2 {
-            let at = i + 12 * j
+            let at = i + 16 * j
             let key = SECTION_KEYS[at..at + 1].clone()
             let mark = if ui.hidden.contains(key) { "-" } else { "+" }
             row.push("$key $mark ${left(names[at], 14)}")
