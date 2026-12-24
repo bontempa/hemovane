@@ -1,62 +1,491 @@
-/// The browser page: one self-contained document that polls `/api/report`.
+/// Read-only dashboard. API data is always text, never markup.
 namespace hemovane
 
 const PAGE: str = r##"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>hemovane</title><style>
-:root{color-scheme:light dark;--bg:#f6f3ee;--ink:#23201c;--dim:#6d665d;--line:#ddd6cb;--card:#fffdf9;--ok:#2f7d6b;--warn:#a86400;--hot:#b8322a}
-@media(prefers-color-scheme:dark){:root{--bg:#171513;--ink:#efe9df;--dim:#a49b8e;--line:#35302a;--card:#1f1c19;--ok:#62c2aa;--warn:#e5a443;--hot:#f0776c}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
-main{max-width:1180px;margin:auto;padding:24px 16px 48px}header{display:flex;flex-wrap:wrap;gap:4px 18px;align-items:baseline;margin-bottom:18px}
-h1{font-size:24px;margin:0}h2{font-size:15px;margin:0 0 10px}.dim{color:var(--dim)}#state{margin-left:auto}
-.top,.two{display:grid;gap:14px;margin-bottom:14px}.top{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}.two{grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))}
-section{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:14px;min-width:0;overflow-x:auto}
-.big{font-size:32px;font-variant-numeric:tabular-nums}svg{display:block;width:100%;height:44px}polyline{fill:none;stroke:var(--ok);stroke-width:2;vector-effect:non-scaling-stroke}
-table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th{font-weight:500;color:var(--dim);text-align:left}td,th{padding:4px 10px 4px 0;border-top:1px solid var(--line)}thead th{border-top:0}
-.n{text-align:right;white-space:nowrap}.warn{color:var(--warn)}.hot{color:var(--hot);font-weight:600}.name{overflow-wrap:anywhere}
-button{font:inherit;color:inherit;background:none;border:0;padding:6px 0;cursor:pointer}button[aria-pressed=true]{text-decoration:underline;color:var(--ink)}button:focus-visible{outline:2px solid var(--ok)}
-</style></head><body><main>
-<header><h1>hemovane</h1><span id="host"></span><span id="up" class="dim"></span><span id="state" class="dim" role="status">connecting</span></header>
-<div class="top" id="top"></div>
-<div class="two"><section><h2>Containers</h2><table id="containers"></table></section>
-<section><h2>Processes</h2><table id="processes"></table></section></div>
-<div class="two"><section><h2>Storage</h2><table id="storage"></table></section>
-<section><h2>Network</h2><table id="network"></table></section>
-<section><h2>Disk activity</h2><table id="disks"></table></section>
-<section><h2>Temperatures</h2><table id="sensors"></table></section></div>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#f6f3ee" media="(prefers-color-scheme:light)">
+<meta name="theme-color" content="#171513" media="(prefers-color-scheme:dark)">
+<title>hemovane</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f3ee;--ink:#28251f;--dim:#686159;--line:#ded8ce;--card:#fffdf9;--ok:#176d5d;--wash:#e6f2eb;--warn:#905000;--hot:#af3427;--alt:#a74a26}
+@media(prefers-color-scheme:dark){:root{--bg:#171513;--ink:#efe9df;--dim:#bbb1a4;--line:#403932;--card:#211e1a;--ok:#73cbb5;--wash:#253b35;--warn:#efb765;--hot:#ff9384;--alt:#f5a47b}}
+*{box-sizing:border-box;min-width:0;scroll-margin-top:12px}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+main{max-width:1320px;margin:auto;padding:24px clamp(12px,3vw,40px) 60px}
+h1,h2,h3,p{margin:0;text-wrap:pretty}h1{font-size:23px;letter-spacing:-.8px}h2{font-size:17px}h3{font-size:15px}
+.row,header,label,.brand,.facts,.controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px}
+.brand{gap:8px;color:var(--ok)}.brand svg{width:32px;height:32px}#host{font-size:19px;font-weight:600}
+.controls{gap:6px}.push{margin-left:auto}.dim,#identity,.facts,small,.times,.axis{color:var(--dim);font-size:13px}
+#identity{margin:6px 0 16px}.fine,.live{color:var(--ok)}.live:before{content:'● ';font-size:12px}.careful,.warning{color:var(--warn)}.critical{color:var(--hot)}
+button,input,select{background:var(--card);border:1px solid var(--line);border-radius:7px;color:inherit;font:inherit;max-width:100%;padding:7px 11px;min-height:36px}
+button,select,label,a,input{touch-action:manipulation;cursor:pointer;-webkit-tap-highlight-color:transparent}
+button,select{font-weight:550;font-size:13px}input[type=search]{cursor:text;font-size:16px;width:18em}input[type=checkbox]{accent-color:var(--ok);width:18px;margin:0}label{gap:7px}
+button:hover:enabled,select:hover,a:hover,tbody tr:hover{background:var(--wash)}button:disabled{opacity:.55;cursor:default}
+button[aria-pressed=true]{background:var(--wash);color:var(--ok);border-color:currentColor}
+:focus-visible{outline:3px solid var(--ok);outline-offset:2px}a{color:var(--ok)}.skip{position:absolute;top:-100px}.skip:focus{top:0;background:var(--card);z-index:4}
+section,.tile,.plot,.notice,#breakdown{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px}
+section,.notice,#overview:not(:empty),#history:not([hidden]),#breakdown:not([hidden]){margin-bottom:14px}
+.notice{border-left:4px solid currentColor;padding:10px 14px}.notice .row{gap:4px 12px}.notice p{color:var(--ink)}.notice+.notice{margin-top:-6px}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr))}
+#overview{grid-template-columns:repeat(auto-fit,minmax(min(100%,225px),1fr))}
+.tile{display:flex;flex-direction:column;gap:5px}.tile h2{font-size:14px}.big{font-size:32px;line-height:1.23;letter-spacing:-1px;font-weight:550}
+.track{height:6px;border-radius:6px;background:var(--line);margin:5px 0;overflow:hidden}.track i{display:block;height:100%;background:var(--ok);border-radius:inherit}
+.facts{gap:5px 18px}.facts b{font-weight:550;color:var(--ink)}.tile .facts{gap:2px 12px}.tile .facts span{display:inline-block}
+#breakdown{padding:0 16px}summary{padding:11px 0;font-weight:550;cursor:pointer;color:var(--ok)}#parts{padding:4px 0 16px}#parts h3{margin-bottom:7px}#parts{column-gap:26px}
+#parts .facts{display:grid;gap:5px 24px;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr))}#parts .facts span{display:flex;justify-content:space-between;gap:4px}
+.cores{display:grid;gap:5px 24px;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));max-height:270px;overflow:auto}.core{display:grid;gap:7px;align-items:center;grid-template-columns:auto 1fr 4em;text-align:right;font-size:13px}
+#charts{margin-top:10px;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr))}
+.plot{padding:13px 16px}.plot small{margin-left:auto}.plot .row{gap:4px 10px}.legend{font-size:13px;min-height:22px;margin-top:3px;color:var(--ok);font-weight:550}.legend span+span{color:var(--alt)}
+.graph{position:relative;margin:14px 4px 0 54px;height:94px;touch-action:pan-y;cursor:crosshair;user-select:none}
+.plot.flow .graph,.plot.flow .times{margin-left:78px}.graph svg{width:100%;height:100%;overflow:visible}.axis{position:absolute;right:calc(100% + 8px);transform:translateY(-50%);white-space:nowrap;font-size:12px}
+.times{display:flex;justify-content:space-between;margin:8px 0 0 54px;font-size:12px}.cursor{position:absolute;top:0;bottom:0;border-left:1px solid var(--ink);pointer-events:none}
+.tablebox{overflow:auto;max-height: min(65vh,660px);margin:9px -4px 0;padding:0 4px 4px;scroll-padding-top:52px}
+table{width:100%;border-spacing:0;font-size:13px}th,td{padding:9px 10px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--line)}tr:last-child td{border:0}
+th{position:sticky;top:0;color:var(--dim);background:var(--card);font-weight:550;z-index:1}th:first-child,td:first-child,.left{text-align:left}td.left,td:first-child{white-space:normal;min-width:8em;max-width:24em;unicode-bidi:plaintext}
+th:first-child,td:first-child{padding-left:3px}th:last-child,td:last-child{padding-right:3px}td:first-child{font-weight:550}
+.tablebox:not(.counts) :is(th,td):first-child{position:sticky;left:0;background:var(--card);max-width:min(33vw,20em);z-index:1}
+.tablebox:not(.counts) th:first-child{z-index:2}.tablebox:not(.counts) tr:hover td:first-child{background:var(--wash)}
+.tablebox:not(.counts) :is(th,td):first-child:after{content:'';position:absolute;right:0;top:0;bottom:0;border-right:1px solid var(--line)}
+#identity{max-height:5.8em;overflow:auto}#error:not(:empty){margin-bottom:14px}#past h2{margin-bottom:10px}
+#processes th{padding:5px 3px}#processes td{padding:5px 9px}th button,td button{border:0;padding:4px 6px;color:inherit;background:none}td button{text-align:left;color:var(--ok);overflow-wrap:anywhere;text-decoration:underline;text-underline-offset:3px}
+[aria-sort] button{color:var(--ok);background:var(--wash)}#processes .row+.row,#counts,.foot,#detail,#historyError{margin-top:10px}
+#detail{background:var(--bg);padding:12px;border-radius:6px}#detail p{margin-top:6px;white-space:pre-wrap;unicode-bidi:plaintext}.foot{font-size:13px}.foot button+button{margin-left:5px}
+#sources:not(:empty),#privacy:not([hidden]){margin:12px 0}footer{margin-top:20px}
+@media(max-width:980px){#overview{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:620px){main{padding-top:12px}header{gap:6px 10px}.brand svg{width:25px}h1{font-size:19px}#host{font-size:16px}header .controls{width:100%}#state{margin-right:auto;font-size:13px}#identity{font-size:12px;margin:8px 0 12px}.notice .push{margin-left:0}.grid{gap:8px}.tile,section,.plot{padding:11px}.tile{gap:3px}.big{font-size:26px}.tile .facts,.tile .dim{font-size:12px}.tile .facts{gap:3px 8px}#overview{margin-bottom:8px}#breakdown{padding:0 11px}summary{font-size:13px}button,select{padding:7px 9px;min-height:39px}.tablebox{margin-inline:-6px}th,td,#processes td{padding-inline:6px}td:first-child{min-width:7em}input[type=search]{width:100%}.row{gap:6px 10px}.foot .push{margin-left:0}}
+</style></head>
+<body><a href="#overview" class="skip">Skip to readings</a><main>
+<header><div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="currentColor"/><path d="M4 17h6l3-10 5 18 3-10 2 2h5" fill="none" stroke="var(--card)" stroke-width="2.3" stroke-linejoin="round"/></svg><h1 translate="no">hemovane</h1></div>
+<span id="host" translate="no"></span><span id="up" class="dim"></span>
+<div class="controls push"><span id="state" role="status">Connecting…</span><button id="pause">Pause</button><select aria-label="Jump to section" id="jump"><option value="">Jump to…</option></select></div></header>
+<p id="identity" translate="no"></p><noscript>Enable JavaScript to view readings.</noscript>
+<div id="error" role="alert" class="critical"></div><div id="open" aria-live="polite"></div>
+<div id="overview" class="grid" tabindex="-1"></div>
+<details id="breakdown" hidden><summary>CPU cores and resource details</summary><div id="parts" class="grid"></div></details>
+<div id="history" hidden><div class="row"><h2>History</h2><div class="controls push"><button id="hour">Last hour</button><button id="day">Last day</button></div></div>
+<p id="historyError" role="status" class="dim"></p><div id="charts" class="grid"></div></div>
+<p id="privacy" hidden class="dim">Command lines are hidden because no password is set.</p>
+<div id="containers"></div>
+<section id="processes" hidden><div class="row"><h2>Processes</h2><div id="counts" class="facts"></div></div>
+<div class="row"><input type="search" name="filter" id="filter" aria-label="Filter processes" placeholder="Filter by name, user or PID…" spellcheck="false" autocomplete="off"><label><input type="checkbox" id="group" name="group">Group by program</label></div>
+<div id="detail" hidden><div class="row"><h3 id="selected"></h3><button id="close" class="push">Close details</button></div><div id="fields" class="facts"></div><p id="command"></p></div>
+<div class="tablebox"><table aria-label="Processes"><thead><tr id="columns"></tr></thead><tbody id="rows"></tbody></table></div>
+<div class="row foot"><span id="range" role="status"></span><div class="push"><button id="prev">Previous</button><button id="next">Next</button></div></div></section>
+<div id="data"></div><p id="sources" class="dim"></p><div id="past"></div><footer><a href="#">Back to top ↑</a></footer>
 </main><script>
-"use strict";
-const $=id=>document.getElementById(id),past={};let order="cpu_percent",last=null;
-const size=b=>{let i=0;while(b>=1024&&i<5){b/=1024;i++}return (i?b.toFixed(1):Math.round(b))+" "+["B","KB","MB","GB","TB","PB"][i]};
-const span=s=>{const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?d+"d "+h+"h":h?h+"h "+m+"m":m+"m"};
-const tone=p=>p>=90?"hot":p>=70?"warn":"";
-const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e};
-function table(id,heads,rows,none){const t=$(id);const hb=el("thead"),hr=el("tr"),b=el("tbody");
- heads.forEach(h=>hr.append(el("th",h[0],h[1])));hb.append(hr);
- rows.forEach(r=>{const tr=el("tr");r.forEach((c,i)=>tr.append(el("td",c[0],[heads[i][1],c[1]].filter(Boolean).join(" "))));b.append(tr)});
- t.replaceChildren(hb,b);if(!rows.length)t.replaceChildren(el("caption",none,"dim"))}
-function tile(id,label,value,pct,note){let s=$("t-"+id);if(!s){s=el("section");s.id="t-"+id;s.append(el("h2",label),el("div","","big"),el("div","","dim"));
-  const g=document.createElementNS("http://www.w3.org/2000/svg","svg");g.setAttribute("viewBox","0 0 119 40");g.setAttribute("preserveAspectRatio","none");g.setAttribute("aria-hidden","true");
-  g.append(document.createElementNS("http://www.w3.org/2000/svg","polyline"));s.append(g);$("top").append(s)}
- s.children[1].textContent=value;s.children[1].className="big "+tone(pct);s.children[2].textContent=note;
- const p=past[id]=(past[id]||[]).concat(pct).slice(-120);s.querySelector("polyline").setAttribute("points",p.map((v,i)=>(120-p.length+i)+","+(39-v*.38)).join(" "))}
-function processes(){const rows=[...last.processes].sort((a,b)=>b[order]-a[order]).slice(0,20);
- table("processes",[["Name","name"],["PID","n"],["",  "n"],["","n"]],rows.map(p=>[[p.name],[p.pid,"dim"],[p.cpu_percent.toFixed(1)+"%",tone(p.cpu_percent)],[size(p.memory)]]),"No processes");
- const th=$("processes").querySelectorAll("th");[["cpu_percent","CPU",2],["memory","Memory",3]].forEach(([k,l,i])=>{const b=el("button",l);b.setAttribute("aria-pressed",order===k);b.onclick=()=>{order=k;processes();$("processes").querySelectorAll("button")[i-2].focus()};if(th[i])th[i].append(b)})}
-function show(r){$("host").textContent=r.host;$("up").textContent="up "+span(r.uptime_seconds)+", load "+r.load;
- const m=r.memory,used=m.total-m.available,mp=m.total?used/m.total*100:0;
- tile("cpu","CPU",r.cpu_percent.toFixed(1)+"%",r.cpu_percent,r.core_percent.map(c=>Math.round(c)+"%").join("  "));
- tile("mem","Memory",mp.toFixed(1)+"%",mp,size(used)+" of "+size(m.total));
- if(m.swap_total){const su=m.swap_total-m.swap_free,sp=su/m.swap_total*100;tile("swap","Swap",sp.toFixed(1)+"%",sp,size(su)+" of "+size(m.swap_total))}
- if(r.containers)table("containers",[["Name","name"],["Status",""],["CPU","n"],["Memory","n"],["Up","n"]],r.containers.map(c=>[[c.name],[c.status,c.status==="unhealthy"?"hot":"dim"],[c.cpu_percent.toFixed(1)+"%",tone(c.cpu_percent)],[size(c.memory)],[span(c.age_seconds),"dim"]]),"No running containers");
- else table("containers",[],[],"Docker could not be reached");
- table("storage",[["Mount","name"],["Used","n"],["Free","n"],["Size","n"]],r.filesystems.filter(f=>!f.repeat).map(f=>{const a=f.used+f.available,p=a?f.used/a*100:0;return[[f.path],[p.toFixed(1)+"%",tone(p)],[size(f.available)],[size(f.total),"dim"]]}),"No disks");
- const flow=(id,list,a,b,la,lb,none)=>table(id,[["Name","name"],[la,"n"],[lb,"n"]],list.filter(x=>x[a]+x[b]>0).sort((x,y)=>y[a]+y[b]-x[a]-x[b]).slice(0,8).map(x=>[[x.name],[size(x[a])+"/s"],[size(x[b])+"/s"]]),none);
- flow("network",r.network,"in","out","In","Out","No traffic");flow("disks",r.disks,"read","write","Read","Write","No disk activity");
- table("sensors",[["Sensor","name"],["","n"]],r.sensors.map(s=>[[s.name],[s.celsius.toFixed(0)+" °C",s.celsius>=90?"hot":s.celsius>=75?"warn":""]]),"No sensors");
- processes()}
-async function tick(){let wait=5000;try{const c=new AbortController(),t=setTimeout(()=>c.abort(),4000);const q=await fetch("/api/report",{signal:c.signal,cache:"no-store"});clearTimeout(t);if(!q.ok)throw 0;last=await q.json();wait=last.interval_seconds*1000;show(last);$("state").textContent="live";$("state").className="dim"}
- catch(e){$("state").textContent="no answer, retrying";$("state").className="hot"}setTimeout(tick,wait)}
-tick();
+'use strict';
+const $=id=>document.getElementById(id), known=v=>v!=null && v!=='', dash='—';
+function node(tag,text,cls){
+ const n=document.createElement(tag);
+ if(known(text))n.textContent=text;
+ if(cls)n.className=cls;
+ return n;
+}
+function text(n,v){if(n.textContent!==String(v))n.textContent=v}
+const fmt=new Intl.NumberFormat(undefined,{maximumFractionDigits:2}), decimal=new Intl.NumberFormat(undefined,{minimumFractionDigits:1,maximumFractionDigits:1});
+const stampSeconds=new Intl.DateTimeFormat(undefined,{hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+const clock=new Intl.DateTimeFormat(undefined,{hour:'2-digit',minute:'2-digit',hourCycle:'h23'}),
+ stamp=new Intl.DateTimeFormat(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+const when=t=>known(t)?stamp.format(t*1000):dash;
+const num=n=>known(n)?fmt.format(n):dash;
+const unit=u=>n=>known(n)?num(n)+' '+u:dash;
+const pct=n=>known(n)?decimal.format(n)+'%':dash;
+const temp=unit('°C'), per=unit('/s');
+function size(n){
+ if(!known(n))return dash;
+ let i=0;while(n>=1024&&i<6){n/=1024;i++}
+ return (i?decimal.format(n):num(n))+' '+['B','KiB','MiB','GiB','TiB','PiB','EiB'][i];
+}
+const rate=n=>known(n)?size(n)+'/s':dash;
+function age(s){
+ if(!known(s))return dash;
+ const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);
+ return d?d+'d '+h+'h':h?h+'h '+m+'m':m?m+'m '+s%60+'s':s+'s';
+}
+function facts(target,entries){
+ const spans=[];
+ for(const [label,value] of entries)if(known(value)&&value!==dash){
+  const n=node('span',label+' ');n.append(node('b',value));spans.push(n);
+ }
+ target.replaceChildren(...spans);target.hidden=!spans.length;
+}
+const fields=(obj,labels,format)=>Object.entries(labels).map(([key,label])=>[label,format(obj?.[key])]);
+function bar(n){
+ const b=node('div',null,'track'),f=node('i');f.style.width=Math.min(100,Math.max(0,n))+'%';b.append(f);b.setAttribute('aria-hidden','true');return b;
+}
+let config={};
+try{config=JSON.parse(localStorage.getItem('hemovane.view'))||{}}catch{}
+let span=config.span==='day'?'day':'hour', report={}, page=0, selection=null;
+$('breakdown').open=config.details===true;
+$('group').checked=config.group===true;
+$('filter').value=typeof config.filter==='string'?config.filter:'';
+function save(){
+ try{localStorage.setItem('hemovane.view',JSON.stringify({span,details:$('breakdown').open,group:$('group').checked,filter:$('filter').value,order,direction}))}catch{}
+}
+$('breakdown').ontoggle=save;
+function overview(r){
+ const m=r.memory||{},c=r.cpu_parts||{},cores=r.core_percent||[],p=r.pressure||{},machine=r.machine||{};
+ text($('host'),machine.host||r.host||'');text($('up'),known(r.uptime_seconds)?'Up '+age(r.uptime_seconds):'');
+ text($('identity'),[machine.os,machine.kernel,machine.arch,machine.cpu_name||r.cpu_name,...(machine.addresses||[])].filter(Boolean).join('  ·  '));
+ const tiles=[],parts=[],coreScroll=$('parts').querySelector('.cores')?.scrollTop;
+ function tile(title,value,percent,entries){
+  const t=node('div',null,'tile'),notes=node('div',null,'facts');facts(notes,entries);
+  if(value===dash&&notes.hidden)return;
+  t.append(node('h2',title));if(value!==dash)t.append(node('div',value,'big'));
+  if(known(percent))t.append(bar(percent));t.append(notes);tiles.push(t);
+ }
+ function part(title,entries){
+  const a=node('div'),d=node('div',null,'facts');facts(d,entries);if(d.hidden)return;
+  a.append(node('h3',title),d);parts.push(a);
+ }
+ tile('CPU',pct(r.cpu_percent),r.cpu_percent,[['User',pct(c.user_percent)],['System',pct(c.system_percent)],['I/O wait',pct(c.iowait_percent)]]);
+ function capacity(title,total,free,extra){
+  const used=known(total)&&known(free)?total-free:null,percent=total&&known(used)?100*used/total:null;
+  tile(title,pct(percent),percent,[[known(used)?size(used)+' of':'Total',size(total)],...extra]);
+ }
+ capacity('Memory',m.total,m.available,[['Available',size(m.available)]]);
+ if(m.swap_total||m.swap_in||m.swap_out)capacity('Swap',m.swap_total,m.swap_free,[['In',rate(m.swap_in)],['Out',rate(m.swap_out)]]);
+ const load=String(r.load??'').trim().split(/\s+/),pressure=fields(p,{cpu_percent:'CPU',memory_percent:'Memory',io_percent:'I/O'},pct);
+ if(load[0])tile('Load average · 1 min',load[0],null,[['5 min',load[1]],['15 min',load[2]],['Cores',cores.length||null]]);
+ if(cores.some(known)){
+  const a=node('div'),list=node('div',null,'cores');a.append(node('h3','CPU cores'),list);
+  cores.forEach((n,i)=>{const d=node('div',null,'core');d.append(node('span','#'+i,'dim'),known(n)?bar(n):node('span'),node('span',pct(n)));list.append(d)});parts.push(a);
+ }
+ part('CPU time',[...fields(c,{user_percent:'User',system_percent:'System',nice_percent:'Nice',iowait_percent:'I/O wait',irq_percent:'Interrupt time',steal_percent:'Steal',guest_percent:'Guest'},pct),...fields(c,{switches:'Switches',interrupts:'Interrupts',soft_interrupts:'Soft interrupts'},per)]);
+ part('Memory',fields(m,{available:'Available',free:'Free',buffers:'Buffers',cached:'Cached',active:'Active',inactive:'Inactive',shared:'Shared',slab:'Slab',swap_free:'Swap free'},size));
+ part('Pressure · time waiting over 10 s',pressure);
+ $('overview').replaceChildren(...tiles);$('parts').replaceChildren(...parts);
+ if(coreScroll&&cores.some(known))$('parts').querySelector('.cores').scrollTop=coreScroll;
+ $('breakdown').hidden=!parts.length;
+ text($('breakdown').querySelector('summary'),[cores.some(known)?'CPU cores':'',Object.values(c).some(known)?'CPU time':'',Object.values(m).some(known)?'Memory':'',Object.values(p).some(known)?'Pressure':''].filter(Boolean).join('  ·  '));
+}
+
+// Keep each chart's focus and inspected time while the history window advances.
+const plots=[
+ ['CPU',[['cpu_percent','']],pct],['Memory',[['memory_percent','Used'],['swap_percent','Swap']],pct],
+ ['Load average',[['load','1 min']],num],['Network',[['network_in','In'],['network_out','Out']],rate],
+ ['Disk activity',[['disk_read','Read'],['disk_write','Write']],rate],['Temperature',[['celsius','']],temp]
+];
+function svg(tag,attrs){
+ const n=document.createElementNS('http://www.w3.org/2000/svg',tag);
+ for(const [key,v] of Object.entries(attrs))n.setAttribute(key,v);
+ return n;
+}
+function makePlot([title,series,format]){
+ const box=node('div',null,'plot'),head=node('div',null,'row'),time=node('small'),legend=node('div',null,'row legend'),
+ graph=node('div',null,'graph'),times=node('div',null,'times'),cursor=node('div',null,'cursor');
+ if(format===rate)box.classList.add('flow');
+ box.hidden=true;head.append(node('h3',title),time);box.append(head,legend,graph,times);$('charts').append(box);
+ graph.tabIndex=0;graph.setAttribute('role','slider');graph.setAttribute('aria-label',title+' history, use arrow keys for readings');graph.setAttribute('aria-valuemin',0);
+ let data=[],lines=[],from,to,index,inspected=null,period;
+ const x=t=>100*(t-from)/(to-from);
+ function nearest(t){
+  let l=0,r=data.length-1;
+  while(l<r){const mid=(l+r)>>1;if(data[mid].at<t)l=mid+1;else r=mid}
+  return l&&t-data[l-1].at<data[l].at-t?l-1:l;
+ }
+ function display(i,pin=true){
+  if(!data.length)return;
+  index=Math.min(data.length-1,Math.max(0,i));const point=data[index];
+  inspected=pin?point.at:null;cursor.hidden=!pin;cursor.style.left=x(point.at)+'%';
+  text(time,pin?when(point.at):'');
+  const labels=lines.map(([key,name])=>(name?name+' ':'')+format(point[key]));
+  legend.replaceChildren(...labels.map((l,j)=>node('span',(lines.length>1?(j?'┄ ':'━ '):'')+l)));
+  graph.setAttribute('aria-valuenow',index);graph.setAttribute('aria-valuetext',when(point.at)+', '+labels.join(', '));
+ }
+ function inspect(e){
+  const rect=graph.getBoundingClientRect();display(nearest(from+(e.clientX-rect.left)/rect.width*(to-from)));
+ }
+ graph.onpointermove=inspect;graph.onpointerdown=inspect;
+ graph.onpointerleave=e=>{if(e.pointerType==='mouse'&&!graph.matches(':focus-visible'))display(data.length-1,false)};
+ graph.onfocus=()=>display(index);graph.onblur=()=>display(data.length-1,false);
+ graph.onkeydown=e=>{
+  const i={ArrowLeft:index-1,ArrowDown:index-1,ArrowRight:index+1,ArrowUp:index+1,Home:0,End:data.length-1,PageDown:index-10,PageUp:index+10}[e.key];
+  if(typeof i==='number'){e.preventDefault();display(i)}
+ };
+ return (points,step)=>{
+  lines=series.filter(([key])=>points.some(p=>known(p[key])));
+  box.hidden=!lines.length;if(box.hidden)return false;
+  if(span!==period){period=span;inspected=null}
+  data=points;from=data[0].at;to=data[data.length-1].at;
+  if(to<=from)from=to-step;
+  graph.setAttribute('aria-valuemax',data.length-1);
+  let hi=0,lo=0;
+  for(const [key] of lines)for(const p of data)if(known(p[key])){hi=Math.max(hi,p[key]);lo=Math.min(lo,p[key])}
+  const scale=10**Math.floor(Math.log10(hi||1));
+  hi=format===pct?100:format===temp?Math.max(10,Math.ceil(hi/10)*10):Math.ceil((hi||1)/scale)*scale;
+  const y=v=>100*(hi-v)/(hi-lo),canvas=svg('svg',{viewBox:'0 0 100 100',preserveAspectRatio:'none','aria-hidden':'true'});
+  graph.replaceChildren(canvas,cursor);
+  for(const n of [hi,(hi+lo)/2,lo]){
+   const label=node('span',format===pct?num(n)+'%':format(n),'axis');
+   label.style.top=y(n)+'%';graph.append(label);
+   canvas.append(svg('path',{d:`M0 ${y(n)}H100`,stroke:'var(--line)','vector-effect':'non-scaling-stroke'}));
+  }
+  lines.forEach(([key],j)=>{
+   let path='',fill='',prev=null,start,end;
+   function finish(){if(prev!=null){fill+=`L${end} 100H${start}Z`;prev=null}}
+   for(const p of data){
+    if(!known(p[key])){finish();continue}
+    if(p.at-prev>1.6*step)finish();
+    end=x(p.at).toFixed(2);if(prev==null)start=end;
+    const cmd=(prev==null?'M':'L')+end+' '+y(p[key]).toFixed(2)+(prev==null?'h0':'');
+    path+=cmd;fill+=cmd;prev=p.at;
+   }
+   finish();
+   if(!j)canvas.append(svg('path',{d:fill,fill:'var(--ok)',opacity:'.09'}));
+   canvas.append(svg('path',{d:path,fill:'none',stroke:j?'var(--alt)':'var(--ok)','stroke-linejoin':'round','stroke-linecap':'round','stroke-width':1.8,'stroke-dasharray':j?'4 3':'none','vector-effect':'non-scaling-stroke'}));
+  });
+  const ticks=to-from<120?stampSeconds:clock;
+  times.replaceChildren(...[from,(from+to)/2,to].map(t=>node('span',ticks.format(t*1000))));
+  display(inspected==null?data.length-1:nearest(inspected),inspected!=null);
+  return true;
+ };
+}
+const updatePlots=plots.map(makePlot);
+function historyData(h){
+ const points=(h.points||[]).filter(p=>known(p.at));
+ const visible=updatePlots.map(render=>render(points,h.step_seconds||5)).some(Boolean);
+ $('history').hidden=!visible;
+ $('historyError').hidden=true;
+ return visible;
+}
+
+// Tables keep their own scroll containers. Patch visible cells instead of replacing sections.
+const sections=new Map();
+const status=v=>['fine','careful','warning','critical'].includes(v)?v:'';
+const capital=v=>v?v[0].toUpperCase()+v.slice(1):dash;
+const yes=(a,b)=>v=>known(v)?v?a:b:dash;
+const states={R:'Running',S:'Sleeping',Z:'Zombie',I:'Idle',D:'Waiting',T:'Stopped',t:'Tracing',X:'Dead'};
+const stateName=s=>Object.hasOwn(states,s)?states[s]:raw(s);
+const wait=n=>known(n)?n>=1000?unit('ms')(n/1000):unit('µs')(n):dash;
+const speed=n=>!n?dash:n>=1e9?unit('Gb/s')(n/1e9):unit('Mb/s')(n/1e6);
+const raw=v=>known(v)?v:dash;
+function table(id,title,rows,columns){
+ let t=sections.get(id);
+ if(!rows?.length){if(t){t.section.hidden=true;t.body.replaceChildren()}return}
+ const cols=columns.filter(([k,,format])=>rows.some(r=>known(r[k]))||format?.showMissing);
+ if(!cols.length){if(t){t.section.hidden=true;t.body.replaceChildren()}return}
+ if(!t){
+  const section=node('section'),heading=node('h2'),box=node('div',null,'tablebox'),grid=node('table'),head=grid.createTHead().insertRow(),body=grid.createTBody();
+  if(id==='connections')box.classList.add('counts');
+  section.id='read-'+id;grid.setAttribute('aria-label',title);box.append(grid);section.append(heading,box);
+  $(id==='containers'?'containers':'data').append(section);t={section,heading,head,body};sections.set(id,t);
+ }
+ t.section.hidden=false;text(t.heading,title+(rows.length>1?' · '+num(rows.length):''));
+ const key=cols.map(c=>c[0]).join('|');
+ if(t.key!==key){
+  t.key=key;t.head.replaceChildren(...cols.map(([,label,,left])=>node('th',label,left?'left':'')));t.body.replaceChildren();
+ }
+ while(t.body.rows.length>rows.length)t.body.deleteRow(-1);
+ rows.forEach((r,i)=>{
+  const tr=t.body.rows[i]||t.body.insertRow();
+  cols.forEach(([k,,format=raw,left],j)=>{
+   const td=tr.cells[j]||tr.insertCell();text(td,format(r[k],r));
+   const cls=(left?'left ':'')+status(k==='level'?r.level:k==='limit'?r.tone:k==='healthy'&&r.healthy===false?'critical':'');
+   if(td.className!==cls)td.className=cls;
+  });
+ });
+}
+const missing=fn=>Object.assign(fn,{showMissing:true});
+const level=['level','Status',capital],nameCol=['name','Name',raw,true],note=['note','Note',raw,true],cpu=['cpu_percent','CPU',pct],mem=['memory','Memory',size];
+function readings(r){
+ const problems=[];
+ for(const [key,label] of Object.entries({containers:'the container engine',drives:'drive health',network:'network interfaces',disks:'disk activity',filesystems:'storage',processes:'processes',sensors:'temperatures',pressure:'resource pressure',memory:'memory',connections:'connections',interrupts:'interrupts',wireless:'Wi-Fi',fans:'fan speeds',batteries:'batteries',gpus:'graphics',raids:'RAID',folders:'folders',probes:'probes',watches:'watches',cpu_parts:'CPU time',machine:'machine details',alerts:'alerts'}))if(r[key]===null)problems.push(label);
+ text($('sources'),problems.length?'Could not read '+new Intl.ListFormat('en').format(problems)+'.':'');
+ $('privacy').hidden=!r.commands_hidden;
+ table('containers','Containers',r.containers,[nameCol,['status','Status',raw,true],cpu,mem,['cpu_limit_percent','CPU limit',n=>n?pct(n):dash],['memory_limit','Memory limit',n=>n?size(n):dash],['age_seconds','Age',age],['engine','Engine',raw,true],['ports','Ports',raw,true],['received','Received',rate],['sent','Sent',rate],['read','Read',rate],['written','Written',rate],['image','Image',raw,true],['id','ID',raw,true],...r.commands_hidden?[]:[['command','Command',raw,true]]]);
+ table('network','Network',r.network,[nameCol,['in','In',rate],['out','Out',rate],['up','Link',yes('Up','Down')],['speed','Speed',speed],['in_total','Received',size],['out_total','Sent',size],['errors_in','In errors',num],['errors_out','Out errors',num]]);
+ const c=r.connections;
+ table('connections','Connections',c&&Object.values(c).some(known)?[c]:[],Object.entries({listening:'Listening',opening:'Opening',established:'Established',closing:'Closing',udp:'UDP',tracked:'Tracked',tracked_max:'Tracking limit'}).map(([k,l])=>[k,l,num]));
+ table('wifi','Wi-Fi',r.wireless,[nameCol,['dbm','Signal',unit('dBm')]]);
+ table('disks','Disk activity',r.disks,[nameCol,['read','Read',rate],['write','Write',rate],['read_total','Total read',size],['write_total','Total written',size],['reads','Reads/s',num],['writes','Writes/s',num],['read_wait','Read wait',wait],['write_wait','Write wait',wait]]);
+ table('storage','Storage',r.filesystems,[['path','Mount',raw,true],['used','Full',(v,f)=>known(v)&&known(f.available)&&v+f.available?pct(100*v/(v+f.available)):dash],['available','Available',size],['total','Size',size],['used','Used',size],['type','Type',raw,true],['read_only','Access',yes('Read only','Read/write')],['repeat','Repeat mount',yes('Yes','No')]]);
+ const sensors=(r.sensors||[]).map(s=>{
+  const hit=k=>known(s.celsius)&&known(s[k])&&s.celsius>=s[k];
+  const tone=hit('critical')?'critical':hit('high')?'warning':'';
+  return {...s,tone,limit:!known(s.celsius)||!(known(s.high)||known(s.critical))?null:tone==='critical'?'Critical':tone?'High':'Below limit'};
+ });
+ table('sensors','Temperatures',sensors,[nameCol,['celsius','Current',temp],['limit','Status'],['high','High',temp],['critical','Critical',temp]]);
+ table('fans','Fans',r.fans,[nameCol,['rpm','Speed',unit('rpm')]]);
+ table('batteries','Batteries',r.batteries,[nameCol,['charge_percent','Charge',pct],['charging','Status',yes('Charging','Not charging')]]);
+ table('gpus','Graphics',r.gpus,[nameCol,['driver','Driver',raw,true],['busy_percent','Busy',pct],['memory_used','Used',size],['memory_total','Memory',size],['mhz','Clock',unit('MHz')],['mhz_max','Maximum',unit('MHz')],['celsius','Temperature',temp]]);
+ table('raids','RAID',r.raids,[nameCol,['level','Level'],['running','State',yes('Running','Stopped')],['present','Present',num],['expected','Expected',num],['rebuilt_percent','Rebuilt',pct]]);
+ table('drives','Drive health',r.drives,[nameCol,['healthy','Health',missing(v=>known(v)?v?'Healthy':'Failing':'Unknown')],['model','Model',raw,true],['celsius','Temperature',temp],['hours','Hours on',num],['reallocated','Reallocated sectors',num],['pending','Pending sectors',num]]);
+ table('interrupts','Interrupts',r.interrupts,[nameCol,['rate','Interrupts/s',num]]);
+ table('folders','Folders',r.folders,[['path','Path',raw,true],['size','Size',missing(n=>known(n)?size(n):'Could not read')],level]);
+ table('probes','Probes',r.probes,[nameCol,level,['millis','Response',missing(n=>known(n)?unit('ms')(n):'No response')],note]);
+ table('watches','Watches',r.watches,[nameCol,level,['count','Processes',num],cpu,mem,note]);
+}
+function alerts(rows){
+ for(const ended of [false,true]){
+  const target=$(ended?'past':'open'),items=rows.filter(a=>known(a.ended)===ended),key=JSON.stringify(items);
+  if(target.lastKey===key)continue;
+  target.lastKey=key;target.replaceChildren();
+  if(ended&&items.length)target.append(node('h2','Past alerts'));
+  for(const a of items){
+   const n=node('div',null,'notice '+(ended?'dim':status(a.level))),row=node('div',null,'row');
+   row.append(node('strong',(ended?'Resolved':'Open alert')+' · '+capital(a.level)),node('p',[a.subject,a.value].filter(known).join(' · ')),node('small',ended?when(a.began)+' – '+when(a.ended):'Since '+when(a.began),'push'));
+   n.append(row);if(a.culprits?.length)n.append(node('small','Busiest at start: '+a.culprits.join(', ')));target.append(n);
+  }
+ }
+}
+
+// Only the current process page needs DOM nodes. Keep the inspector independent of rank.
+const processCols=[['name','Program',raw,true],cpu,mem,['pid','PID'],['user','User',raw,true],['state','State',stateName],['threads','Threads',num],['cpu_seconds','CPU time',age],['read','Read',rate],['write','Write',rate],['nice','Nice'],['core','Core'],['virtual_memory','Virtual',size]];
+const totals=['cpu_percent','memory','threads','cpu_seconds','read','write','virtual_memory'];
+const pageSize=15,collator=new Intl.Collator(undefined,{numeric:true});
+let order=processCols.some(c=>c[0]===config.order)||config.order==='count'?config.order:'cpu_percent',direction=config.direction===1?1:-1,columnsKey='';
+function grouped(list){
+ const groups=new Map();
+ for(const p of list){
+  if(!groups.has(p.name))groups.set(p.name,{name:p.name,members:[],count:0});
+  const g=groups.get(p.name);g.members.push(p);g.count++;
+  for(const k of totals)g[k]=known(p[k])&&(g.count===1||known(g[k]))?(g[k]||0)+p[k]:null;
+ }
+ return [...groups.values()];
+}
+function compare(a,b){
+ const x=a[order],y=b[order];
+ if(!known(x)||!known(y))return Number(known(y))-Number(known(x));
+ return direction*(typeof x==='number'?x-y:collator.compare(x,y));
+}
+function inspectProcess(p){
+ $('detail').hidden=!selection;
+ if(!selection){$('command').textContent='';return}
+ text($('selected'),selection.name||'Process');
+ const entries=[];
+ if(p)for(const [key,label,format=raw] of [...processCols.slice(1),['count','Processes',num]])entries.push([label,format(p[key])]);
+ facts($('fields'),entries);
+ text($('command'),!p?'No longer in this list.':p.members?'PIDs: '+p.members.map(x=>x.pid).join(', '):report.commands_hidden?'':p.command||'');
+}
+function processes(){
+ const all=report.processes||[],group=$('group').checked,query=$('filter').value.trim().toLowerCase();
+ const counts=[['Total',num(report.process_count)],...fields(report.process_counts,{running:'Running',sleeping:'Sleeping',other:'Other',threads:'Threads'},num)];
+ facts($('counts'),counts);$('processes').hidden=!all.length&&$('counts').hidden;
+ for(const el of $('processes').querySelectorAll(':scope > .tablebox,:scope > .foot,:scope > .row:nth-child(2)'))el.hidden=!all.length;
+ const source=query?all.filter(p=>[p.name,p.user,p.pid].some(v=>known(v)&&String(v).toLowerCase().includes(query))):all.slice();
+ const list=group?grouped(source):source;
+ const cols=group?[processCols[0],['count','Count',num],...processCols.filter(c=>totals.includes(c[0]))]:processCols;
+ if(!cols.some(c=>c[0]===order)){order='cpu_percent';direction=-1}
+ const key=cols.map(c=>c[0]).join('|');
+ if(key!==columnsKey){
+  columnsKey=key;$('rows').replaceChildren();
+  $('columns').replaceChildren(...cols.map(([k,label,,left])=>{
+   const th=node('th',null,left?'left':''),b=node('button',label);th.scope='col';
+   b.onclick=()=>{direction=order===k?-direction:['name','pid','user','state'].includes(k)?1:-1;order=k;page=0;processes();save()};
+   th.append(b);return th;
+  }));
+ }
+ cols.forEach(([k,label],i)=>{
+  const th=$('columns').children[i];
+  if(order===k)th.setAttribute('aria-sort',direction===1?'ascending':'descending');else th.removeAttribute('aria-sort');
+  text(th.firstChild,label+(order===k?(direction===1?' ↑':' ↓'):''));
+ });
+ list.sort(compare);page=Math.max(0,Math.min(page,Math.ceil(list.length/pageSize)-1));
+ const start=page*pageSize,shown=list.slice(start,start+pageSize),rows=$('rows');
+ while(rows.rows.length>shown.length)rows.deleteRow(-1);
+ shown.forEach((p,i)=>{
+  const tr=rows.rows[i]||rows.insertRow();tr.item=p;
+  cols.forEach(([k,,format=raw,left],j)=>{
+   const td=tr.cells[j]||tr.insertCell();
+   if(j===0){
+    if(!td.firstChild){
+     const b=node('button');td.append(b);b.setAttribute('aria-controls','detail');
+     b.onclick=()=>{
+      selection={name:tr.item.name,pid:tr.item.pid};inspectProcess(tr.item);$('close').focus();
+     };
+    }
+    text(td.firstChild,raw(p.name));
+   }else{if(left)td.className='left';text(td,format(p[k]))}
+  });
+ });
+ if(selection)inspectProcess((group?list:all).find(p=>p.name===selection.name&&p.pid===selection.pid));
+ text($('range'),list.length?`${num(start+1)}–${num(start+shown.length)} of ${num(list.length)} ${group?'programs':'processes'}`:query?'No matches. Clear the filter to see all processes.':'No process details available.');
+ $('prev').disabled=!page;$('next').disabled=start+pageSize>=list.length;
+}
+$('close').onclick=()=>{
+ const tr=[...$('rows').rows].find(t=>t.item.name===selection.name&&t.item.pid===selection.pid);
+ selection=null;inspectProcess();(tr?.querySelector('button')||$('filter')).focus();
+};
+$('group').onchange=()=>{selection=null;inspectProcess();page=0;processes();save()};
+$('filter').oninput=()=>{page=0;processes();save()};
+for(const id of ['prev','next'])$(id).onclick=()=>{page+=id==='next'?1:-1;processes();$('rows').closest('.tablebox').scrollTop=0};
+
+function navigation(){
+ const links=[['overview','Overview'],['history','History'],['read-containers','Containers'],['processes','Processes'],...Array.from(sections.values()).filter(t=>t.section.id!=='read-containers').map(t=>[t.section.id,t.heading.textContent.split(' · ')[0]]),['past','Past alerts']].filter(([id])=>$(id)&&!$(id).hidden&&$(id).childElementCount);
+ const key=JSON.stringify(links),jump=$('jump');if(key===jump.lastKey)return;
+ jump.lastKey=key;jump.replaceChildren(new Option('Jump to…',''),...links.map(([id,title])=>new Option(title,id)));
+}
+$('jump').onchange=()=>{
+ const target=$($('jump').value);if(target){target.tabIndex=-1;target.focus({preventScroll:true});target.scrollIntoView()}
+ $('jump').value='';
+};
+function show(r){
+ report=r;overview(r);alerts(r.alerts||[]);readings(r);processes();navigation();
+}
+let paused=false,timer,controller,lastGood='',auth=false;
+async function request(path,signal){
+ const response=await fetch(path,{signal,cache:'no-store'});
+ if(!response.ok)throw response.status;
+ return response.json();
+}
+function restart(){
+ clearTimeout(timer);controller?.abort();
+ if(!document.hidden&&!paused&&!auth)tick();
+}
+function locked(){
+ auth=true;text($('pause'),'Retry');text($('state'),'Sign in needed');$('state').className='warning';
+ text($('error'),'The server needs a password. Retry to sign in.');
+}
+async function tick(){
+ const current=controller=new AbortController(),start=Date.now();let delay=5000,timeout;
+ const stale=()=>current!==controller||paused||document.hidden;
+ try{
+  timeout=setTimeout(()=>current.abort(),4500);
+  const r=await request('/api/report',current.signal);if(stale())return;
+  show(r);lastGood=clock.format(Date.now());delay=Math.max(1000,(r.interval_seconds||5)*1000);
+  text($('state'),'Live');$('state').className='live';text($('error'),'');
+ }catch(e){
+  if(stale())return;
+  if(e===401){locked();return}
+  text($('state'),'Retrying…');$('state').className='warning';
+  text($('error'),(current.signal.aborted?'Request timed out.':'Could not read the report.')+(lastGood?' Last update: '+lastGood+'.':''));
+  timer=setTimeout(tick,delay);return;
+ }finally{clearTimeout(timeout)}
+ try{
+  timeout=setTimeout(()=>current.abort(),4500);
+  const h=await request('/api/history?span='+span,current.signal);if(stale())return;
+  // A new server may not have completed its first longer history bucket yet.
+  if(!historyData(h)&&span==='day'){
+   const recent=await request('/api/history?span=hour',current.signal);if(stale())return;
+   if(recent.points?.length){
+    $('day').setAttribute('aria-pressed','false');span='hour';$('hour').setAttribute('aria-pressed','true');
+    historyData(recent);
+   }
+  }
+  navigation();
+ }catch(e){
+  if(stale())return;
+  if(e===401){locked();return}
+  $('history').hidden=false;$('historyError').hidden=false;text($('historyError'),'Could not update history. Retrying…');
+ }finally{clearTimeout(timeout)}
+ timer=setTimeout(tick,Math.max(250,delay-(Date.now()-start)));
+}
+$('pause').onclick=()=>{
+ paused=!auth&&!paused;auth=false;
+ text($('pause'),paused?'Resume':'Pause');text($('state'),paused?'Paused':'Connecting…');$('state').className='dim';restart();
+};
+for(const id of ['hour','day']){
+ $(id).setAttribute('aria-pressed',span===id);
+ $(id).onclick=()=>{
+  if(span===id)return;
+  $(span).setAttribute('aria-pressed','false');span=id;$(span).setAttribute('aria-pressed','true');save();
+  for(const chart of $('charts').children)chart.hidden=true;
+  $('historyError').hidden=false;text($('historyError'),paused?'Resume to load history.':'Loading…');restart();
+ };
+}
+document.addEventListener('visibilitychange',restart);restart();
 </script></body></html>
 "##
