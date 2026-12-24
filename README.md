@@ -149,8 +149,8 @@ The scripts in `tests` drive the program from outside, for example `python3 test
 ## Limits
 
 - **Linux** is where it runs every day, tested only on x86-64.
-- **macOS** needs Apple silicon and macOS 15. It gives no temperatures, fans, RAID, drive health, Wi-Fi or connection counts, and shows some details only for your own processes. `contrib/com.example.hemovane.plist` starts it at login.
-- **Windows** has only the beginning of a reader. It is not supported.
+- **macOS** needs Apple silicon and macOS 15. Every change is built and tested there, but it has had far less daily use. It gives no temperatures, fans, RAID, drive health, Wi-Fi or connection counts, and shows some details only for your own processes. `contrib/com.example.hemovane.plist` starts it at login.
+- **Windows** has only the beginning of a reader. It does not build there yet.
 - AMD and NVIDIA graphics, neural processors, video engines, Wi-Fi, batteries, RAID, Podman and virtual machines are tested with sample data, not on real hardware or a real installation. OpenTSDB is tested against a recording, and health reports against stand-ins for the services.
 - Machines are discovered over IPv4 on one network link.
 - Blood is pre-alpha, so a newer compiler may need changes here.

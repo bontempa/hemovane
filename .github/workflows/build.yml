@@ -15,11 +15,7 @@ jobs:
           - runner: macos-15
             target: macos-arm64
             file: hemovane
-          - runner: windows-2025
-            target: windows-x86_64
-            file: hemovane.exe
     runs-on: ${{ matrix.runner }}
-    continue-on-error: ${{ matrix.target == 'windows-x86_64' }}
     timeout-minutes: 25
     defaults:
       run:
@@ -39,7 +35,6 @@ jobs:
           cd "$RUNNER_TEMP"
           url="https://github.com/anomalyco/blood/releases/download/v$VERSION"
           file="blood-$VERSION-$TARGET.tar.gz"
-          if [[ $RUNNER_OS == Windows ]]; then file="blood-$VERSION-$TARGET.zip"; fi
           curl -fsSL --retry 3 "$url/SHA256SUMS.txt" -o SHA256SUMS.txt
           curl -fsSL --retry 3 "$url/$file" -o "$file"
           python3 - "$file" <<'PY'
@@ -50,8 +45,7 @@ jobs:
           if hashlib.sha256(file.read_bytes()).hexdigest() != expected:
               sys.exit('Blood checksum mismatch')
           shutil.unpack_archive(file, 'sdk')
-          name = 'blood.exe' if os.name == 'nt' else 'blood'
-          compiler, = [p for p in pathlib.Path('sdk').rglob(name) if p.is_file()]
+          compiler, = [p for p in pathlib.Path('sdk').rglob('blood') if p.is_file()]
           with open(os.environ['GITHUB_PATH'], 'a') as path:
               print(compiler.resolve().parent, file=path)
           PY
@@ -62,8 +56,6 @@ jobs:
           blood lint
           blood build hemovane.main -o "$PROGRAM"
       - name: Test
-        id: tests
-        continue-on-error: ${{ runner.os == 'Windows' }}
         run: blood test
       - name: Run once, read JSON and query the loopback server
         run: |
@@ -74,8 +66,7 @@ jobs:
               assert report['memory']['total'] > 0
               assert 0 <= report['cpu_percent'] <= 100
               assert report['uptime_seconds'] > 0
-              if os.name != 'nt':
-                  assert report['core_percent'] and report['process_count'] > 0
+              assert report['core_percent'] and report['process_count'] > 0
           assert subprocess.check_output([exe,'--once'], timeout=20).strip()
           report = json.loads(subprocess.check_output([exe,'--json'], timeout=20))
           check(report)
@@ -120,6 +111,3 @@ jobs:
           name: hemovane-${{ matrix.target }}
           path: ${{ matrix.file }}
           if-no-files-found: error
-      - name: Report experimental test failure
-        if: steps.tests.outcome == 'failure'
-        run: exit 1
