@@ -1,0 +1,20 @@
+/// A short health report from a language model, only when asked for.
+namespace hemovane
+
+pub struct InsightState {
+    pub on: bool = false
+}
+
+priv fn open_insight(_c: Rules, _s: Settings) -> InsightState needs { std.sys.Fs, std.sys.Env } fails { Usage } { InsightState {} }
+
+/// Asks for a report. False when one is being written or it is too soon.
+priv fn ask_insight(mut _x: InsightState, _tick: u64, _now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } { false }
+
+priv fn step_insight(mut _x: InsightState, _tick: u64, _now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {}
+
+/// Remembers what the next report needs and copies the latest one into the reading, after alerts.
+priv fn fill_insight(mut _x: InsightState, mut _r: Report, _now: u64) {}
+
+priv fn wait_insight(_x: InsightState, _tick: u64) -> u64 { std.u64.MAX }
+
+pub fn close_insight(move _x: InsightState) needs { std.sys.Process } {}

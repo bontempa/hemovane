@@ -84,11 +84,15 @@ priv fn start_checks(mut w: Watcher, time: u64) needs { std.sys.Process, std.sys
     }
 }
 
-pub fn stop_watcher(move w: Watcher) needs { std.sys.Process } {
-    let Watcher { jobs, .. } = move w
+pub fn stop_watcher(move w: Watcher) needs { std.sys.Process, std.sys.Net } {
+    let Watcher { jobs, extras, insight, peers, exports, .. } = move w
     jobs.drain_with { move job => end_check(move job) }
+    close_extras(move extras)
+    close_insight(move insight)
+    close_peers(move peers)
+    close_exports(move exports)
 }
 
-priv fn stop_watchers(move watchers: Vec<Watcher>) needs { std.sys.Process } {
+priv fn stop_watchers(move watchers: Vec<Watcher>) needs { std.sys.Process, std.sys.Net } {
     watchers.drain_with { move w => stop_watcher(move w) }
 }

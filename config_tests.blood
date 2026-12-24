@@ -1,0 +1,18 @@
+namespace hemovane
+
+test "sections owned by other parts keep their rows, names and lines" {
+    let c = parse_rules("[server]\nurl_prefix = /mon\n[export main db]\nkind = influxdb2\nurl = http://127.0.0.1:8086\n[export other]\n[limits]\ngpu = 50 60 70\nvm.cpu.web = 10% 20% 30%\n") ?? Rules {}
+    assert c.entries.len() == 6
+    assert has_section(c, "server") && has_section(c, "export") && !has_section(c, "ai")
+    let rows = entries_of(c, "export", "main db")
+    assert rows.len() == 2 && rows[1].key == "url" && rows[1].value == "http://127.0.0.1:8086" && rows[1].line == 5
+    assert configured(c, "gpu.card0").mid == 900 || configured(c, "gpu").mid == 600
+    assert configured(c, "vm.cpu.web").high == 300
+}
+
+test "repeated sections and keys are refused" {
+    assert (try parse_rules("[server]\na = 1\na = 2\n")).is_err()
+    assert (try parse_rules("[export x]\n[export x]\n")).is_err()
+    assert (try parse_rules("[export]\n")).is_err()
+    assert (try parse_rules("[nothing here]\n")).is_err()
+}

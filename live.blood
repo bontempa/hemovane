@@ -31,7 +31,7 @@ priv fn save_reading(path: str, r: Report, mut ui: Screen, mut failed: bool) nee
     failed = true
 }
 
-priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
+priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
     let local = s.connect.is_empty()
     let watchers: Vec<Watcher> = []
     defer stop_watchers(move watchers)
@@ -73,11 +73,12 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, 
     let height: u64 = 0
     let dirty = true
     if local {
-        previous = .Some(take_snapshot(mut engines))
+        previous = .Some(take_snapshot(mut engines, s.skip))
         std.sys.Clock.sleep(std.time.millis(300))
     }
     while !ui.quit {
         let ticks = std.sys.Clock.now()
+        if local { step_watcher(mut watchers[0], ticks, wall_seconds()) }
         if !pending.is_empty() && ticks >= expiry {
             if pending == "esc" { handle_key(mut ui, "escape", rows, starts) }
             pending = ""
@@ -86,7 +87,7 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, 
         }
         if ticks >= due && !ui.paused {
             if previous is .Some(before) {
-                let after = take_snapshot(mut engines)
+                let after = take_snapshot(mut engines, s.skip)
                 let r = compare(before, after, page, hz, ui.order)
                 ui.now = wall_seconds()
                 observe(mut watchers[0], mut r, ui.now)
@@ -138,6 +139,7 @@ priv fn run_live(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, 
         let wait_ns: u64 = 250000000
         if !ui.paused { wait_ns = std.num.min(wait_ns, growth(now, due)) }
         if !pending.is_empty() { wait_ns = std.num.min(wait_ns, growth(now, expiry)) }
+        if local { wait_ns = std.num.min(wait_ns, wait_watcher(watchers[0], now)) }
         let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns))?
         for e in events {
             if e.token.raw == 2 { return }

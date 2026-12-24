@@ -38,6 +38,35 @@ pub struct Settings {
     pub connect: str = ""
     /// File that gains one line per reading: `.csv`, otherwise JSON lines.
     pub export: str = ""
+    /// Print a short summary of the machine and exit.
+    pub fetch: bool = false
+    /// Text file with `{name}` placeholders used instead of the built-in summary.
+    pub template: str = ""
+    /// Readings to print on every beat, such as `cpu.user,network`: as lines, JSON or CSV.
+    pub lines: str = ""
+    pub lines_json: str = ""
+    pub lines_csv: str = ""
+    /// Stop after this many readings; zero means never.
+    pub stop_after: u64 = 0
+    /// Readings to leave out, and those to add although they are off by default.
+    pub skip: Vec<str> = []
+    pub want: Vec<str> = []
+    pub filter: str = ""
+    pub grouped: bool = false
+    pub light: bool = false
+    pub per_core: bool = false
+    pub fahrenheit: bool = false
+    pub bits: bool = false
+    /// Start on the list of other machines.
+    pub browse: bool = false
+    /// Serve the API without the web page, and the tool endpoint for assistants at `/mcp`.
+    pub no_page: bool = false
+    pub mcp: bool = false
+    /// One-shot helpers: list readings, print a shell completion script, a self-test, a password hash.
+    pub list: bool = false
+    pub completion: str = ""
+    pub self_test: bool = false
+    pub hash_password: bool = false
 }
 
 /// Memory figures in bytes.
@@ -321,6 +350,110 @@ pub struct Checks {
     pub watches: Vec<Watch> = []
 }
 
+/// A virtual machine. Nothing means its engine does not say. `cpu` is a share of one core.
+pub struct Vm {
+    pub name: str
+    pub engine: str
+    pub status: str
+    pub cpu: Option<u64> = .None
+    pub cores: Option<u64> = .None
+    pub memory: Option<u64> = .None
+    pub memory_total: Option<u64> = .None
+    /// Three averages separated by spaces, or empty.
+    pub load: str = ""
+    pub release: str = ""
+}
+
+/// What a cloud provider says about this machine.
+pub struct Cloud {
+    pub provider: str
+    pub kind: str = ""
+    pub zone: str = ""
+    pub id: str = ""
+    pub name: str = ""
+}
+
+/// One neural processor.
+pub struct Npu {
+    pub name: str
+    pub driver: str
+    pub busy: Option<u64> = .None
+    pub mhz: Option<u64> = .None
+    pub mhz_max: Option<u64> = .None
+    pub memory_used: Option<u64> = .None
+    pub memory_total: Option<u64> = .None
+    pub milli: Option<u64> = .None
+}
+
+/// One hardware video encoder or decoder.
+pub struct VideoEngine {
+    pub name: str
+    pub kind: str
+    pub busy: Option<u64> = .None
+    pub used: Option<u64> = .None
+    pub sessions: Option<u64> = .None
+}
+
+/// The address this machine has on the internet. `place` is empty unless the service gave one.
+pub struct PublicIp {
+    pub address: str
+    pub place: str = ""
+}
+
+/// Another machine that runs hemovane. `state` is online, offline, locked or waiting.
+pub struct Peer {
+    pub name: str
+    pub address: str
+    pub state: str = "waiting"
+    pub cpu: Option<u64> = .None
+    pub memory: Option<u64> = .None
+    pub load: str = ""
+    pub alerts: u64 = 0
+    pub version: str = ""
+    /// Found on the local network rather than listed in the settings file.
+    pub found: bool = false
+}
+
+/// A short health report written by a language model. `state` is idle, writing, ready or failed.
+pub struct Insight {
+    pub state: str = "idle"
+    /// ok, degraded, critical or empty.
+    pub status: str = ""
+    pub text: str = ""
+    pub at: u64 = 0
+    pub model: str = ""
+    pub error: str = ""
+    /// Unix seconds from which another report may be asked for.
+    pub next_at: u64 = 0
+    /// Visitors may ask for one even when the server has no password.
+    pub open: bool = false
+}
+
+/// How one export is doing. `state` is waiting, connected, sent or failed.
+pub struct Outlet {
+    pub name: str
+    pub kind: str
+    pub state: str = "waiting"
+    /// Batches delivered since the start, and Unix seconds of the last one.
+    pub sent: u64 = 0
+    pub at: u64 = 0
+    pub error: str = ""
+}
+
+/// Readings that are off until asked for, or that few machines have.
+pub struct Extras {
+    /// Nothing when no engine could be asked.
+    pub vms: Option<Vec<Vm>> = .None
+    pub cloud: Option<Cloud> = .None
+    pub npus: Vec<Npu> = []
+    pub video: Vec<VideoEngine> = []
+    pub public_ip: Option<PublicIp> = .None
+    pub peers: Vec<Peer> = []
+    /// Nothing unless the settings file has an `[ai]` section.
+    pub insight: Option<Insight> = .None
+    pub outlets: Vec<Outlet> = []
+}
+
 /// One finished reading.
 pub struct Report {
     pub cpu: u64
@@ -342,4 +475,5 @@ pub struct Report {
     pub checks: Checks = Checks {}
     /// Open alerts first, then the latest closed ones.
     pub alerts: Vec<Alert> = []
+    pub extras: Extras = Extras {}
 }

@@ -13,6 +13,21 @@ pub struct Served {
     pub history: History = History {}
     pub token: Vec<u8> = []
     pub reveal: bool = false
+    /// The settings in force. Never show `hooks` or the values of `entries` to a visitor.
+    pub rules: Rules = Rules {}
+    pub started: u64 = 0
+    pub page: bool = true
+    pub mcp: bool = false
+}
+
+/// A request that passed the checks on its first line and its `Host`.
+pub struct Request {
+    pub method: str = "GET"
+    pub path: str
+    pub query: str = ""
+    /// Request line and headers, as received.
+    pub head: str = ""
+    pub body: str = ""
 }
 
 /// A reply before it becomes bytes.
@@ -20,6 +35,8 @@ pub struct Reply {
     pub status: str
     pub kind: str
     pub body: str
+    /// Something the server loop must do as well. `insight` asks for a health report.
+    pub action: str = ""
 }
 
 priv fn json_reply(body: str) -> Reply { Reply { status: "200 OK", kind: "application/json", body: body.clone() } }
@@ -61,11 +78,16 @@ priv fn request_path(head: str, own: str) -> Result<str, Reply> {
     .Ok(first[1].clone())
 }
 
-priv fn route(s: Served, target: str, headers: str) -> Reply {
+priv fn new_request(method: str, target: str, head: str, body: str) -> Request {
     let cut = target.find("?") ?? target.len()
-    let path = target[0..cut].clone()
     let query = if cut < target.len() { target[cut + 1..].clone() } else { "" }
-    if path != "/health" && !authorized(headers, s.token) { return refuse("401 Unauthorized") }
+    Request { method: method.clone(), path: target[0..cut].clone(), query: query, head: head.clone(), body: body.clone() }
+}
+
+priv fn route(s: Served, q: Request) -> Reply {
+    let path = q.path.clone()
+    let query = q.query.clone()
+    if path != "/health" && !authorized(q.head, s.token) { return refuse("401 Unauthorized") }
     if path == "/metrics" { return Reply { status: "200 OK", kind: "text/plain; version=0.0.4; charset=utf-8", body: metrics(s.report) } }
     if path == "/api/history" {
         if query == "span=day" { return json_reply(history_json(s.history.day, s.now, 86400, 60)) }
@@ -82,8 +104,10 @@ priv fn route(s: Served, target: str, headers: str) -> Reply {
         return json_reply(head)
     }
     if path.starts_with("/api/5/") {
-        return api_route(s, path[7..].clone(), query)
+        return api_route(s, q)
     }
+    if path == "/docs" || path == "/api/openapi.json" { return docs_route(s, path) }
+    if s.mcp && path == "/mcp" { return mcp_route(s, q) }
     refuse("404 Not Found")
 }
 
@@ -101,7 +125,7 @@ priv fn reply_bytes(r: Reply, with_body: bool) -> std.bytes.Bytes {
 priv fn wall_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000000).to_u64() }
 
 /// Samples on a steady beat and answers requests in between, until told to stop.
-priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Signals, Native } fails { std.sys.IoError, Usage } {
+priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Signals, Native, Tls } fails { std.sys.IoError, Usage } {
     let .Some(secret) = credentials(s.password_file) else { fail Usage { message: "password file must be private and contain one name:password line" } }
     let warned = false
     let addr = std.sys.SocketAddr.parse_ip(s.bind, s.port.to_u16()) ?? fail Usage { message: "--bind needs an IP address" }
@@ -122,9 +146,9 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs
     defer stop_watcher(move watcher_state)
     let engines = open_engines()
     defer close_engines(move engines)
-    let before = take_snapshot(mut engines)
+    let before = take_snapshot(mut engines, s.skip)
     std.sys.Clock.sleep(std.time.millis(500))
-    let after_first = take_snapshot(mut engines)
+    let after_first = take_snapshot(mut engines, s.skip)
     let state = Served {
         token: padded_token(secret)
         reveal: s.show_commands || !secret.is_empty()
@@ -134,6 +158,10 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs
         interval: s.interval
         prefix: s.prefix.clone()
         now: wall_seconds()
+        rules: watcher_state.rules.clone()
+        started: wall_seconds()
+        page: !s.no_page
+        mcp: s.mcp
     }
     observe(mut watcher_state, mut state.report, state.now)
     remember(mut state.history, point_at(state.report, state.now))
@@ -150,7 +178,7 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs
     while true {
         let now = std.sys.Clock.now()
         if now >= due {
-            let after = take_snapshot(mut engines)
+            let after = take_snapshot(mut engines, s.skip)
             state.report = compare(before, after, page, hz, .Cpu)
             state.now = wall_seconds()
             observe(mut watcher_state, mut state.report, state.now)
@@ -161,7 +189,9 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs
             due += ((std.sys.Clock.now() - due) / step + 1) * step
             continue
         }
-        let wake = due
+        step_watcher(mut watcher_state, now, wall_seconds())
+        let idle = wait_watcher(watcher_state, now)
+        let wake = if idle < growth(now, due) { now + idle } else { due }
         if resume != 0 {
             if now >= resume {
                 std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?

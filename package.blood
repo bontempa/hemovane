@@ -5,6 +5,6 @@ Package {
     entry: "hemovane.main"
     ffi: Ffi {
         symbols: ["hemovane_*"]
-        linux: Link { c_sources: ["native/host.c"] }
+        linux: Link { c_sources: ["native/host.c", "native/tls.c"] }
     }
 }

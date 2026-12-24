@@ -83,8 +83,11 @@ priv fn api_history(s: Served, name: str, limit: u64) -> Option<str> {
     .Some(j.finish())
 }
 
-priv fn api_route(s: Served, path: str, query: str) -> Reply {
-    let parts = path.split("/")
+/// Everything below `/api/5/`.
+priv fn api_route(s: Served, q: Request) -> Reply {
+    let query = q.query.clone()
+    let rest = q.path[7..].clone()
+    let parts = rest.split("/")
     if parts.len() > 2 { return refuse("404 Not Found") }
     let name = parts[0].clone()
     if name == "pluginslist" && parts.len() == 1 { return json_reply(std.json.encode(words(READINGS))) }

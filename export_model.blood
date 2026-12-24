@@ -1,0 +1,61 @@
+/// What an exporter sends, and the shape every wire protocol has. No sockets here.
+namespace hemovane
+
+/// One value. `number` is nothing for text.
+pub struct Field {
+    pub name: str
+    pub number: Option<f64> = .None
+    pub text: str = ""
+}
+
+/// The values of one thing at one moment: table `network`, key `eth0`. The key is empty for tables with one row.
+pub struct Sample {
+    pub table: str
+    pub key: str = ""
+    pub fields: Vec<Field> = []
+}
+
+pub struct Batch {
+    /// Unix time in seconds.
+    pub at: u64
+    pub host: str
+    pub samples: Vec<Sample> = []
+}
+
+/// One `[export NAME]` section after checking. Secrets come from files named in the settings.
+pub struct ExportTarget {
+    pub name: str
+    pub kind: str
+    pub host: str = ""
+    pub port: u64 = 0
+    pub tls: bool = false
+    pub path: str = ""
+    pub user: str = ""
+    pub password: str = ""
+    pub token: str = ""
+    /// Database, bucket, keyspace, vhost or exchange, as the kind calls it.
+    pub database: str = ""
+    /// Table, measurement, topic, subject or prefix.
+    pub topic: str = "hemovane"
+    pub interval: u64 = 10
+    /// Anything the kind needs beyond the fields above.
+    pub options: Vec<Entry> = []
+}
+
+/// A conversation over one connection. Protocols only read `inbox` and `seed` and fill `outbox`;
+/// the engine owns the socket, the time limits and the retries.
+pub struct Talk {
+    pub kind: str
+    pub step: u64 = 0
+    pub inbox: std.bytes.Bytes
+    pub outbox: std.bytes.Bytes
+    /// Random bytes for nonces, fresh for each connection.
+    pub seed: Vec<u8> = []
+    /// Whatever the protocol must remember between messages.
+    pub memo: Vec<u8> = []
+    pub count: u64 = 0
+    /// Set once the peer accepts data, and cleared while an answer to a batch is awaited.
+    pub ready: bool = false
+    /// Why the conversation cannot go on. Never holds a secret.
+    pub failed: str = ""
+}

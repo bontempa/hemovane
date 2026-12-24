@@ -7,6 +7,10 @@ pub struct Watcher {
     pub cache: Vec<CheckResult> = []
     pub jobs: Vec<CheckJob> = []
     pub cursor: u64 = 0
+    pub extras: ExtrasState = ExtrasState {}
+    pub insight: InsightState = InsightState {}
+    pub peers: PeersState = PeersState {}
+    pub exports: ExportState = ExportState {}
 }
 
 priv fn config_path(s: Settings) -> str needs { std.sys.Fs, std.sys.Env } fails { Usage } {
@@ -30,9 +34,9 @@ priv fn config_path(s: Settings) -> str needs { std.sys.Fs, std.sys.Env } fails 
 priv fn trusted_owner(owner: u64, current: u64) -> bool { owner == 0 || owner == current }
 
 /// Read permissions and contents from the same open file, not two path lookups.
-priv fn new_watcher(s: Settings) -> Watcher needs { std.sys.Fs, std.sys.Env, Native } fails { Usage } {
+priv fn read_rules(s: Settings) -> Rules needs { std.sys.Fs, std.sys.Env, Native } fails { Usage } {
     let path = config_path(s)?
-    if path.is_empty() { return Watcher {} }
+    if path.is_empty() { return Rules {} }
     let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? fail Usage { message: "cannot open $path" }
     defer std.sys.Fs.close_quiet(move fd)
     let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 131072) ?? fail Usage { message: "cannot read $path (128 KiB max)" }
@@ -47,14 +51,41 @@ priv fn new_watcher(s: Settings) -> Watcher needs { std.sys.Fs, std.sys.Env, Nat
         }
         if (st.mode & 18) != 0 { fail Usage { message: "$path: line ${c.executable}: refusing commands in a group- or world-writable file" } }
     }
-    Watcher { rules: move c }
+    c
 }
 
-priv fn observe(mut w: Watcher, mut r: Report, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+priv fn new_watcher(s: Settings) -> Watcher needs { std.sys.Fs, std.sys.Env, Native } fails { Usage } {
+    let c = read_rules(s)?
+    // These check their settings and start nothing, so a refusal leaves nothing behind.
+    let extras = open_extras(c, s)?
+    let insight = open_insight(c, s)?
+    let peers = open_peers(c, s)?
+    let exports = open_exports(c, s)?
+    Watcher { rules: move c, extras: move extras, insight: move insight, peers: move peers, exports: move exports }
+}
+
+/// Work that must not wait for the next reading. Call it on every pass of a loop.
+priv fn step_watcher(mut w: Watcher, tick: u64, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {
+    step_extras(mut w.extras, tick, now)
+    step_insight(mut w.insight, tick, now)
+    step_peers(mut w.peers, tick, now)
+    step_exports(mut w.exports, tick, now)
+}
+
+/// Nanoseconds a loop may sleep before `step_watcher` has something to do.
+priv fn wait_watcher(w: Watcher, tick: u64) -> u64 {
+    std.num.min(std.num.min(wait_extras(w.extras, tick), wait_insight(w.insight, tick)), std.num.min(wait_peers(w.peers, tick), wait_exports(w.exports, tick)))
+}
+
+priv fn observe(mut w: Watcher, mut r: Report, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {
     let tick = std.sys.Clock.now()
     while w.cache.len() < w.rules.specs.len() { w.cache.push(CheckResult {}) }
     poll_checks(mut w, tick)
     r.checks = check_rows(w.rules, w.cache, r.tasks)
+    fill_extras(w.extras, mut r)
+    fill_peers(w.peers, mut r)
     update_alerts(w.rules, mut w.log, mut r, now)
+    fill_insight(mut w.insight, mut r, now)
+    feed_exports(mut w.exports, mut r, now)
     start_checks(mut w, tick)
 }

@@ -1,0 +1,19 @@
+/// Exporters that speak a binary protocol: PostgreSQL and TimescaleDB, MongoDB, Kafka, RabbitMQ, Cassandra, ZeroMQ.
+namespace hemovane
+
+const BINARY_KINDS: str = ""
+
+/// The usual port of a kind, or zero for a kind this file does not know.
+priv fn binary_port(_kind: str) -> u64 { 0 }
+
+/// Checks what the kind needs, answering a reason or an empty text.
+priv fn binary_check(_t: ExportTarget) -> str { "" }
+
+/// The connection is open: queue the first message.
+priv fn binary_open(_t: ExportTarget, mut k: Talk) { k.failed = "not built yet" }
+
+/// More bytes arrived in `inbox`. Use whole messages, leave the rest.
+priv fn binary_input(_t: ExportTarget, mut k: Talk) { k.failed = "not built yet" }
+
+/// Queue one batch. Called only while `ready`.
+priv fn binary_send(_t: ExportTarget, mut k: Talk, _b: Batch) { k.failed = "not built yet" }

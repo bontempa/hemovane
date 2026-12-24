@@ -34,7 +34,33 @@ pub struct CheckSpec {
     pub interval: u64 = 30
 }
 
+/// One line of a section that a part of the program checks for itself: `[server]`, `[export NAME]` ...
+/// The section heading itself is the row with an empty key.
+pub struct Entry {
+    pub section: str
+    pub name: str = ""
+    pub key: str = ""
+    pub value: str = ""
+    pub line: u64 = 0
+}
+
+const PLAIN_SECTIONS: str = "server public_ip cloud vms ai peers"
+const NAMED_SECTIONS: str = "export peer"
+
+/// The rows of one section, in order, without its heading.
+priv fn entries_of(c: Rules, section: str, name: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for e in c.entries { if e.section == section && e.name == name && !e.key.is_empty() { out.push(e.clone()) } }
+    out
+}
+
+priv fn has_section(c: Rules, section: str) -> bool {
+    for e in c.entries { if e.section == section { return true } }
+    false
+}
+
 pub struct Rules {
+    pub entries: Vec<Entry> = []
     pub hold: u64 = 10
     pub skip: u64 = 2
     pub timeout: u64 = 5
@@ -67,12 +93,15 @@ priv fn defaults_for(key: str) -> Limits {
     if key == "folder" { return Limits { low: 1073741824, mid: 5368709120, high: 10737418240 } }
     if key == "probe" { return Limits { low: 300, mid: 1000, high: 3000 } }
     if key == "watch" { return Limits { low: 1, mid: 1, high: 2 } }
+    if key == "gpu" || key == "npu" || key == "video" { return Limits { low: 700, mid: 900, high: 980 } }
+    if key == "gpu.memory" { return Limits { low: 700, mid: 850, high: 950 } }
+    if key == "vm.cpu" || key == "vm.memory" { return Limits { low: 700, mid: 850, high: 950 } }
     Limits { enabled: false }
 }
 
 priv fn base_key(key: str) -> str {
     if defaults_for(key).enabled { return key.clone() }
-    for prefix in ["container.cpu", "container.memory", "temperature", "network", "errors", "fs", "disk", "battery", "raid", "drive", "folder", "probe", "watch"] {
+    for prefix in ["container.cpu", "container.memory", "temperature", "network", "errors", "fs", "disk", "battery", "raid", "drive", "folder", "probe", "watch", "gpu.memory", "gpu", "npu", "video", "vm.cpu", "vm.memory"] {
         if key.starts_with("$prefix.") && key.len() > prefix.len() + 1 { return prefix.clone() }
     }
     ""
@@ -115,7 +144,7 @@ priv fn scaled_limit(text: str, n: u64, unit: u64, cap: u64) -> u64 fails { Usag
 }
 
 priv fn limit_amount(base: str, text: str, n: u64) -> u64 fails { Usage } {
-    if words("cpu cpu.iowait cpu.steal memory swap fs network container.cpu container.memory tracked battery").contains(base) {
+    if words("cpu cpu.iowait cpu.steal memory swap fs network container.cpu container.memory tracked battery gpu gpu.memory npu video vm.cpu vm.memory").contains(base) {
         let end = if text.ends_with("%") { text.len() - 1 } else { text.len() }
         return scaled_limit(text[0..end].clone(), n, 10, 1000)?
     }
@@ -195,6 +224,7 @@ priv fn spec_setting(mut spec: CheckSpec, k: str, v: str, n: u64) fails { Usage 
 priv fn parse_rules(text: str) -> Rules fails { Usage } {
     let c = Rules {}
     let section = ""
+    let entry_name = ""
     let folders: u64 = 0
     let n: u64 = 0
     for raw in text.split("\n") {
@@ -205,8 +235,16 @@ priv fn parse_rules(text: str) -> Rules fails { Usage } {
         if line.is_empty() { continue }
         if line.starts_with("[") && line.ends_with("]") {
             let title = line[1..line.len() - 1].trim().clone()
-            if title == "general" || title == "limits" || title == "actions" { section = title.clone(); continue }
-            let sep = title.find(" ") ?? fail invalid_line(n, "unknown section")
+            if title == "general" || title == "limits" || title == "actions" { section = title.clone(); entry_name = ""; continue }
+            let sep = title.find(" ") ?? title.len()
+            if words(PLAIN_SECTIONS).contains(title) || (sep < title.len() && words(NAMED_SECTIONS).contains(title[0..sep].clone())) {
+                section = title[0..sep].clone()
+                entry_name = if sep < title.len() { title[sep + 1..].trim().clone() } else { "" }
+                for e in c.entries { if e.section == section && e.name == entry_name { fail invalid_line(n, "duplicate section") } }
+                c.entries.push(Entry { section: section.clone(), name: entry_name.clone(), line: n })
+                continue
+            }
+            if sep == title.len() { fail invalid_line(n, "unknown section") }
             section = title[0..sep].clone()
             let name = title[sep + 1..].trim().clone()
             if !words("folder probe watch").contains(section) || name.is_empty() { fail invalid_line(n, "unknown section") }
@@ -242,6 +280,10 @@ priv fn parse_rules(text: str) -> Rules fails { Usage } {
             for h in c.hooks { if h.key == k { fail invalid_line(n, "duplicate action") } }
             c.executable = n
             c.hooks.push(Hook { key: k.clone(), args: words(v) })
+        } else if words("$PLAIN_SECTIONS $NAMED_SECTIONS").contains(section) {
+            for e in c.entries { if e.section == section && e.name == entry_name && e.key == k { fail invalid_line(n, "duplicate $k") } }
+            if c.entries.len() >= 512 { fail invalid_line(n, "too many settings") }
+            c.entries.push(Entry { section: section.clone(), name: entry_name.clone(), key: k.clone(), value: v.clone(), line: n })
         } else if !section.is_empty() {
             let j = c.specs.len() - 1
             spec_setting(mut c.specs[j], k, v, n)?

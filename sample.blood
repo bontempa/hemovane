@@ -114,7 +114,8 @@ priv fn read_filesystems() -> Vec<Filesystem> needs { std.sys.Fs, Native } {
 }
 
 /// Reads the whole machine once.
-priv fn take_snapshot(mut engines: Engines) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Env, Native } {
+/// `skip` names readings to leave out, as on the command line.
+priv fn take_snapshot(mut engines: Engines, _skip: Vec<str>) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Env, Native } {
     let containers = read_containers(mut engines, Native.clock_ticks())
     let load = words(slurp("/proc/loadavg"))
     let load_text = ""

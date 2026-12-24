@@ -1,0 +1,16 @@
+/// Other machines that run hemovane: listed in the settings file or found on the local network.
+namespace hemovane
+
+pub struct PeersState {
+    pub on: bool = false
+}
+
+priv fn open_peers(_c: Rules, _s: Settings) -> PeersState needs { std.sys.Fs, std.sys.Env } fails { Usage } { PeersState {} }
+
+priv fn step_peers(mut _x: PeersState, _tick: u64, _now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {}
+
+priv fn fill_peers(_x: PeersState, mut _r: Report) {}
+
+priv fn wait_peers(_x: PeersState, _tick: u64) -> u64 { std.u64.MAX }
+
+pub fn close_peers(move _x: PeersState) needs { std.sys.Process, std.sys.Net } {}

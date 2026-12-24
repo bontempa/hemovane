@@ -124,7 +124,7 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
 }
 
 /// One report over a one-second window, printed and done.
-priv fn run_once(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, Native } fails { std.sys.IoError, Usage } {
+priv fn run_once(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, Native } fails { std.sys.IoError, Usage } {
     if !s.connect.is_empty() {
         let .Some(remote) = fetch_report(s) else { fail Usage { message: "remote not answering" } }
         let copy = remote.clone()
@@ -136,9 +136,9 @@ priv fn run_once(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Fs, 
     defer stop_watcher(move w)
     let engines = open_engines()
     defer close_engines(move engines)
-    let before = take_snapshot(mut engines)
+    let before = take_snapshot(mut engines, s.skip)
     std.sys.Clock.sleep(std.time.seconds(1))
-    let after = take_snapshot(mut engines)
+    let after = take_snapshot(mut engines, s.skip)
     let r = compare(before, after, Native.page_size(), Native.clock_ticks(), s.order)
     observe(mut w, mut r, wall_seconds())
     finish_once(s, r)?
@@ -166,7 +166,7 @@ priv fn print_report(s: Settings, r: Report, now: u64) needs { std.sys.Stdio, st
 }
 
 /// Runs the command line and answers the exit status.
-priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native } {
+priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals, Native, Tls } {
     try {
         if check_helper(std.os.args()) is .Some(status) { return status }
         let s = parse_args(std.os.args())?
@@ -194,6 +194,6 @@ priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.os.Lib
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals } {
-    provide { Native, std.os.Libc } { run() }
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Poll, std.sys.Signals } {
+    provide { Native, Tls, std.os.Libc } { run() }
 }

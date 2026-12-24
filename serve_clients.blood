@@ -38,7 +38,7 @@ priv fn prepare_reply(s: Served, mut io: Exchange, previous: u64, now: u64, room
     let head = std.text.from_utf8_lossy(io.bytes.view_of()[0..end])
     let r = if end == 0 { refuse("431 Request Header Fields Too Large") } else {
         match request_path(head, s.host) {
-            .Ok(path) => route(s, path, head)
+            .Ok(target) => route(s, new_request(if head.starts_with("HEAD ") { "HEAD" } else { "GET" }, target, head, ""))
             .Err(no) => no.clone()
         }
     }

@@ -1,0 +1,4 @@
+/// The API's description of itself: `/docs` for people, `/api/openapi.json` for programs.
+namespace hemovane
+
+priv fn docs_route(_s: Served, _path: str) -> Reply { refuse("404 Not Found") }

@@ -30,25 +30,25 @@ test "full sample serves all plugins and safe field projections" {
     let s = Served { report: wire_fixture(), host: "host", cpu_name: "cpu", interval: 5, prefix: "/mnt", now: 1800000000 }
     remember(mut s.history, point_at(s.report, s.now))
     for name in words(READINGS) {
-        let reply = route(s, "/api/5/$name", "")
+        let reply = route(s, new_request("GET", "/api/5/$name", "", ""))
         assert reply.status == "200 OK"
         let c = std.json.Cursor.new(reply.body)
         c.skip_value()?
         assert c.at_end()
     }
-    let all = route(s, "/api/5/all", "")
+    let all = route(s, new_request("GET", "/api/5/all", "", ""))
     let c = std.json.Cursor.new(all.body)
     for name in words(READINGS) { assert c.get_field(name)?.is_some() }
     assert !all.body.contains("command\\")
-    let reply = route(s, "/api/5/processlist/pid", "")
+    let reply = route(s, new_request("GET", "/api/5/processlist/pid", "", ""))
     assert std.json.Cursor.new(reply.body).field("pid")?.index(0)?.as_u64()? == s.report.tasks[0].pid
-    let private = route(s, "/api/report", "")
+    let private = route(s, new_request("GET", "/api/report", "", ""))
     assert !private.body.contains("command\\")
     s.reveal = true
-    assert route(s, "/api/report", "").body.contains("command\\")
-    assert route(s, "/api/5/cpu/unknown", "").status == "404 Not Found"
+    assert route(s, new_request("GET", "/api/report", "", "")).body.contains("command\\")
+    assert route(s, new_request("GET", "/api/5/cpu/unknown", "", "")).status == "404 Not Found"
     s.report.hardware.drives = .None
-    assert route(s, "/api/5/smart", "").status == "503 Service Unavailable"
+    assert route(s, new_request("GET", "/api/5/smart", "", "")).status == "503 Service Unavailable"
 }
 
 test "history averages present values and wraps both rings" {

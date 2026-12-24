@@ -1,0 +1,20 @@
+/// Virtual machines, cloud details, neural processors, video engines and the public address.
+namespace hemovane
+
+pub struct ExtrasState {
+    pub on: bool = false
+}
+
+/// Checks the settings. Starts nothing.
+priv fn open_extras(_c: Rules, _s: Settings) -> ExtrasState needs { std.sys.Fs, std.sys.Env } fails { Usage } { ExtrasState {} }
+
+/// Moves background commands along. Called often; never waits.
+priv fn step_extras(mut _x: ExtrasState, _tick: u64, _now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {}
+
+/// Copies the latest results into a finished reading, before alerts are worked out.
+priv fn fill_extras(_x: ExtrasState, mut _r: Report) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {}
+
+/// Nanoseconds until `step_extras` has something to do.
+priv fn wait_extras(_x: ExtrasState, _tick: u64) -> u64 { std.u64.MAX }
+
+pub fn close_extras(move _x: ExtrasState) needs { std.sys.Process } {}

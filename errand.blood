@@ -1,0 +1,59 @@
+/// A command that runs beside the main loop. Nothing here ever waits for it.
+namespace hemovane
+
+/// This very program, even after an update replaced or removed its file. Helpers run through it.
+priv fn self_program() -> str { "/proc/self/exe" }
+
+pub struct Errand {
+    pub child: std.sys.IoChild
+    pub input: std.bytes.Bytes
+    pub sent: u64 = 0
+    pub output: std.bytes.Bytes
+    pub limit: u64
+    pub deadline: u64
+}
+
+/// `code` is 124 when the command ran out of time, and 125 when it said too much.
+pub struct Outcome {
+    pub code: u64
+    pub text: str
+}
+
+/// `input` reaches the command on its standard input, so secrets stay out of the argument list.
+/// `limit` caps the output in bytes. `now` and the deadline are monotonic nanoseconds.
+priv fn send_errand(args: Vec<str>, input: str, limit: u64, now: u64, seconds: u64) -> Option<Errand> needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(std.sys.argv_command(args), options) ?? return .None
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(input)
+    .Some(Errand { child: move child, input: move bytes, output: std.bytes.Bytes.new(), limit: limit, deadline: now + seconds * 1000000000 })
+}
+
+/// Moves input and output along. Nothing until the command has finished or was given up on;
+/// the caller then ends the errand.
+priv fn poll_errand(mut e: Errand, now: u64) -> Option<Outcome> needs { std.sys.Process } {
+    while e.sent < e.input.len() {
+        let n = e.child.write_some(e.input.view_of()[e.sent..]) ?? 0
+        if n == 0 { break }
+        e.sent += n
+    }
+    if e.sent >= e.input.len() { e.child.close_stdin() }
+    let exit = e.child.try_wait() ?? .Some(.Unknown)
+    while true {
+        let n = e.child.read_stdout_within(mut e.output, 0) ?? 0
+        if n == 0 { break }
+        if e.output.len() > e.limit { return .Some(Outcome { code: 125, text: "" }) }
+    }
+    if exit is .Some(status) {
+        let code: u64 = if status is .Code(c) { c.to_u64() } else { 124 }
+        return .Some(Outcome { code: code, text: std.text.from_utf8_lossy(e.output.view_of()) })
+    }
+    if now >= e.deadline { return .Some(Outcome { code: 124, text: "" }) }
+    .None
+}
+
+priv fn end_errand(move e: Errand) needs { std.sys.Process } {
+    let Errand { child, .. } = move e
+    child.abort()
+}

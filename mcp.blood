@@ -1,0 +1,4 @@
+/// Read-only tools for assistants, over the Model Context Protocol at `/mcp`.
+namespace hemovane
+
+priv fn mcp_route(_s: Served, _q: Request) -> Reply { refuse("404 Not Found") }

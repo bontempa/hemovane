@@ -1,0 +1,6 @@
+/// Encryption for the web server through the system's own OpenSSL, loaded only when asked for.
+namespace hemovane
+
+pub extern service Tls {
+    fn available() -> i32 = "hemovane_tls_available";
+}

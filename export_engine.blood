@@ -1,0 +1,18 @@
+/// Owns the connections to databases and message brokers, their time limits and retries.
+namespace hemovane
+
+pub struct ExportState {
+    pub on: bool = false
+}
+
+priv fn open_exports(_c: Rules, _s: Settings) -> ExportState needs { std.sys.Fs, std.sys.Env } fails { Usage } { ExportState {} }
+
+/// Queues a finished reading for every target that is due, and notes in it how each export is doing.
+priv fn feed_exports(mut _x: ExportState, mut _r: Report, _now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {}
+
+priv fn step_exports(mut _x: ExportState, _tick: u64, _now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {}
+
+/// Nanoseconds until something is due; at most 50 ms while a conversation is open.
+priv fn wait_exports(_x: ExportState, _tick: u64) -> u64 { std.u64.MAX }
+
+pub fn close_exports(move _x: ExportState) needs { std.sys.Process, std.sys.Net } {}

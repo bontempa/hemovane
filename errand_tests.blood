@@ -1,0 +1,33 @@
+namespace hemovane
+
+priv fn finish_errand(args: Vec<str>, input: str, limit: u64, seconds: u64) -> Outcome needs { std.sys.Process, std.sys.Clock } {
+    let made = send_errand(args, input, limit, std.sys.Clock.now(), seconds)
+    match move made {
+        .Some(e) => {
+            defer end_errand(move e)
+            while true {
+                if poll_errand(mut e, std.sys.Clock.now()) is .Some(done) { return done }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            Outcome { code: 999, text: "" }
+        }
+        .None => Outcome { code: 998, text: "" }
+    }
+}
+
+test "an errand carries input to a command and its output back" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let big = std.text.repeat("0123456789abcdef", 20000)
+        let done = finish_errand(["cat"], big, 1000000, 10)
+        assert done.code == 0
+        assert done.text == big
+    }
+}
+
+test "an errand is given up on when it says too much, takes too long or does not exist" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert finish_errand(["cat"], std.text.repeat("x", 5000), 100, 10).code == 125
+        assert finish_errand(["sleep", "5"], "", 100, 0).code == 124
+        assert finish_errand(["/nonexistent/hemovane"], "", 100, 1).code == 998
+    }
+}

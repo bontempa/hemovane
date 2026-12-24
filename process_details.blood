@@ -1,0 +1,5 @@
+/// More about one process than a table row holds, read only when someone asks.
+namespace hemovane
+
+/// Answers `GET /api/process/PID`.
+priv fn process_reply(_s: Served, _q: Request) -> Reply needs { std.sys.Fs, Native } { refuse("404 Not Found") }
