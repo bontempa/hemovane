@@ -1,11 +1,14 @@
 /// Fixed capacity rings. Negative values are missing, never part of a mean.
 namespace hemovane
 
-const SUMMARY_KEYS: str = "cpu_percent memory_percent swap_percent load network_in network_out disk_read disk_write celsius"
+const SUMMARY_KEYS: str = "cpu_percent memory_percent swap_percent load network_in network_out disk_read disk_write celsius storage_percent gpu_percent"
 
 pub struct HistoryPoint {
     pub at: u64
-    pub values: [f64; 9]
+    pub items: Vec<ItemSample> = []
+    pub values: [f64; 11]
+    // Only the raw hour serves these v5 fields. They are not part of the export row.
+    pub detail: [f64; 9] = [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0]
 }
 
 pub struct HistoryRing {
@@ -14,9 +17,12 @@ pub struct HistoryRing {
 }
 
 pub struct History {
+    /// Readings that must not be retained per item or published by this server.
+    pub skip: Vec<str> = []
     pub hour: HistoryRing = HistoryRing { rows: Vec.with_capacity(3600) }
     pub day: HistoryRing = HistoryRing { rows: Vec.with_capacity(1440) }
-    pub counts: [u64; 9] = [0,0,0,0,0,0,0,0,0]
+    pub items: Vec<ItemTrace> = []
+    pub counts: [u64; 11] = [0,0,0,0,0,0,0,0,0,0,0]
 }
 
 priv fn point_at(r: Report, at: u64) -> HistoryPoint {
@@ -24,7 +30,7 @@ priv fn point_at(r: Report, at: u64) -> HistoryPoint {
     let used = growth(m.available, m.total)
     let swapped = growth(m.swap_free, m.swap_total)
     let load = words(r.load)
-    let p = HistoryPoint { at: at, values: [percent(r.cpu), -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0] }
+    let p = HistoryPoint { at: at, values: [percent(r.cpu), -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0] }
     if m.total > 0 { p.values[1] = percent(share(used, m.total)) }
     if m.swap_total > 0 { p.values[2] = percent(share(swapped, m.swap_total)) }
     if load.len() > 0 { p.values[3] = std.num.parse_f64(load[0]) ?? -1.0 }
@@ -39,30 +45,51 @@ priv fn point_at(r: Report, at: u64) -> HistoryPoint {
         for x in r.disks { p.values[6] += x.input.to_f64(); p.values[7] += x.output.to_f64() }
     }
     for x in r.sensors { p.values[8] = std.num.max(p.values[8], x.milli.to_f64() / 1000.0) }
+    for x in r.filesystems {
+        if !x.read_only && (x.used > 0 || x.available > 0) {
+            p.values[9] = std.num.max(p.values[9], percent(share(x.used, x.used + x.available)))
+        }
+    }
+    for x in r.hardware.gpus {
+        if x.busy is .Some(v) { p.values[10] = std.num.max(p.values[10], percent(v)) }
+    }
+    p.detail[0] = percent(r.kernel.parts.user)
+    p.detail[1] = percent(r.kernel.parts.system)
+    p.detail[2] = percent(r.kernel.parts.iowait)
+    if load.len() == 3 {
+        p.detail[3] = std.num.parse_f64(load[1]) ?? -1.0
+        p.detail[4] = std.num.parse_f64(load[2]) ?? -1.0
+    }
+    p.detail[5] = r.task_count.to_f64()
+    p.detail[6] = r.counts.running.to_f64()
+    p.detail[7] = r.counts.sleeping.to_f64()
+    p.detail[8] = r.counts.threads.to_f64()
+    sample_items(mut p, r)
     p
 }
 
 priv fn ring_add(mut ring: HistoryRing, p: HistoryPoint, cap: u64) {
-    if ring.rows.len() < cap { ring.rows.push(p.clone()); return }
-    ring.rows[ring.start] = p.clone()
+    if ring.rows.len() < cap { ring.rows.push(summary_only(p)); return }
+    ring.rows[ring.start] = summary_only(p)
     ring.start = (ring.start + 1) % cap
 }
 
 priv fn remember(mut h: History, p: HistoryPoint) {
     let count = h.hour.rows.len()
-    if count > 0 && h.hour.rows[(h.hour.start + count - 1) % count].at > p.at { h = History {} }
+    if count > 0 && h.hour.rows[(h.hour.start + count - 1) % count].at > p.at { h = History { skip: h.skip.clone() } }
+    for x in p.items { if !h.skip.contains(x.kind) { trace_item(mut h.items, x) } }
     let minute = p.at - p.at % 60
     let n = h.day.rows.len()
     let last = if n == 0 { 0 } else { (h.day.start + n - 1) % n }
     ring_add(mut h.hour, p, 3600)
     if n == 0 || h.day.rows[last].at != minute {
-        let first = p.clone()
+        let first = summary_only(p)
         first.at = minute
-        for i in 0..9 { h.counts[i] = if p.values[i] >= 0.0 { 1 } else { 0 } }
+        for i in 0..11 { h.counts[i] = if p.values[i] >= 0.0 { 1 } else { 0 } }
         ring_add(mut h.day, first, 1440)
         return
     }
-    for i in 0..9 {
+    for i in 0..11 {
         if p.values[i] < 0.0 { continue }
         h.counts[i] += 1
         let mean = h.day.rows[last].values[i]
@@ -77,7 +104,7 @@ priv fn summary_value(mut j: std.json.Writer, value: f64) {
 priv fn write_point(mut j: std.json.Writer, p: HistoryPoint, keys: Vec<str>) {
     j.begin_object()
     j.field_u64("at", p.at)
-    for i in 0..9 { j.key(keys[i]); summary_value(mut j, p.values[i]) }
+    for i in 0..11 { j.key(keys[i]); summary_value(mut j, p.values[i]) }
     j.end_object()
 }
 
@@ -96,4 +123,84 @@ priv fn history_json(ring: HistoryRing, now: u64, span: u64, step: u64) -> str {
     j.end_array()
     j.end_object()
     j.finish()
+}
+
+priv fn summary_only(p: HistoryPoint) -> HistoryPoint {
+    HistoryPoint { at: p.at, values: p.values, detail: p.detail }
+}
+
+// At most 192 × 256 × 32 bytes of points. Store each name once, not on every beat.
+const TRACE_LENGTH: u64 = 256
+const TRACE_COUNT: u64 = 192
+
+@derive(Copy)
+pub struct ItemValue {
+    pub at: u64
+    pub values: [f64; 3]
+}
+
+pub struct ItemSample {
+    pub kind: str
+    pub name: str
+    pub point: ItemValue
+}
+
+pub struct ItemTrace {
+    pub kind: str
+    pub name: str
+    pub rows: Vec<ItemValue> = Vec.with_capacity(TRACE_LENGTH)
+    pub start: u64 = 0
+}
+
+priv fn trace_item(mut traces: Vec<ItemTrace>, x: ItemSample) {
+    let slot = traces.len()
+    let oldest: u64 = 0
+    let last = x.point.at
+    for i in 0..traces.len() {
+        let n = traces[i].rows.len()
+        let prev = traces[i].rows[(traces[i].start + n - 1) % n].at
+        if traces[i].kind == x.kind && traces[i].name == x.name {
+            if prev == x.point.at { return }
+            slot = i
+            break
+        }
+        if prev < last { oldest = i; last = prev }
+    }
+    if slot == traces.len() {
+        let fresh = ItemTrace { kind: x.kind.clone(), name: x.name.clone() }
+        if slot == TRACE_COUNT { slot = oldest; traces[slot] = move fresh } else { traces.push(move fresh) }
+    }
+    if traces[slot].rows.len() < TRACE_LENGTH { traces[slot].rows.push(x.point); return }
+    let i = traces[slot].start
+    traces[slot].rows[i] = x.point
+    traces[slot].start = (i + 1) % TRACE_LENGTH
+}
+
+priv fn add_item(mut p: HistoryPoint, kind: str, name: str, a: f64, b: f64, c: f64) {
+    if name.is_empty() || name.len() > 512 || p.items.len() >= TRACE_COUNT { return }
+    p.items.push(ItemSample { kind: kind.clone(), name: name.clone(), point: ItemValue { at: p.at, values: [a, b, c] } })
+}
+
+priv fn sample_items(mut p: HistoryPoint, r: Report) {
+    for x in r.network { add_item(mut p, "network", x.name, x.input.to_f64(), x.output.to_f64(), -1.0) }
+    if r.containers is .Some(rows) {
+        for x in rows {
+            let pc = if x.memory_limit > 0 { percent(share(x.memory, x.memory_limit)) } else { -1.0 }
+            add_item(mut p, "containers", x.name, percent(x.cpu), x.memory.to_f64(), pc)
+        }
+    }
+    for x in r.disks { add_item(mut p, "diskio", x.name, x.input.to_f64(), x.output.to_f64(), -1.0) }
+    for x in r.filesystems {
+        let pc = if x.used + x.available > 0 { percent(share(x.used, x.used + x.available)) } else { -1.0 }
+        add_item(mut p, "fs", x.path, pc, x.used.to_f64(), x.available.to_f64())
+    }
+    for x in r.sensors { add_item(mut p, "sensors", x.name, x.milli.to_f64() / 1000.0, -1.0, -1.0) }
+    for x in r.hardware.gpus {
+        let busy = if x.busy is .Some(v) { percent(v) } else { -1.0 }
+        let temp = if x.milli is .Some(v) { v.to_f64() / 1000.0 } else { -1.0 }
+        let mem = -1.0
+        if x.memory_total is .Some(total) && total > 0 && x.memory_used is .Some(used) { mem = percent(share(used, total)) }
+        add_item(mut p, "gpu", x.name, busy, mem, temp)
+    }
+    for i in 0..std.num.min(TRACE_COUNT, r.cores.len()) { add_item(mut p, "percpu", "$i", percent(r.cores[i]), -1.0, -1.0) }
 }

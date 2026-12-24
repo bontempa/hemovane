@@ -1,0 +1,100 @@
+namespace hemovane
+
+// Stable even when this machine lacks a device. A trailing ! marks a running count.
+const API_FIELDS: str = r#"version version:string
+quicklook cpu:percent mem:percent swap:percent cpu_log_core:number cpu_name:string
+mem total:byte available:byte used:byte percent:percent active:byte inactive:byte free:byte buffers:byte cached:byte shared:byte slab:byte
+uptime seconds:second
+load min1:number min5:number min15:number cpucore:number
+sensors label:string value:celsius unit:string warning:celsius critical:celsius
+network interface_name:string bytes_recv:bytepersecond bytes_sent:bytepersecond bytes_recv_cumul:byte! bytes_sent_cumul:byte! is_up:bool bytes_speed_rate_per_sec:bytepersecond
+fs mnt_point:string fs_type:string size:byte used:byte free:byte percent:percent
+containers name:string status:string image:array cpu_percent:percent memory_usage:byte id:string command:string ports:string memory_limit:byte memory_percent:percent started_at:second
+cpu total:percent cpucore:number idle:percent user:percent system:percent nice:percent iowait:percent irq:percent guest:percent steal:percent ctx_switches:persecond interrupts:persecond soft_interrupts:persecond
+percpu cpu_number:number total:percent
+memswap total:byte free:byte used:byte percent:percent sin:bytepersecond sout:bytepersecond
+diskio disk_name:string read_bytes:bytepersecond write_bytes:bytepersecond read_bytes_cumul:byte! write_bytes_cumul:byte! read_count:persecond write_count:persecond read_latency:millisecond write_latency:millisecond
+gpu gpu_id:string name:string proc:percent temperature:celsius mem:percent
+processcount total:number running:number sleeping:number thread:number
+processlist pid:number name:string status:string username:string nice:number cpu_num:number num_threads:number cpu_percent:percent memory_percent:percent memory_info:object
+programlist name:string nprocs:number username:string status:string num_threads:number cpu_percent:percent memory_percent:percent memory_info:object
+connections listening:number opening:number established:number closing:number udp:number tracked:number tracked_max:number
+alert subject:string level:string value:string began:second ended:second culprits:array
+folders path:string size:byte
+ports indice:string description:string status:second
+amps name:string count:number
+ip address:string public_address:string public_info_human:string
+system hostname:string os_name:string os_version:string linux_distro:string
+wifi ssid:string quality_level:dBm
+raid name:string level:string running:bool present:number expected:number rebuilt_percent:percent
+smart name:string model:string healthy:bool celsius:celsius hours:hour! reallocated:number! pending:number
+irq name:string rate:persecond
+now iso:string
+vms name:string engine:string status:string cpu_percent:percent cores:number memory:byte memory_total:byte load:string release:string
+cloud provider:string kind:string zone:string id:string name:string
+npu name:string driver:string busy_percent:percent mhz:MHz mhz_max:MHz memory_used:byte memory_total:byte celsius:celsius
+mpp name:string kind:string busy_percent:percent used_percent:percent sessions:number
+public_ip address:string place:string
+peers name:string address:string state:string cpu_percent:percent memory_percent:percent load:string alerts:number version:string found:bool
+insight state:string status:string text:string at:second model:string error:string next_at:second
+export name:string kind:string state:string sent:number! at:second error:string
+core log:number"#
+
+priv fn field_note(name: str, field: str) -> str {
+    if field == "total" && (name == "cpu" || name == "percpu") { return "Busy CPU time" }
+    if field == "cpu_percent" { return "CPU use relative to one core" }
+    if field == "bytes_recv" { return "Incoming traffic" }
+    if field == "bytes_sent" { return "Outgoing traffic" }
+    if field == "min1" || field == "min5" || field == "min15" { return "Mean load over ${field[3..]} minutes" }
+    if field == "mnt_point" { return "Folder where the volume is mounted" }
+    if field == "value" && name == "sensors" { return "Measured temperature" }
+    if field == "memory_info" { return "Resident and virtual memory in bytes" }
+    if field == "log" || field == "cpu_log_core" || field == "cpucore" { return "Logical CPUs" }
+    if field == "command" { return "Command line, empty when hidden" }
+    if field == "sin" { return "Data read from swap" }
+    if field == "sout" { return "Data written to swap" }
+    if field == "proc" { return "Time the GPU was busy" }
+    if field == "mem" { return "Memory in use" }
+    if field == "percent" { return "Fraction in use" }
+    if field == "iowait" { return "Time waiting for input or output" }
+    if field == "status" && name == "ports" { return "Response time or false on failure" }
+    if field.ends_with("_cumul") { return "${field.replace("_cumul", "").replace("_", " ")} since the device appeared" }
+    "$name: ${field.replace("_", " ")}"
+}
+
+priv fn write_info(mut j: std.json.Writer, name: str) {
+    j.begin_object()
+    for line in API_FIELDS.lines() {
+        if !line.starts_with("$name ") { continue }
+        let f = words(line)
+        for i in 1..f.len() {
+            let spec = f[i].split(":")
+            let unit = spec[1].replace("!", "")
+            let rate = unit.ends_with("persecond")
+            let count = spec[1].ends_with("!")
+            j.key(spec[0])
+            j.begin_object()
+            j.field_str("unit", unit)
+            j.field_str("description", field_note(name, spec[0]))
+            j.field_str("type", if count { "counter" } else if rate { "rate" } else { "gauge" })
+            j.field_bool("rate", rate)
+            j.field_bool("counter", count)
+            j.end_object()
+        }
+        break
+    }
+    j.end_object()
+}
+
+priv fn api_meta(s: Served, name: str, info: bool) -> str {
+    let j = std.json.Writer.new()
+    if name == "all" {
+        j.begin_object()
+        for id in api_readings(s) {
+            j.key(id)
+            if info { write_info(mut j, id) } else { write_limits(mut j, s.rules, id) }
+        }
+        j.end_object()
+    } else if info { write_info(mut j, name) } else { write_limits(mut j, s.rules, name) }
+    j.finish()
+}

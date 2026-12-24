@@ -78,5 +78,229 @@ priv fn metrics(r: Report) -> str {
             metric_row(mut out, mut seen_memory_container, "container_memory_bytes", "container", rows[i].name, rows[i].memory.to_f64())
         }
     }
+    prom_gauge(mut out, "cloud_info_available", "Whether cloud metadata is available.", if r.extras.cloud.is_some() { 1.0 } else { 0.0 })
+    prom_gauge(mut out, "public_ip_available", "Whether the public address is known.", if r.extras.public_ip.is_some() { 1.0 } else { 0.0 })
+    metric_header(mut out, "alerts", "Open alerts at this level.", "gauge")
+    for level in [Level.Careful, Level.Warning, Level.Critical] {
+        let count: u64 = 0
+        for a in r.alerts { if a.ended.is_none() && a.level == level { count += 1 } }
+        out.push("hemovane_alerts{level=\"${json_level(level)}\"} $count\n")
+    }
+    metric_header(mut out, "export_state", "Current state of each export.", "gauge")
+    for state in ["waiting", "connected", "sent", "failed"] {
+        let seen: Set<str> = Set.new()
+        for i in 0..std.num.min(128, r.extras.outlets.len()) {
+            let x = r.extras.outlets[i]
+            if x.name.len() > 512 || seen.contains(x.name) { continue }
+            let _ = seen.insert(x.name.clone())
+            let flag = if x.state == state { "1" } else { "0" }
+            out.push("hemovane_export_state{export=\"${metric_label(x.name)}\",state=\"$state\"} $flag\n")
+        }
+    }
+    if r.extras.insight is .Some(x) {
+        metric_header(mut out, "insight_state", "Current state of the health report.", "gauge")
+        for state in ["idle", "writing", "ready", "failed"] {
+            let flag = if state == x.state { "1" } else { "0" }
+            out.push("hemovane_insight_state{state=\"$state\"} $flag\n")
+        }
+        if x.at > 0 { prom_gauge(mut out, "insight_timestamp_seconds", "Time of the latest health report.", x.at.to_f64()) }
+    }
+    if r.extras.vms is .Some(guests) {
+        metric_header(mut out, "vm_cpu_ratio", "CPU use relative to one core.", "gauge")
+        let seen_vm_cpu_ratio: Map<str, bool> = Map.new()
+        for i in 0..std.num.min(128, guests.len()) {
+            let x = guests[i]
+            let .Some(v) = x.cpu else { continue }
+            metric_row(mut out, mut seen_vm_cpu_ratio, "vm_cpu_ratio", "vm", x.name, v.to_f64() / 1000.0)
+        }
+        metric_header(mut out, "vm_cores", "Virtual CPUs assigned.", "gauge")
+        let seen_vm_cores: Map<str, bool> = Map.new()
+        for i in 0..std.num.min(128, guests.len()) {
+            let x = guests[i]
+            let .Some(v) = x.cores else { continue }
+            metric_row(mut out, mut seen_vm_cores, "vm_cores", "vm", x.name, v.to_f64())
+        }
+        metric_header(mut out, "vm_memory_bytes", "Resident memory in bytes.", "gauge")
+        let seen_vm_memory_bytes: Map<str, bool> = Map.new()
+        for i in 0..std.num.min(128, guests.len()) {
+            let x = guests[i]
+            let .Some(v) = x.memory else { continue }
+            metric_row(mut out, mut seen_vm_memory_bytes, "vm_memory_bytes", "vm", x.name, v.to_f64())
+        }
+        metric_header(mut out, "vm_memory_total_bytes", "Assigned memory in bytes.", "gauge")
+        let seen_vm_memory_total_bytes: Map<str, bool> = Map.new()
+        for i in 0..std.num.min(128, guests.len()) {
+            let x = guests[i]
+            let .Some(v) = x.memory_total else { continue }
+            metric_row(mut out, mut seen_vm_memory_total_bytes, "vm_memory_total_bytes", "vm", x.name, v.to_f64())
+        }
+        metric_header(mut out, "vm_running", "Whether the guest is running.", "gauge")
+        let seen_vm_running: Map<str, bool> = Map.new()
+        for i in 0..std.num.min(128, guests.len()) {
+            let x = guests[i]
+            metric_row(mut out, mut seen_vm_running, "vm_running", "vm", x.name, if x.status == "running" { 1.0 } else { 0.0 })
+        }
+    }
+    metric_header(mut out, "npu_busy_ratio", "Neural processor busy fraction.", "gauge")
+    let seen_npu_busy_ratio: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.npus.len()) {
+        let x = r.extras.npus[i]
+        let .Some(v) = x.busy else { continue }
+        metric_row(mut out, mut seen_npu_busy_ratio, "npu_busy_ratio", "npu", x.name, v.to_f64() / 1000.0)
+    }
+    metric_header(mut out, "npu_memory_used_bytes", "Neural processor memory in use.", "gauge")
+    let seen_npu_memory_used_bytes: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.npus.len()) {
+        let x = r.extras.npus[i]
+        let .Some(v) = x.memory_used else { continue }
+        metric_row(mut out, mut seen_npu_memory_used_bytes, "npu_memory_used_bytes", "npu", x.name, v.to_f64())
+    }
+    metric_header(mut out, "npu_memory_total_bytes", "Neural processor memory capacity.", "gauge")
+    let seen_npu_memory_total_bytes: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.npus.len()) {
+        let x = r.extras.npus[i]
+        let .Some(v) = x.memory_total else { continue }
+        metric_row(mut out, mut seen_npu_memory_total_bytes, "npu_memory_total_bytes", "npu", x.name, v.to_f64())
+    }
+    metric_header(mut out, "npu_temperature_celsius", "Neural processor temperature.", "gauge")
+    let seen_npu_temperature_celsius: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.npus.len()) {
+        let x = r.extras.npus[i]
+        let .Some(v) = x.milli else { continue }
+        metric_row(mut out, mut seen_npu_temperature_celsius, "npu_temperature_celsius", "npu", x.name, v.to_f64() / 1000.0)
+    }
+    metric_header(mut out, "npu_frequency_megahertz", "Neural processor clock.", "gauge")
+    let seen_npu_frequency_megahertz: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.npus.len()) {
+        let x = r.extras.npus[i]
+        let .Some(v) = x.mhz else { continue }
+        metric_row(mut out, mut seen_npu_frequency_megahertz, "npu_frequency_megahertz", "npu", x.name, v.to_f64())
+    }
+    metric_header(mut out, "npu_max_frequency_megahertz", "Neural processor maximum clock.", "gauge")
+    let seen_npu_max_frequency_megahertz: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.npus.len()) {
+        let x = r.extras.npus[i]
+        let .Some(v) = x.mhz_max else { continue }
+        metric_row(mut out, mut seen_npu_max_frequency_megahertz, "npu_max_frequency_megahertz", "npu", x.name, v.to_f64())
+    }
+    metric_header(mut out, "video_busy_ratio", "Video engine busy fraction.", "gauge")
+    let seen_video_busy_ratio: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.video.len()) {
+        let x = r.extras.video[i]
+        let .Some(v) = x.busy else { continue }
+        metric_row(mut out, mut seen_video_busy_ratio, "video_busy_ratio", "video", "${x.name}:${x.kind}", v.to_f64() / 1000.0)
+    }
+    metric_header(mut out, "video_used_ratio", "Video engine capacity in use.", "gauge")
+    let seen_video_used_ratio: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.video.len()) {
+        let x = r.extras.video[i]
+        let .Some(v) = x.used else { continue }
+        metric_row(mut out, mut seen_video_used_ratio, "video_used_ratio", "video", "${x.name}:${x.kind}", v.to_f64() / 1000.0)
+    }
+    metric_header(mut out, "video_sessions", "Active video sessions.", "gauge")
+    let seen_video_sessions: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.video.len()) {
+        let x = r.extras.video[i]
+        let .Some(v) = x.sessions else { continue }
+        metric_row(mut out, mut seen_video_sessions, "video_sessions", "video", "${x.name}:${x.kind}", v.to_f64())
+    }
+    metric_header(mut out, "gpu_busy_ratio", "Graphics processor busy fraction.", "gauge")
+    let seen_gpu_busy_ratio: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.hardware.gpus.len()) {
+        let x = r.hardware.gpus[i]
+        let .Some(v) = x.busy else { continue }
+        metric_row(mut out, mut seen_gpu_busy_ratio, "gpu_busy_ratio", "gpu", x.name, v.to_f64() / 1000.0)
+    }
+    metric_header(mut out, "gpu_memory_used_bytes", "Graphics memory in use.", "gauge")
+    let seen_gpu_memory_used_bytes: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.hardware.gpus.len()) {
+        let x = r.hardware.gpus[i]
+        let .Some(v) = x.memory_used else { continue }
+        metric_row(mut out, mut seen_gpu_memory_used_bytes, "gpu_memory_used_bytes", "gpu", x.name, v.to_f64())
+    }
+    metric_header(mut out, "gpu_memory_total_bytes", "Graphics memory capacity.", "gauge")
+    let seen_gpu_memory_total_bytes: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.hardware.gpus.len()) {
+        let x = r.hardware.gpus[i]
+        let .Some(v) = x.memory_total else { continue }
+        metric_row(mut out, mut seen_gpu_memory_total_bytes, "gpu_memory_total_bytes", "gpu", x.name, v.to_f64())
+    }
+    metric_header(mut out, "probe_duration_seconds", "Time for a successful check.", "gauge")
+    let seen_probe_duration_seconds: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.checks.probes.len()) {
+        let x = r.checks.probes[i]
+        let .Some(v) = x.millis else { continue }
+        metric_row(mut out, mut seen_probe_duration_seconds, "probe_duration_seconds", "probe", x.name, v.to_f64() / 1000.0)
+    }
+    metric_header(mut out, "probe_up", "Whether the check succeeded.", "gauge")
+    let seen_probe_up: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.checks.probes.len()) {
+        let x = r.checks.probes[i]
+        metric_row(mut out, mut seen_probe_up, "probe_up", "probe", x.name, if x.millis.is_some() { 1.0 } else { 0.0 })
+    }
+    metric_header(mut out, "folder_size_bytes", "Allocated space below the folder.", "gauge")
+    let seen_folder_size_bytes: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.checks.folders.len()) {
+        let x = r.checks.folders[i]
+        let .Some(v) = x.size else { continue }
+        metric_row(mut out, mut seen_folder_size_bytes, "folder_size_bytes", "folder", x.path, v.to_f64())
+    }
+    metric_header(mut out, "watch_processes", "Processes matching the configured check.", "gauge")
+    let seen_watch_processes: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.checks.watches.len()) {
+        let x = r.checks.watches[i]
+        metric_row(mut out, mut seen_watch_processes, "watch_processes", "watch", x.name, x.count.to_f64())
+    }
+    metric_header(mut out, "watch_cpu_ratio", "CPU used by the group relative to one core.", "gauge")
+    let seen_watch_cpu_ratio: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.checks.watches.len()) {
+        let x = r.checks.watches[i]
+        metric_row(mut out, mut seen_watch_cpu_ratio, "watch_cpu_ratio", "watch", x.name, x.cpu.to_f64() / 1000.0)
+    }
+    metric_header(mut out, "watch_memory_bytes", "Resident memory used by the group.", "gauge")
+    let seen_watch_memory_bytes: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.checks.watches.len()) {
+        let x = r.checks.watches[i]
+        metric_row(mut out, mut seen_watch_memory_bytes, "watch_memory_bytes", "watch", x.name, x.memory.to_f64())
+    }
+    metric_header(mut out, "export_batches_total", "Batches delivered since startup.", "counter")
+    let seen_export_batches_total: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.outlets.len()) {
+        let x = r.extras.outlets[i]
+        metric_row(mut out, mut seen_export_batches_total, "export_batches_total", "export", x.name, x.sent.to_f64())
+    }
+    metric_header(mut out, "export_last_success_seconds", "Unix time of the last delivery.", "gauge")
+    let seen_export_last_success_seconds: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.outlets.len()) {
+        let x = r.extras.outlets[i]
+        if x.at == 0 { continue }
+        metric_row(mut out, mut seen_export_last_success_seconds, "export_last_success_seconds", "export", x.name, x.at.to_f64())
+    }
+    metric_header(mut out, "peer_up", "Whether the peer is online.", "gauge")
+    let seen_peer_up: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.peers.len()) {
+        let x = r.extras.peers[i]
+        metric_row(mut out, mut seen_peer_up, "peer_up", "peer", x.name, if x.state == "online" { 1.0 } else { 0.0 })
+    }
+    metric_header(mut out, "peer_cpu_ratio", "Peer CPU busy fraction.", "gauge")
+    let seen_peer_cpu_ratio: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.peers.len()) {
+        let x = r.extras.peers[i]
+        let .Some(v) = x.cpu else { continue }
+        metric_row(mut out, mut seen_peer_cpu_ratio, "peer_cpu_ratio", "peer", x.name, v.to_f64() / 1000.0)
+    }
+    metric_header(mut out, "peer_memory_ratio", "Peer memory in use.", "gauge")
+    let seen_peer_memory_ratio: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.peers.len()) {
+        let x = r.extras.peers[i]
+        let .Some(v) = x.memory else { continue }
+        metric_row(mut out, mut seen_peer_memory_ratio, "peer_memory_ratio", "peer", x.name, v.to_f64() / 1000.0)
+    }
+    metric_header(mut out, "peer_alerts", "Open alerts reported by a peer.", "gauge")
+    let seen_peer_alerts: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(128, r.extras.peers.len()) {
+        let x = r.extras.peers[i]
+        metric_row(mut out, mut seen_peer_alerts, "peer_alerts", "peer", x.name, x.alerts.to_f64())
+    }
     out
 }

@@ -1,0 +1,50 @@
+namespace hemovane
+
+// Report subject, reading, field and divisor for human units. No per-item names here.
+const API_LIMITS: str = r#"cpu cpu total 10
+cpu.iowait cpu iowait 10
+cpu.steal cpu steal 10
+load5 load min5 1000
+load15 load min15 1000
+memory mem percent 10
+swap memswap percent 10
+fs fs percent 10
+temperature sensors value 1000
+network network percent 10
+errors network errors 1
+disk diskio latency 1000
+container.cpu containers cpu_percent 10
+container.memory containers memory_percent 10
+tracked connections tracked_percent 10
+battery sensors charge 10
+raid raid missing 1
+drive smart failed 1
+folder folders size 1
+probe ports millis 1
+watch amps count 1
+gpu gpu proc 10
+gpu.memory gpu mem 10
+npu npu busy_percent 10
+video mpp busy_percent 10
+vm.cpu vms cpu_percent 10
+vm.memory vms memory_percent 10"#
+
+priv fn write_limits(mut j: std.json.Writer, c: Rules, name: str) {
+    j.begin_object()
+    for line in API_LIMITS.lines() {
+        let f = words(line)
+        if !name.is_empty() && f[1] != name { continue }
+        let t = configured(c, f[0])
+        let scale = std.num.parse_u64(f[3]) ?? 1
+        if name.is_empty() { j.key(f[0]); j.begin_array() } else { j.key(f[2]); j.begin_object() }
+        let labels = ["careful", "warning", "critical"]
+        let flags = [t.low_on, t.mid_on, t.high_on]
+        let values = [t.low, t.mid, t.high]
+        for i in 0..3 {
+            if !name.is_empty() { j.key(labels[i]) }
+            if !t.enabled || !flags[i] { j.null() } else if scale == 1 { j.u64(values[i]) } else { j.f64(values[i].to_f64() / scale.to_f64()) }
+        }
+        if name.is_empty() { j.end_array() } else { j.end_object() }
+    }
+    j.end_object()
+}
