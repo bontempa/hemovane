@@ -1,20 +1,215 @@
-/// Virtual machines, cloud details, neural processors, video engines and the public address.
+/// Independent schedules: a slow guest engine cannot hold up another reader.
 namespace hemovane
 
-pub struct ExtrasState {
-    pub on: bool = false
+pub struct ExtraSlot {
+    pub job: Option<Errand> = .None
+    pub due: u64 = std.u64.MAX
+    pub phase: u64 = 0
+    pub note: str = ""
 }
 
-/// Checks the settings. Starts nothing.
-priv fn open_extras(_c: Rules, _s: Settings) -> ExtrasState needs { std.sys.Fs, std.sys.Env } fails { Usage } { ExtrasState {} }
+pub struct ExtraOptions {
+    pub virsh: bool = false
+    pub multipass: bool = false
+    /// Named in the settings, so a missing program is worth a note.
+    pub virsh_named: bool = false
+    pub multipass_named: bool = false
+    pub uri: str = ""
+    pub all: bool = false
+    pub vm_secs: u64 = 10
+    pub cloud: bool = false
+    pub retry: u64 = 3600
+    pub ip: bool = false
+    pub address: AddressOptions = AddressOptions {}
+    pub npu: bool = false
+    pub mpp: bool = false
+}
 
-/// Moves background commands along. Called often; never waits.
-priv fn step_extras(mut _x: ExtrasState, _tick: u64, _now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {}
+pub struct ExtrasState {
+    pub opts: ExtraOptions = ExtraOptions {}
+    pub libvirt: ExtraSlot = ExtraSlot {}
+    pub multi: ExtraSlot = ExtraSlot {}
+    pub meta: ExtraSlot = ExtraSlot {}
+    pub lookup: ExtraSlot = ExtraSlot {}
+    pub domains: VmSamples = VmSamples {}
+    pub guests: Option<Vec<Vm>> = .None
+    pub cloud: Option<Cloud> = .None
+    pub partial: Cloud = Cloud { provider: "" }
+    pub ip: Option<PublicIp> = .None
+    pub chips: ChipSamples = ChipSamples {}
+    pub inventory: ChipInventory = ChipInventory {}
+    pub rediscover: u64 = 0
+    pub scan_at: u64 = std.u64.MAX
+}
 
-/// Copies the latest results into a finished reading, before alerts are worked out.
-priv fn fill_extras(_x: ExtrasState, mut _r: Report) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {}
+priv fn extra_switch(e: Entry) -> bool fails { Usage } {
+    if e.value == "yes" { return true }
+    if e.value == "no" { return false }
+    fail invalid_line(e.line, "${e.key} needs yes or no")
+}
 
-/// Nanoseconds until `step_extras` has something to do.
-priv fn wait_extras(_x: ExtrasState, _tick: u64) -> u64 { std.u64.MAX }
+priv fn extra_interval(e: Entry, minimum: u64) -> u64 fails { Usage } {
+    let n = setting_num(e.value, e.line, 86400)?
+    if n < minimum { fail invalid_line(e.line, "use at least $minimum seconds") }
+    n
+}
 
-pub fn close_extras(move _x: ExtrasState) needs { std.sys.Process } {}
+priv fn extra_text(value: str) -> str {
+    if value.len() > 256 { return "" }
+    for b in std.bytes.of_str(value) { if b < 32 || b == 127 { return "" } }
+    value.clone()
+}
+
+priv fn extra_json(text: str) -> bool {
+    let doc = std.json.Cursor.new(std.bytes.of_str(text))
+    (try doc.skip_value()).is_ok() && doc.at_end()
+}
+
+priv fn extra_options(c: Rules, s: Settings) -> ExtraOptions fails { Usage } {
+    let vm = !s.skip.contains("vms") && (has_section(c, "vms") || s.want.contains("vms"))
+    let o = ExtraOptions {
+        virsh: vm, multipass: vm,
+        cloud: !s.skip.contains("cloud") && (has_section(c, "cloud") || s.want.contains("cloud")),
+        ip: !s.skip.contains("public_ip") && (has_section(c, "public_ip") || s.want.contains("public_ip")),
+        npu: !s.skip.contains("npu"),
+        mpp: !s.skip.contains("mpp"),
+        address: address_options(c)?
+    }
+    for e in entries_of(c, "vms", "") {
+        if e.key == "virsh" { o.virsh = extra_switch(e)? && vm; o.virsh_named = o.virsh }
+        else if e.key == "multipass" { o.multipass = extra_switch(e)? && vm; o.multipass_named = o.multipass }
+        else if e.key == "all" { o.all = extra_switch(e)? }
+        else if e.key == "uri" {
+            let parts = e.value.split("://")
+            if extra_text(e.value).is_empty() || parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || words(e.value).len() != 1 || e.value.contains("?") {
+                fail invalid_line(e.line, "use a libvirt URI without secrets or options")
+            }
+            if parts[1].contains("@") && parts[1].split("@")[0].contains(":") { fail invalid_line(e.line, "omit the password from the libvirt URI") }
+            o.uri = e.value.clone()
+        } else if e.key == "interval" { o.vm_secs = extra_interval(e, 1)? }
+        else { fail invalid_line(e.line, "unknown vms key: ${e.key}") }
+    }
+    for e in entries_of(c, "cloud", "") {
+        if e.key != "interval" { fail invalid_line(e.line, "unknown cloud key: ${e.key}") }
+        o.retry = extra_interval(e, 60)?
+    }
+    o
+}
+
+priv fn open_extras(c: Rules, s: Settings) -> ExtrasState needs { std.sys.Fs, std.sys.Env } fails { Usage } {
+    let o = extra_options(c, s)?
+    let x = ExtrasState {}
+    if o.virsh { x.libvirt.due = 0 }
+    if o.multipass { x.multi.due = 0 }
+    if o.cloud { x.meta.due = 0 }
+    if o.ip { x.lookup.due = 0 }
+    if o.npu || o.mpp {
+        x.inventory = discover_chips("", o.npu, o.mpp)
+        read_chips(mut x.chips, "", x.inventory, 0)
+        x.scan_at = 0
+    }
+    x.opts = move o
+    move x
+}
+
+priv fn extra_keep(mut slot: ExtraSlot, move e: Errand) needs { std.sys.Process } {
+    match std.mem.replace(mut slot.job, .Some(move e)) {
+        .Some(old) => end_errand(move old)
+        .None => {}
+    }
+}
+
+priv fn extra_start(mut slot: ExtraSlot, args: Vec<str>, input: str, limit: u64, tick: u64, seconds: u64) -> bool needs { std.sys.Process } {
+    let sent = send_errand(args, input, limit, tick, seconds)
+    match move sent {
+        .Some(e) => { extra_keep(mut slot, move e); true }
+        .None => { slot.note = "${args[0]} unavailable"; false }
+    }
+}
+
+priv fn extra_poll(mut slot: ExtraSlot, tick: u64) -> Option<Outcome> needs { std.sys.Process } {
+    match slot.job.take() {
+        .Some(e) => {
+            if poll_errand(mut e, tick) is .Some(done) {
+                end_errand(move e)
+                slot.note = if done.code == 124 { "time limit reached" } else if done.code == 125 { "too much output" } else if done.code != 0 { "command failed" } else { "" }
+                return .Some(done.clone())
+            }
+            extra_keep(mut slot, move e)
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn step_extras(mut x: ExtrasState, tick: u64, _now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {
+    if tick >= x.scan_at {
+        if x.rediscover == 0 {
+            x.rediscover = tick + 300000000000
+            x.chips.at = tick
+        } else {
+            if tick >= x.rediscover {
+                x.inventory = discover_chips("", x.opts.npu, x.opts.mpp)
+                x.rediscover = tick + 300000000000
+            }
+            read_chips(mut x.chips, "", x.inventory, tick)
+        }
+        x.scan_at = if x.inventory.devices.is_empty() && !x.inventory.video { x.rediscover } else { tick + 1000000000 }
+    }
+    step_virsh(mut x.libvirt, mut x.domains, x.opts, tick)
+    step_multi(mut x.multi, mut x.guests, x.opts, tick)
+    step_cloud(mut x.meta, mut x.cloud, mut x.partial, x.opts.retry, tick)
+    step_address(mut x.lookup, mut x.ip, x.opts.address, tick)
+}
+
+priv fn extra_note(slot: ExtraSlot, name: str, mut r: Report) {
+    if !slot.note.is_empty() { r.checks.probes.push(Probe { name: name.clone(), note: slot.note.clone(), level: .Careful }) }
+}
+
+priv fn copy_extras(x: ExtrasState, mut r: Report) {
+    let rows: Vec<Vm> = []
+    if x.domains.rows is .Some(list) { for v in list { rows.push(v.clone()) } }
+    if x.guests is .Some(list) { for v in list { rows.push(v.clone()) } }
+    if x.domains.rows is .Some(_) || x.guests is .Some(_) { r.extras.vms = .Some(move rows) }
+    r.extras.cloud = x.cloud.clone()
+    r.extras.public_ip = x.ip.clone()
+    r.extras.npus = x.chips.npus.clone()
+    r.extras.video = x.chips.video.clone()
+    // Few machines have both engines: say nothing about one that is absent while the other answers.
+    let one = x.domains.rows is .Some(_) || x.guests is .Some(_)
+    if x.opts.virsh_named || !one || !x.libvirt.note.ends_with(" unavailable") { extra_note(x.libvirt, "virsh", mut r) }
+    if x.opts.multipass_named || !one || !x.multi.note.ends_with(" unavailable") { extra_note(x.multi, "multipass", mut r) }
+    extra_note(x.meta, "cloud", mut r)
+    extra_note(x.lookup, "public_ip", mut r)
+}
+
+priv fn fill_extras(x: ExtrasState, mut r: Report) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, Native } {
+    copy_extras(x, mut r)
+}
+
+priv fn slot_wait(s: ExtraSlot, tick: u64) -> u64 {
+    if s.job is .Some(_) { return 10000000 }
+    if s.due == std.u64.MAX { return std.u64.MAX }
+    growth(tick, s.due)
+}
+
+priv fn wait_extras(x: ExtrasState, tick: u64) -> u64 {
+    let ns = if x.scan_at == std.u64.MAX { std.u64.MAX } else { growth(tick, x.scan_at) }
+    ns = std.num.min(ns, slot_wait(x.libvirt, tick))
+    ns = std.num.min(ns, slot_wait(x.multi, tick))
+    ns = std.num.min(ns, slot_wait(x.meta, tick))
+    std.num.min(ns, slot_wait(x.lookup, tick))
+}
+
+priv fn close_slot(move slot: ExtraSlot) needs { std.sys.Process } {
+    let ExtraSlot { job, .. } = move slot
+    match move job { .Some(e) => end_errand(move e), .None => {} }
+}
+
+pub fn close_extras(move x: ExtrasState) needs { std.sys.Process } {
+    let ExtrasState { libvirt, multi, meta, lookup, .. } = move x
+    close_slot(move libvirt)
+    close_slot(move multi)
+    close_slot(move meta)
+    close_slot(move lookup)
+}

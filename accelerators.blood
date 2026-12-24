@@ -1,0 +1,138 @@
+/// Kernel attributes are optional. In particular, never enable MPP accounting here.
+namespace hemovane
+
+pub struct ChipTime {
+    pub name: str
+    pub us: u64
+}
+
+pub struct ChipSamples {
+    pub at: u64 = 0
+    pub times: Vec<ChipTime> = []
+    pub npus: Vec<Npu> = []
+    pub video: Vec<VideoEngine> = []
+}
+
+priv fn chip_percent(text: str) -> Option<u64> {
+    if !text.ends_with("%") || text.len() < 2 { return .None }
+    percent_tenths(text[0..text.len() - 1])
+}
+
+priv fn rock_load(text: str) -> Option<u64> {
+    if !text.starts_with("NPU load:") { return .None }
+    let sum: u64 = 0
+    let count: u64 = 0
+    for part in text[9..].trim().split(",") {
+        let value = part.trim().clone()
+        if value.is_empty() { continue }
+        if value.starts_with("Core") {
+            let i = value.find(":") ?? return .None
+            if !is_number(value[4..i]) { return .None }
+            value = value[i + 1..].trim().clone()
+        }
+        let load = chip_percent(value) ?? return .None
+        sum += load
+        count += 1
+    }
+    if count == 0 { return .None }
+    .Some((sum + count / 2) / count)
+}
+
+priv fn freq_mhz(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let hz = read_number(path) ?? return .None
+    .Some(hz / 1000000)
+}
+
+pub struct ChipDevice {
+    pub name: str
+    pub driver: str
+    pub path: str
+    pub sensors: Vec<str> = []
+}
+
+pub struct ChipInventory {
+    pub devices: Vec<ChipDevice> = []
+    pub video: bool = false
+}
+
+/// Directory walks are for startup and occasional hotplug checks, not every sample.
+priv fn discover_chips(root: str, npu: bool, mpp: bool) -> ChipInventory needs { std.sys.Fs } {
+    let found = ChipInventory {}
+    if mpp { found.video = read_number("$root/proc/mpp_service/load_interval") is .Some(_) }
+    if !npu { return found }
+    for name in names_in("$root/sys/class/accel") {
+        if !name.starts_with("accel") || !is_number(name[5..]) { continue }
+        let dev = "$root/sys/class/accel/$name/device"
+        let driver = ""
+        for line in slurp("$dev/uevent").lines() { if line.starts_with("DRIVER=") { driver = line[7..].clone() } }
+        if driver != "intel_vpu" && driver != "amdxdna" { continue }
+        found.devices.push(ChipDevice { name: name.clone(), driver: driver, path: dev.clone(), sensors: names_in("$dev/hwmon") })
+    }
+    for name in names_in("$root/sys/class/devfreq") {
+        if !name.contains("npu") || extra_text(name).is_empty() { continue }
+        found.devices.push(ChipDevice { name: name.clone(), driver: "rknpu", path: "$root/sys/class/devfreq/$name" })
+    }
+    found
+}
+
+priv fn read_npus(mut out: ChipSamples, before: ChipSamples, root: str, found: ChipInventory) needs { std.sys.Fs } {
+    let elapsed = if before.at == 0 { 0 } else { growth(before.at, out.at) / 1000 }
+    for device in found.devices {
+        let dev = device.path.clone()
+        let name = device.name.clone()
+        if device.driver == "rknpu" {
+            let load = rock_load(slurp("$root/sys/kernel/debug/rknpu/load"))
+            out.npus.push(Npu { name: name.clone(), driver: "rknpu", mhz: freq_mhz("$dev/cur_freq"), mhz_max: freq_mhz("$dev/max_freq"), busy: load })
+            continue
+        }
+        let n = Npu { name: name.clone(), driver: device.driver.clone(), mhz: read_number("$dev/npu_current_frequency_mhz"), mhz_max: read_number("$dev/npu_max_frequency_mhz"), memory_used: read_number("$dev/npu_memory_utilization") }
+        if n.mhz is .None { n.mhz = read_number("$dev/freq/current_freq") }
+        if n.mhz_max is .None { n.mhz_max = read_number("$dev/freq/hw_max_freq") }
+        for chip in device.sensors {
+            if n.mhz is .None { n.mhz = freq_mhz("$dev/hwmon/$chip/freq1_input") }
+            if n.mhz_max is .None { n.mhz_max = freq_mhz("$dev/hwmon/$chip/freq1_max") }
+            if n.milli is .None { n.milli = read_number("$dev/hwmon/$chip/temp1_input") }
+        }
+        if read_number("$dev/npu_busy_time_us") is .Some(us) {
+            for old in before.times {
+                if name == old.name && us >= old.us && elapsed > 0 { n.busy = .Some(share(us - old.us, elapsed)) }
+            }
+            out.times.push(ChipTime { name: name.clone(), us: us })
+        }
+        out.npus.push(move n)
+    }
+}
+
+priv fn video_rows(load: str, sessions: Option<str>) -> Vec<VideoEngine> {
+    let rows: Vec<VideoEngine> = []
+    for line in load.lines() {
+        let fields = words(line)
+        if fields.len() != 5 || fields[1] != "load:" || fields[3] != "utilization:" { continue }
+        let name = extra_text(fields[0])
+        if name.is_empty() { continue }
+        let kind = if name.contains("enc") { "encoder" } else if name.contains("dec") || name.contains("jpegd") { "decoder" } else { "video" }
+        let busy = chip_percent(fields[2]) ?? continue
+        let used = chip_percent(fields[4]) ?? continue
+        let row = VideoEngine { name: name.clone(), kind: kind, busy: .Some(busy), used: .Some(used) }
+        if sessions is .Some(text) {
+            let count: u64 = 0
+            for item in text.lines() { if item.trim() == "device: $name" { count += 1 } }
+            row.sessions = .Some(count)
+        }
+        rows.push(move row)
+        if rows.len() >= 32 { break }
+    }
+    rows
+}
+
+priv fn read_chips(mut out: ChipSamples, root: str, found: ChipInventory, tick: u64) needs { std.sys.Fs } {
+    let next = ChipSamples { at: tick }
+    if !found.devices.is_empty() { read_npus(mut next, out, root, found) }
+    let base = "$root/proc/mpp_service"
+    if found.video && (read_number("$base/load_interval") ?? 0) > 0 {
+        let sessions: Option<str> = .None
+        if (try std.sys.Fs.read("$base/sessions-summary")) is .Ok(body) { sessions = .Some(std.text.from_utf8_lossy(body)) }
+        next.video = video_rows(slurp("$base/load"), sessions)
+    }
+    out = move next
+}

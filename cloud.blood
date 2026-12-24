@@ -1,0 +1,94 @@
+/// Keep a successful identity for the life of the watcher. Probe only identity paths:
+/// recursive metadata, user data and service account endpoints are not safe to read.
+namespace hemovane
+
+priv fn extra_curl(seconds: u64) -> Vec<str> {
+    ["curl", "-q", "-gsf", "--proto", "=http,https", "--noproxy", "*", "--max-redirs", "0", "--connect-timeout", "1", "--max-time", "$seconds", "--max-filesize", "65536"]
+}
+
+priv fn cloud_args(phase: u64) -> Vec<str> {
+    let args = extra_curl(1)
+    let path = ""
+    if phase == 0 {
+        path = "latest/api/token"
+        args.push("-X"); args.push("PUT")
+        args.push("-H"); args.push("X-aws-ec2-metadata-token-ttl-seconds: 60")
+    } else if phase == 1 {
+        path = "latest/dynamic/instance-identity/document"
+        args.push("-H"); args.push("@-")
+    } else if phase == 2 { path = "openstack/latest/meta_data.json" }
+    else if phase < 7 {
+        let field = ["id", "name", "zone", "machine-type"][phase - 3]
+        path = "computeMetadata/v1/instance/$field"
+        args.push("-H"); args.push("Metadata-Flavor: Google")
+    } else if phase < 11 {
+        let field = ["vmId", "name", "zone", "vmSize"][phase - 7]
+        path = "metadata/instance/compute/$field?api-version=2021-02-01&format=text"
+        args.push("-H"); args.push("Metadata: true")
+    } else {
+        let field = ["id", "hostname", "region"][phase - 11]
+        path = "metadata/v1/$field"
+    }
+    args.push("--")
+    args.push("http://169.254.169.254/$path")
+    args
+}
+
+priv fn cloud_document(text: str, aws: bool) -> Option<Cloud> {
+    if !extra_json(text) { return .None }
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    if aws {
+        let id = extra_text(c.str_or("instanceId", "") ?? "")
+        if !id.starts_with("i-") { return .None }
+        return .Some(Cloud { provider: "EC2", id: id, kind: extra_text(c.str_or("instanceType", "") ?? ""), zone: extra_text(c.str_or("availabilityZone", "") ?? "") })
+    }
+    let id = extra_text(c.str_or("uuid", "") ?? "")
+    if id.is_empty() { return .None }
+    .Some(Cloud { provider: "OpenStack", id: id, name: extra_text(c.str_or("name", "") ?? ""), zone: extra_text(c.str_or("availability_zone", "") ?? "") })
+}
+
+priv fn cloud_piece(mut part: Cloud, phase: u64, text: str) -> u64 {
+    let v = extra_text(text.trim())
+    if phase == 3 || phase == 7 || phase == 11 {
+        if phase == 7 {
+            if v.len() != 36 || !v.contains("-") { return 11 }
+        } else if !is_number(v) { return if phase == 3 { 7 } else { 14 } }
+        let label = if phase == 3 { "Google" } else if phase == 7 { "Azure" } else { "DigitalOcean" }
+        part = Cloud { provider: label, id: v }
+    } else if phase == 4 || phase == 8 || phase == 12 { part.name = v.clone() }
+    else {
+        let pos = v.rfind("/") ?? v.len()
+        let value = if pos == v.len() { v.clone() } else { v[pos + 1..].clone() }
+        if phase == 6 || phase == 10 { part.kind = value.clone() }
+        else { part.zone = value.clone() }
+    }
+    phase + 1
+}
+
+priv fn step_cloud(mut s: ExtraSlot, mut result: Option<Cloud>, mut part: Cloud, retry: u64, tick: u64) needs { std.sys.Process } {
+    let input = ""
+    if s.job is .Some(_) {
+        let .Some(done) = extra_poll(mut s, tick) else { return }
+        let value = if done.code == 0 { done.text.trim().clone() } else { "" }
+        if s.phase == 0 {
+            s.phase = 2
+            if !value.is_empty() && value.len() <= 4096 && !value.contains("\n") && !value.contains("\r") && !value.contains("\0") {
+                input = "X-aws-ec2-metadata-token: $value\n"
+                s.phase = 1
+            }
+        } else if s.phase <= 2 {
+            result = cloud_document(value, s.phase == 1)
+            s.phase += 1
+        } else {
+            let last = s.phase == 6 || s.phase == 10 || s.phase == 13
+            s.phase = cloud_piece(mut part, s.phase, value)
+            if last { result = .Some(part.clone()) }
+        }
+        if result is .Some(_) { s.due = std.u64.MAX; s.note = ""; return }
+        if s.phase >= 14 { s.note = "cloud details unavailable"; s.due = tick + retry * 1000000000; return }
+    } else {
+        if tick < s.due { return }
+        s.phase = 0
+    }
+    if !extra_start(mut s, cloud_args(s.phase), input, 65536, tick, 2) { s.due = tick + retry * 1000000000 }
+}

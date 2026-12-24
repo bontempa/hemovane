@@ -1,0 +1,41 @@
+namespace hemovane
+
+test "no settings means no commands and skip wins over sections or enable" {
+    let off = extra_options(Rules {}, Settings {})?
+    assert !off.cloud && !off.ip && !off.virsh && !off.multipass && off.npu && off.mpp
+    let c = parse_rules("[vms]\n[cloud]\n[public_ip]\n")?
+    let enabled = extra_options(c, Settings {})?
+    assert enabled.virsh && enabled.multipass && enabled.cloud && enabled.ip
+    let s = Settings { want: ["cloud", "vms", "public_ip", "npu", "mpp"] }
+    let on = extra_options(Rules {}, s)?
+    assert on.npu && on.mpp && on.virsh && on.cloud && on.ip
+    s.skip = ["ip"]
+    assert extra_options(c, s)?.ip
+    s.skip = s.want.clone()
+    let disabled = extra_options(c, s)?
+    assert !disabled.ip && !disabled.cloud && !disabled.virsh && !disabled.multipass && !disabled.npu && !disabled.mpp
+    for bad in ["[vms]\nuri = not-an-address", "[vms]\nuri = qemu+ssh://guest:test@example.com/system", "[vms]\nfoo = yes", "[cloud]\ninterval = 2", "[vms]\nall = true", "[vms]\ninterval = 0", "[public_ip]\nurl = http://127.0.0.1", "[public_ip]\nplace = {here", "[public_ip]\ninterval = 59", "[public_ip]\nbad = yes"] {
+        let c2 = parse_rules(bad)?
+        let .Err(err) = try extra_options(c2, Settings {}) else { assert false; return }
+        assert err.message.starts_with("line 2:")
+    }
+}
+
+test "an absent engine is mentioned only when it was named or no other answers" {
+    provide { std.sys.SystemProcess } {
+        let x = ExtrasState {}
+        x.libvirt.note = "virsh unavailable"
+        let r = fixture_check_report()
+        let before = r.checks.probes.len()
+        copy_extras(x, mut r)
+        assert r.checks.probes.len() == before + 1
+        x.guests = .Some([])
+        let quiet = fixture_check_report()
+        copy_extras(x, mut quiet)
+        assert quiet.checks.probes.len() == before
+        x.opts.virsh_named = true
+        copy_extras(x, mut quiet)
+        assert quiet.checks.probes.len() == before + 1
+        close_extras(move x)
+    }
+}

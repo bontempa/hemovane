@@ -1,0 +1,27 @@
+namespace hemovane
+
+test "accelerator and guest alerts use named limits and hold both edges" {
+    let c = parse_rules("[general]\nskip = 0\nhold = 3\n[limits]\ngpu = off\ngpu.card0 = 30 40 60\ngpu.memory.card0 = 40 50 90\nnpu.accel0 = 10 20 30\nvideo.codec = 5 10 20\nvm.cpu.box = 60 70 90\nvm.memory.box = 50 60 70")?
+    let r = fixture_check_report()
+    let book = Logbook {}
+    r.hardware.gpus = [Gpu { name: "card0", driver: "example", busy: .Some(405), memory_used: .Some(9), memory_total: .Some(10) }, Gpu { name: "card1", driver: "example", busy: .Some(1000) }]
+    r.extras.npus = [Npu { name: "accel0", driver: "intel_vpu", busy: .Some(300) }]
+    r.extras.video = [VideoEngine { name: "codec", kind: "encoder", busy: .Some(110) }]
+    r.extras.vms = .Some([Vm { name: "box", engine: "virsh", status: "running", cpu: .Some(1500), cores: .Some(2), memory: .Some(6), memory_total: .Some(10) }])
+    update_alerts(c, mut book, mut r, 1)
+    assert r.alerts.is_empty()
+    update_alerts(c, mut book, mut r, 4)
+    assert r.alerts.len() == 6
+    for a in r.alerts {
+        assert a.culprits.is_empty()
+        if a.subject == "vm.cpu.box" { assert a.value == "75.0%" && a.level == .Warning }
+        if a.subject == "gpu.memory.card0" { assert a.level == .Critical }
+    }
+    r.extras = Extras {}
+    r.hardware = Hardware {}
+    update_alerts(c, mut book, mut r, 5)
+    assert book.closed.is_empty()
+    update_alerts(c, mut book, mut r, 8)
+    assert book.closed.len() == 6
+    assert (try parse_rules("[limits]\ngpu.memory = 80 90 101")).is_err()
+}

@@ -1,0 +1,169 @@
+/// Resolve away from the main loop, then pin curl to the address we checked.
+namespace hemovane
+
+pub struct AddressOptions {
+    pub url: str = "https://ipv4.ipleak.net/json/"
+    pub host: str = "ipv4.ipleak.net"
+    pub field: str = "ip"
+    pub place: str = ""
+    pub interval: u64 = 300
+    pub mask: bool = false
+    pub internal: bool = false
+}
+
+priv fn external_address(text: str) -> bool {
+    if (try std.sys.Ipv4Addr.parse(text)) is .Ok(ip) {
+        let a = ip.octets()
+        if ip.text() != text || a[0] == 0 || a[0] == 10 || a[0] == 127 || a[0] >= 224 { return false }
+        if a[0] == 169 && a[1] == 254 || a[0] == 192 && a[1] == 168 { return false }
+        if a[0] == 100 && a[1] >= 64 && a[1] <= 127 { return false }
+        if a[0] == 172 && a[1] >= 16 && a[1] <= 31 { return false }
+        return true
+    }
+    let ip = std.sys.Ipv6Addr.parse(text) ?? return false
+    let a = ip.octets()
+    // Global unicast only. Excludes mapped IPv4, loopback, link-local and ULA.
+    a[0] >= 32 && a[0] < 64 && !(a[0] == 32 && a[1] == 2)
+}
+
+priv fn address_host(url: str, internal: bool) -> Option<str> {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return .None }
+    if url.len() > 2048 { return .None }
+    for b in std.bytes.of_str(url) { if b <= 32 || b == 127 || b == 34 || b == 92 { return .None } }
+    let offset: u64 = if url.starts_with("https:") { 8 } else { 7 }
+    let auth = url[offset..].clone().split("/")[0].split("?")[0].clone()
+    let host = auth.clone()
+    let rest = ""
+    if auth.starts_with("[") {
+        let end = auth.find("]") ?? return .None
+        host = auth[1..end].clone()
+        rest = auth[end + 1..].clone()
+        if (try std.sys.Ipv6Addr.parse(host)).is_err() { return .None }
+    } else if (try auth.find(":")) is .Ok(i) {
+        host = auth[0..i].clone()
+        rest = auth[i..].clone()
+    }
+    if !rest.is_empty() {
+        if !rest.starts_with(":") || !is_number(rest[1..]) { return .None }
+        let port = std.num.parse_u64(rest[1..]) ?? return .None
+        if port == 0 || port > 65535 { return .None }
+    }
+    if (try std.sys.IpAddr.parse(host)).is_ok() {
+        if !internal && !external_address(host) { return .None }
+        return .Some(host)
+    }
+    host = std.text.ascii_lower_str(host)
+    if host.len() > 253 || host.is_empty() || host.starts_with("-") { return .None }
+    if !internal && (host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")) { return .None }
+    let last = ""
+    for part in host.split(".") {
+        if part.len() > 63 || part.is_empty() || part.starts_with("-") || part.ends_with("-") { return .None }
+        for b in std.bytes.of_str(part) { if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-') { return .None } }
+        last = part.clone()
+    }
+    if is_number(last) || last.starts_with("0x") { return .None }
+    .Some(host)
+}
+
+priv fn place_ok(pattern: str) -> bool {
+    if extra_text(pattern).is_empty() { return false }
+    let inside = false
+    let size: u64 = 0
+    for b in std.bytes.of_str(pattern) {
+        if b == '{' { if inside { return false }; inside = true; size = 0 }
+        else if b == '}' { if !inside || size == 0 { return false }; inside = false }
+        else if inside { size += 1 }
+    }
+    !inside
+}
+
+priv fn address_options(c: Rules) -> AddressOptions fails { Usage } {
+    let o = AddressOptions {}
+    let line: u64 = 0
+    for e in entries_of(c, "public_ip", "") {
+        if e.key == "url" { o.url = e.value.clone(); line = e.line }
+        else if e.key == "field" && !extra_text(e.value).is_empty() { o.field = e.value.clone() }
+        else if e.key == "place" && place_ok(e.value) { o.place = e.value.clone() }
+        else if e.key == "interval" { o.interval = extra_interval(e, 60)? }
+        else if e.key == "mask" { o.mask = extra_switch(e)? }
+        else if e.key == "internal" { o.internal = extra_switch(e)? }
+        else { fail invalid_line(e.line, "invalid public_ip setting: ${e.key}") }
+    }
+    o.host = address_host(o.url, o.internal) ?? fail invalid_line(line, "use a public HTTP or HTTPS address, or allow internal addresses")
+    o
+}
+
+priv fn masked_address(text: str) -> str {
+    if (try std.sys.Ipv4Addr.parse(text)) is .Ok(ip) {
+        let a = ip.octets()
+        return "${a[0]}.${a[1]}.x.x"
+    }
+    let ip = std.sys.Ipv6Addr.parse(text) ?? return ""
+    let a = ip.octets()
+    let buf = std.bytes.Bytes.new()
+    for i in 0..6 {
+        buf.push_hex(a[i * 2].to_u64() * 256 + a[i * 2 + 1].to_u64(), 1, .Lower)
+        buf.push_str(":")
+    }
+    buf.push_str("x:x")
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn address_result(text: str, o: AddressOptions) -> Option<PublicIp> {
+    if text.len() > 65536 { return .None }
+    if !extra_json(text) { return .None }
+    let doc = std.json.Cursor.new(std.bytes.of_str(text))
+    let raw = doc.str_or(o.field, "") ?? return .None
+    if (try std.sys.IpAddr.parse(raw)).is_err() { return .None }
+    let address = if o.mask { masked_address(raw) } else { raw.clone() }
+    let place = ""
+    let rest = o.place.clone()
+    while (try rest.find("{")) is .Ok(i) {
+        place.push(rest[0..i])
+        let end = rest.find("}") ?? return .None
+        if end <= i { return .None }
+        let value = extra_text(doc.str_or(rest[i + 1..end], "") ?? "")
+        if o.mask && value.contains(raw) { place.push(address) } else { place.push(value) }
+        rest = rest[end + 1..].clone()
+    }
+    place.push(rest)
+    .Some(PublicIp { address: address, place: place })
+}
+
+priv fn public_answer(text: str) -> Option<str> {
+    let chosen: Option<str> = .None
+    for line in text.lines() {
+        let fields = words(line)
+        if fields.is_empty() { continue }
+        if !external_address(fields[0]) { return .None }
+        if chosen is .None { chosen = .Some(fields[0].clone()) }
+    }
+    chosen
+}
+
+priv fn step_address(mut s: ExtraSlot, mut result: Option<PublicIp>, o: AddressOptions, tick: u64) needs { std.sys.Process } {
+    let args = extra_curl(5)
+    if s.job is .Some(_) {
+        let .Some(done) = extra_poll(mut s, tick) else { return }
+        if done.code != 0 { return }
+        if s.phase == 1 {
+            result = address_result(done.text, o)
+            if result is .None { s.note = "invalid address reply" }
+            return
+        }
+        let .Some(ip) = public_answer(done.text) else { s.note = "no public destination"; return }
+        args.push("--connect-to")
+        args.push(if ip.contains(":") { "::[$ip]:" } else { "::$ip:" })
+    } else {
+        if tick < s.due { return }
+        s.due = tick + o.interval * 1000000000
+        if !o.internal && (try std.sys.IpAddr.parse(o.host)).is_err() {
+            s.phase = 0
+            if !extra_start(mut s, ["getent", "ahosts", o.host.clone()], "", 16384, tick, 3) { return }
+            return
+        }
+    }
+    s.phase = 1
+    args.push("--config"); args.push("-")
+    if !extra_start(mut s, args, "url = \"${o.url}\"\n", 65536, tick, 5) { return }
+}

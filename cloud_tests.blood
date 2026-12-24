@@ -1,0 +1,25 @@
+namespace hemovane
+
+test "identity documents and narrow cloud paths only" {
+    let aws = cloud_document("{\"instanceId\":\"i-abc\",\"availabilityZone\":\"zone-a\",\"instanceType\":\"t3.micro\"}", true) ?? Cloud { provider: "" }
+    assert aws.id == "i-abc" && aws.zone == "zone-a" && aws.kind == "t3.micro"
+    let stack = cloud_document("{\"uuid\":\"1234\",\"availability_zone\":\"nova\",\"name\":\"demo\"}", false) ?? Cloud { provider: "" }
+    assert stack.provider == "OpenStack" && stack.name == "demo" && stack.zone == "nova"
+    assert cloud_document("{\"instanceId\":\"i-abc\"", true) is .None
+    let part = Cloud { provider: "" }
+    assert cloud_piece(mut part, 3, "123") == 4
+    assert cloud_piece(mut part, 4, "vm") == 5
+    assert cloud_piece(mut part, 5, "projects/123/zones/zone-b") == 6
+    assert cloud_piece(mut part, 6, "projects/123/machineTypes/n2-standard-2") == 7
+    assert part.zone == "zone-b" && part.kind == "n2-standard-2" && part.provider == "Google"
+    assert cloud_piece(mut part, 7, "deafbeef-1111-2222-3333-444444444444") == 8 && part.provider == "Azure"
+    assert cloud_piece(mut part, 11, "4321") == 12 && part.provider == "DigitalOcean"
+    assert cloud_piece(mut part, 13, "nyc3") == 14 && part.zone == "nyc3"
+    for i in 0..14 {
+        let args = cloud_args(i)
+        assert args.contains("--noproxy") && args.contains("*") && args[1] == "-q" && !args.contains("-L")
+        let url = args[args.len() - 1]
+        assert url.starts_with("http://169.254.169.254/") && !url.contains("user") && !url.contains("credential") && !url.contains("recursive")
+    }
+    assert cloud_args(0).contains("PUT") && cloud_args(1).contains("@-")
+}

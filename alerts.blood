@@ -129,6 +129,23 @@ priv fn alert_readings(c: Rules, r: Report) -> Vec<Reading> {
             add_ratio(mut out, c, "container.memory.${x.name}", x.memory, x.memory_limit)
         }
     }
+    for x in r.hardware.gpus {
+        if x.busy is .Some(busy) { add_percent(mut out, c, "gpu.${x.name}", busy) }
+        if x.memory_used is .Some(used) && x.memory_total is .Some(total) { add_ratio(mut out, c, "gpu.memory.${x.name}", used, total) }
+    }
+    for x in r.extras.npus {
+        if x.busy is .Some(busy) { add_percent(mut out, c, "npu.${x.name}", busy) }
+    }
+    for x in r.extras.video {
+        if x.busy is .Some(busy) { add_percent(mut out, c, "video.${x.name}", busy) }
+    }
+    if r.extras.vms is .Some(guests) {
+        for x in guests {
+            // A guest with four busy cores reads 400%; its limit is about what it was given.
+            if x.cpu is .Some(cpu) { add_percent(mut out, c, "vm.cpu.${x.name}", cpu / std.num.max(x.cores ?? 1, 1)) }
+            if x.memory is .Some(used) && x.memory_total is .Some(total) { add_ratio(mut out, c, "vm.memory.${x.name}", used, total) }
+        }
+    }
     for x in r.hardware.batteries {
         if !x.charging { add_percent(mut out, c, "battery.${x.name}", x.charge) }
     }
