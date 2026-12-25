@@ -21,7 +21,7 @@ jobs:
       run:
         shell: bash
     env:
-      VERSION: 0.0.22
+      VERSION: 0.0.23
       TARGET: ${{ matrix.target }}
       PROGRAM: ${{ matrix.file }}
       BLOOD_CPU: generic

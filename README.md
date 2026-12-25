@@ -13,7 +13,7 @@ One program of about 3.5 MB, one thread, and about 7 MB of memory while it serve
 
 ## Build
 
-You need Blood 0.0.22, Clang 16 or newer, and LLD.
+You need Blood 0.0.23, Clang 16 or newer, and LLD.
 
 ```sh
 blood test
