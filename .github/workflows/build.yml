@@ -52,6 +52,7 @@ jobs:
       - name: Check and build
         run: |
           blood --version
+          blood pkg fetch --frozen
           blood check
           blood lint
           blood build hemovane.main -o "$PROGRAM"

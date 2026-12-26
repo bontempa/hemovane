@@ -1,0 +1,62 @@
+namespace hemovane
+
+test "graph store restores summary and detail, continues a partial minute and expires both windows" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let (pid, seed) = std.sys.Fs.temp_seed("graph")
+        let dir = "${std.sys.temp_dir()}/test-graph-$pid-$seed"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer remove_export_test(dir)
+        let s = api_sample()
+        let db = kv.KvDb.open_with(dir, graph_config())?
+        let written = (try graph_write(mut db, s.history)).is_ok()
+        if (try kv.KvDb.open_with(dir, graph_config())) is .Ok(other) { other.close_quiet(); assert false }
+        db.close()?
+        assert written
+        let again = kv.KvDb.open_with(dir, graph_config())?
+        defer again.close_quiet()
+        let h = History {}
+        graph_read(mut again, mut h, s.now + 5)?
+        assert h.items.is_empty() && h.activity.is_empty()
+        assert h.hour.rows.len() == 1 && h.day.rows.len() == 1
+        assert h.hour.rows[0].detail[5] == 48.0
+        assert h.counts[0] == 1
+        s.report.cpu = 16
+        remember(mut h, point_at(s.report, s.now + 5))
+        assert h.day.rows[0].values[0] == 1.0
+        graph_write(mut again, h)?
+        let hidden = History { skip: ["cpu"] }
+        assert (try graph_read(mut again, mut hidden, s.now + 10)).is_err()
+        let later = History {}
+        graph_read(mut again, mut later, s.now + 3600)?
+        assert later.hour.rows.len() == 1 && later.hour.rows[0].at == s.now + 5
+        assert later.day.rows.len() == 1 && later.counts[0] == 2
+        let expired = History {}
+        graph_read(mut again, mut expired, s.now + 86400)?
+        assert expired.hour.rows.is_empty() && expired.day.rows.is_empty()
+        assert again.scan_prefix(b"h")?.is_empty() && again.scan_prefix(b"d")?.is_empty()
+        again.put(b"h0", b"bad")?
+        assert (try graph_read(mut again, mut expired, s.now)).is_err()
+    }
+}
+
+test "graph directory is server-only and optional" {
+    assert parse_args(["--serve"])?.history_dir.is_empty()
+    assert parse_args(["--serve", "--history-dir", "graphs"])?.history_dir == "graphs"
+    assert (try parse_args(["--history-dir", "graphs"])).is_err()
+}
+
+test "Prometheus snapshots preserve integer totals, ignore duplicates and never accumulate scrapes" {
+    let s = api_sample()
+    s.report.network[0].input_total = 9007199254740993
+    let other = s.report.network[0].clone()
+    other.input_total = 99
+    s.report.network.push(move other)
+    let q = Request { path: "/metrics" }
+    let first = route(s, q)
+    assert first.status == "200 OK" && first.kind == metrics.CONTENT_TYPE_PROMETHEUS
+    assert first.body == route(s, q).body
+    assert first.body.contains("# TYPE hemovane_network_receive_bytes_total counter")
+    assert first.body.contains("# TYPE hemovane_cpu_busy_ratio gauge")
+    assert first.body.contains("} 9007199254740993\n")
+    assert !first.body.contains("} 99\n")
+}

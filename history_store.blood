@@ -1,0 +1,125 @@
+/// Single-owner, bounded graph cache. No host names, process or item identities.
+namespace hemovane
+
+priv fn graph_config() -> kv.Config {
+    kv.Config { memtable_bytes: 262144, block_cache_slots: 16, blob_threshold: 0, target_file_bytes: 1048576, durability: .Async }
+}
+
+priv fn graph_key(at: u64, daily: bool) -> str {
+    if daily { "d${(at / 60) % 1440}" } else { "h${at % 3600}" }
+}
+
+// Fixed width, network order. The in-progress minute needs counts per field:
+// missing readings must not dilute the mean after a restart.
+priv fn graph_write(mut db: kv.KvDb, h: History) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    graph_put(mut batch, h.hour, h.counts, false)
+    graph_put(mut batch, h.day, h.counts, true)
+    // Bound the unsynced tail without paying for a disk barrier every beat.
+    let n = h.hour.rows.len()
+    let last = (h.hour.start + n - 1) % n
+    let first = n == 1 || h.hour.rows[(last + n - 1) % n].at / 60 != h.hour.rows[last].at / 60
+    if first { db.write_batch_with(batch, .Ordered)? } else { db.write_batch(batch)? }
+    // Upstream deliberately isolates automatic compaction faults. Stop
+    // appending rather than accumulating uncompactable tables indefinitely.
+    if db.stats().auto_compact_faults != 0 { fail kv.Error.Io }
+}
+
+priv fn graph_put(mut batch: kv.WriteBatch, ring: HistoryRing, counts: [u64; 11], daily: bool) {
+    let n = ring.rows.len()
+    let p = ring.rows[(ring.start + n - 1) % n]
+    let b = std.bytes.Bytes.with_capacity(184)
+    b.push_u64_be(p.at)
+    for v in p.values { b.push_u64_be(v.to_bits()) }
+    if daily { for c in counts { b.push_u64_be(c) } }
+    else { for v in p.detail { b.push_u64_be(v.to_bits()) } }
+    batch.put(graph_key(p.at, daily), b.view_of())
+}
+
+priv fn graph_read(mut db: kv.KvDb, mut h: History, now: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let policy = std.json.encode(h.skip)
+    if db.get(b"v1")? is .Some(saved) {
+        if std.text.from_utf8_lossy(saved) != policy { fail kv.Error.Usage }
+    } else { db.put(b"v1", policy)? }
+    let expired = kv.WriteBatch.new()
+    let latest: u64 = 0
+    for daily in [false, true] {
+        let entries = db.scan_prefix(if daily { "d" } else { "h" })?
+        if entries.len() > (if daily { 1440 } else { 3600 }) { fail kv.Error.Corrupt }
+        for e in entries {
+            let b = e.value
+            if b.len() != (if daily { 184 } else { 168 }) { fail kv.Error.Corrupt }
+            let at = wire_be(b, 0, 8)
+            if (daily && at % 60 != 0) || std.text.from_utf8_lossy(e.key) != graph_key(at, daily) { fail kv.Error.Corrupt }
+            if at > now || growth(at, now) >= (if daily { 86400 } else { 3600 }) {
+                expired.delete(e.key)
+                continue
+            }
+            let p = HistoryPoint { at: at, values: [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0] }
+            for i in 0..11 {
+                p.values[i] = std.f64.from_bits(wire_be(b, 8 + 8 * i, 8))
+                if !p.values[i].is_finite() { fail kv.Error.Corrupt }
+            }
+            if daily {
+                if at >= latest {
+                    latest = at
+                    for i in 0..11 {
+                        h.counts[i] = wire_be(b, 96 + 8 * i, 8)
+                        if h.counts[i] == std.u64.MAX { fail kv.Error.Corrupt }
+                    }
+                }
+                h.day.rows.push(move p)
+            } else {
+                for i in 0..9 {
+                    p.detail[i] = std.f64.from_bits(wire_be(b, 96 + 8 * i, 8))
+                    if !p.detail[i].is_finite() { fail kv.Error.Corrupt }
+                }
+                h.hour.rows.push(move p)
+            }
+        }
+    }
+    h.hour.rows.sort_by { a, b => a.at.cmp(b.at) }
+    h.day.rows.sort_by { a, b => a.at.cmp(b.at) }
+    if !expired.is_empty() { db.write_batch(expired)? }
+}
+
+// A 503 here refers only to the cache, never to the HTTP listener.
+priv fn graph_unavailable(start: u64, detail: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let ms = growth(start, std.sys.Clock.now()) / 1000000
+    std.sys.Stdio.eprintln(hemocore.log.line(.Storage, 503, ms, detail))
+}
+
+priv fn graph_open(dir: str, mut state: Served) -> Vec<kv.KvDb> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let stores: Vec<kv.KvDb> = []
+    if !state.policy.history || dir.is_empty() { return stores }
+    let start = std.sys.Clock.now()
+    if (try kv.KvDb.open_with(dir, graph_config())) is .Ok(db) {
+        let h = History { skip: state.history.skip.clone() }
+        if (try graph_read(mut db, mut h, state.now)).is_ok() {
+            state.history = move h
+            stores.push(move db)
+            return stores
+        }
+        db.close_quiet()
+    }
+    graph_unavailable(start, dir)
+    stores
+}
+
+priv fn graph_close(move stores: Vec<kv.KvDb>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    for db in move stores {
+        let start = std.sys.Clock.now()
+        if (try db.close()).is_err() { graph_unavailable(start, "close") }
+    }
+}
+
+priv fn graph_sample(mut stores: Vec<kv.KvDb>, mut state: Served, cache: Vec<CheckResult>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !state.policy.history { return }
+    record_sample(mut state.history, state.report, state.now, state.interval, cache, state.rules)
+    if stores.is_empty() { return }
+    let start = std.sys.Clock.now()
+    if (try graph_write(mut stores[0], state.history)).is_err() {
+        graph_unavailable(start, "write")
+        if stores.try_remove(0) is .Some(db) { db.close_quiet() }
+    }
+}

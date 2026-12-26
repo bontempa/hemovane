@@ -1,0 +1,35 @@
+namespace hemovane
+
+// Linked only in the disposable fixture; no sampler, sockets or user settings.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let dir = std.sys.Env.var("GRAPH_DIR") ?? ""
+    let count = std.num.parse_u64(std.sys.Env.var("GRAPH_COUNT") ?? "0") ?? return 2
+    let start = std.num.parse_u64(std.sys.Env.var("GRAPH_START") ?? "0") ?? return 2
+    let s = Served { report: wire_fixture(), host: "fixture", cpu_name: "cpu", interval: 5, now: start, prefix: "/hostroot" }
+    let stores = graph_open(dir, mut s)
+    defer graph_close(move stores)
+    for i in 0..count {
+        s.now = start + i * s.interval
+        s.report.cpu = i % 1000
+        graph_sample(mut stores, mut s, [])
+        if i % 12 == 0 && route(s, Request { path: "/metrics" }).status != "200 OK" { return 3 }
+    }
+    if (std.sys.Env.var("GRAPH_PAUSE") ?? "") == "yes" {
+        std.sys.Stdio.write_out("ready\n") ?? return 8
+        let _ = std.sys.Stdio.read_all_bytes(1) ?? return 9
+    }
+    for query in ["span=hour", "span=day"] {
+        let reply = route(s, Request { path: "/api/history", query: query.clone() })
+        std.sys.Stdio.write_out("${reply.body}\n") ?? return 4
+    }
+    // Linux accounts the launcher's pre-exec peak in wait4; VmHWM only
+    // measures this executable. Read only this fixture's own watermark.
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? return 5
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") {
+            std.sys.Stdio.write_out("$line\n") ?? return 6
+            return 0
+        }
+    }
+    7
+}

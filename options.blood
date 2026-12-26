@@ -116,6 +116,7 @@ priv fn full_help() -> str {
       --no-page            serve the API without the page
       --open               open the page in a browser when listening
       --no-docs            do not serve the API guide
+      --history-dir DIR    persist graph readings in a private directory
       --no-history         do not keep past samples
       --mcp                let assistants read the API at /mcp
       --mcp-path PATH      use this path with --mcp instead of the configured path
@@ -219,7 +220,7 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
-        if a == "--open" || a == "--no-docs" || a == "--no-history" || a == "--port" || a == "--bind" || a == "--mount-prefix" { server_flag = a.clone() }
+        if a == "--open" || a == "--no-docs" || a == "--history-dir" || a == "--no-history" || a == "--port" || a == "--bind" || a == "--mount-prefix" { server_flag = a.clone() }
         if a == "--once" {
             s.once = true
         } else if a == "--json" {
@@ -249,6 +250,9 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
         } else if a == "--bind" {
             i += 1
             s.bind = text_arg(args, i)?
+        } else if a == "--history-dir" {
+            i += 1
+            s.history_dir = text_arg(args, i)?
         } else if a == "--mount-prefix" {
             i += 1
             s.prefix = text_arg(args, i)?

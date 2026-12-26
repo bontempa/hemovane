@@ -9,13 +9,14 @@ A small system monitor written in [Blood](https://github.com/anomalyco/blood), f
   <img src="docs/web-dark.png" width="820" alt="The web page with invented data: system status, processor, memory, disk and temperature with small charts, then network, storage, programs and containers">
 </picture>
 
-One program of about 3.5 MB, one thread, and about 7 MB of memory while it serves the page.
+One executable, with no separate database or metrics service.
 
 ## Build
 
 You need Blood 0.0.23, Clang 16 or newer, and LLD.
 
 ```sh
+blood pkg fetch --frozen
 blood test
 blood build hemovane.main -o ./hemovane
 ./hemovane
@@ -86,7 +87,20 @@ An alert can also run a command. None is set by default. Commands run without a 
 | `/mcp` | read-only tools for AI assistants, with `--mcp` |
 | `/health` | `ok`, without a password |
 
-The `/api/5` routes let a dashboard made for Glances read either program. History is kept in memory and starts again when hemovane does.
+The `/api/5` routes let a dashboard made for Glances read either program. By default history stays in memory. `/metrics` uses Blood's `metrics` registry to expose Prometheus 0.0.4 gauges and counters from the same sample. Totals are absolute, not increments per request; empty label families are omitted.
+
+### Keep graphs across restarts
+
+```sh
+install -d -m 700 "$HOME/.local/state/hemovane/graphs"
+./hemovane --serve --history-dir "$HOME/.local/state/hemovane/graphs"
+```
+
+For an existing service, append `--history-dir` and the absolute directory name to the existing command, keeping all other flags. Use a dedicated local directory controlled by the service user, under trusted parents, for one instance on one machine. Keep it outside the checkout. Restart with the same flags and check `/api/history` and `/api/history?span=day` for pre-restart timestamps. Omit the flag to return to memory only. `--no-history`, `history = no` in `[server]` and quiet mode prevent opening the store; they do not erase it.
+
+Blood `kv` keeps at most 3,600 raw second slots and 1,440 minute slots. Restore discards future and expired slots and resumes the current minute's per-field averages. Only numeric summaries and raw v5 detail columns are saved, plus the disabled-source list. Item traces, process peaks, jobs and storage forecasts start fresh. This is a graph cache, not an audit log: the first reading of each minute syncs the WAL and clean shutdown flushes it. A crash can lose recent readings. Expired slots may remain on disk until reuse or reopen; compaction and recovery files take additional space.
+
+A locked, damaged or unwritable store, or a changed disabled-source list, logs a redacted `storage` event with status 503 on stderr and leaves sampling in memory. That status refers to the cache, not the HTTP server. Stop the owner before moving a store aside. To reset, start with a fresh private directory; do not share or repair a running database. For a Linux offline comparison run `python3 tests/history_restart.py` after fetching dependencies. It builds a disposable fixture with no host sampling or listener and compares two days of synthetic readings with and without persistence.
 
 ### Trends and minute peaks
 

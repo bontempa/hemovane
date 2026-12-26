@@ -145,7 +145,7 @@ test "configuration projections never include command arguments, endpoint values
     let report = served_report(s)
     assert !report.contains("private-")
     assert std.json.Cursor.new(report).field("features")?.field("ask_insight")?.as_bool()?
-    let data = metrics(s.report)
+    let data = metrics(s.report)?
     assert data.contains("hemovane_export_batches_total{")
     assert data.contains("hemovane_npu_busy_ratio{")
     assert data.contains("hemovane_alerts{level=\"warning\"} 0")

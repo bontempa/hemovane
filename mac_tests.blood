@@ -112,7 +112,7 @@ test "all v5 readings, field selectors, histories, metrics and exports obey the 
     }
     for item in s.history.items { assert item.kind != "containers" }
     assert s.history.hour.rows[0].detail[2] < 0.0
-    let text = metrics(s.report)
+    let text = metrics(s.report)?
     assert !text.contains("hemovane_container_") && text.contains("hemovane_cpu_busy_ratio")
     let batch = samples_at(s.report, s.now)
     assert !batch.samples.is_empty()
@@ -142,7 +142,7 @@ test "Windows and disabled sources leave gaps, not false samples" {
     let json = served_report(s)
     let .Some(r) = from_json(json) else { assert false; return }
     assert r.missing == s.report.missing && r.tasks.is_empty() && r.containers.is_none()
-    let data = metrics(r)
+    let data = metrics(r)?
     assert !data.contains("hemovane_processes ") && !data.contains("hemovane_swap_total_bytes")
     assert std.json.Cursor.new(api_all(s)?).field("quicklook")?.get_field("swap")?.is_none()
     s.report.missing = missing_readings(["cpu", "mem", "memswap", "load", "uptime", "processlist", "network", "diskio", "fs", "sensors", "gpu", "containers"])

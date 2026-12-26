@@ -119,7 +119,8 @@ test "remote authority and HTTP framing are strict" {
 }
 
 test "metrics escape quotes, slash and line breaks" {
-    assert metric_label("a\\b\"\nc") == "a\\\\b\\\"\\nc"
+    let data = metrics(api_sample().report)?
+    assert data.contains("hemovane_export_batches_total{export=\"test\\\"\\\\\\n\"} 1\n")
 }
 
 test "request fragments keep the original deadline; only the first request counts" {

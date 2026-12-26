@@ -74,6 +74,7 @@ pub struct Settings {
     pub open_page: bool = false
     pub no_docs: bool = false
     pub no_history: bool = false
+    pub history_dir: str = ""
     /// Name for `--connect`; its password is asked for on the terminal.
     pub user: str = ""
     /// Start the export file afresh instead of adding to it.

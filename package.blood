@@ -13,4 +13,5 @@ Package {
         windows: Link { c_sources: ["native/host.c", "native/tls.c"] }
         linux: Link { c_sources: ["native/host.c", "native/tls.c"] }
     }
+    deps: [Dep { name: "kv", source: .Git { url: "https://github.com/anomalyco/blood", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/kv" }, caps: [.Fs] }, Dep { name: "metrics", source: .Git { url: "https://github.com/anomalyco/blood", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/metrics" } }]
 }
