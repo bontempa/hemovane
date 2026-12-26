@@ -17,6 +17,11 @@ pub struct HistoryRing {
 }
 
 pub struct History {
+    pub trends: Vec<SpaceTrend> = []
+    pub anomalies: Vec<str> = []
+    pub activity: Vec<Activity> = []
+    pub oldest: u64 = 0
+    pub retained: u64 = 0
     /// Readings that must not be retained per item or published by this server.
     pub skip: Vec<str> = []
     pub hour: HistoryRing = HistoryRing { rows: Vec.with_capacity(3600) }
@@ -114,11 +119,12 @@ priv fn write_point(mut j: std.json.Writer, p: HistoryPoint, keys: Vec<str>) {
     j.end_object()
 }
 
-priv fn history_json(ring: HistoryRing, now: u64, span: u64, step: u64) -> str {
+priv fn history_json(ring: HistoryRing, h: History, now: u64, span: u64, step: u64) -> str {
     let keys = words(SUMMARY_KEYS)
     let j = std.json.Writer.new()
     j.begin_object()
     j.field_u64("step_seconds", step)
+    write_activity(mut j, h, now, span)
     j.key("points")
     j.begin_array()
     let n = ring.rows.len()

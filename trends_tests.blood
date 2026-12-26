@@ -1,0 +1,119 @@
+namespace hemovane
+
+test "dashboard batch preserves raw readings, prefix, privacy and disabled sources" {
+    let s = api_sample()
+    s.prefix = "/root"
+    s.report.filesystems[0].path = "/"
+    let q = new_request("GET", "/api/5/dashboard", "", "")
+    let reply = route(s, q)
+    assert reply.status == "200 OK"
+    let j = std.json.Cursor.new(reply.body)
+    for name in words("quicklook mem sensors network fs uptime load") {
+        assert std.text.from_utf8_lossy(j.field(name)?.raw()?) == route(s, new_request("GET", "/api/5/$name", "", "")).body
+    }
+    assert j.field("forecast_days")?.field("/root")?.kind()? == .Null
+    assert !reply.body.contains("command")
+    assert route(s, new_request("POST", "/api/5/dashboard", "", "")).status == "405 Method Not Allowed"
+    s.history.skip = ["fs", "sensors"]
+    s.report.load = ""
+    s.policy.history = false
+    s.history.anomalies = ["stale"]
+    let hidden = route(s, q).body
+    for name in words("fs sensors load") { assert std.json.Cursor.new(hidden).field(name)?.kind()? == .Null }
+    assert hidden.contains(r#""forecast_days":{},"anomalies":[]"#)
+}
+
+test "dashboard depletion uses sustained timed growth and resets on resize or detach" {
+    let s = api_sample()
+    s.history = History {}
+    s.report.filesystems = [Filesystem { path: "/data", kind: "disk", first: true, total: 100000, used: 10000, available: 90000 }]
+    s.prefix = "/host"
+    for i in 0..7 {
+        s.now += 300
+        s.report.filesystems[0].available = 88200 - 300 * i
+        record_sample(mut s.history, s.report, s.now, 300, [], Rules {})
+        if i < 6 { assert days_left(s.history, s.report.filesystems[0], s.now) < 0.0 }
+    }
+    let data = dashboard_json(s)?
+    assert std.json.Cursor.new(data).field("forecast_days")?.field("/host/data")?.as_f64()? == 1.0
+    assert std.json.Cursor.new(served_report(s)).field("forecast_days")?.field("/data")?.as_f64()? == 1.0
+    s.report.filesystems[0].total += 1
+    record_sample(mut s.history, s.report, s.now + 1, 300, [], Rules {})
+    assert s.history.trends[0].samples.len() == 1
+    s.report.filesystems = []
+    record_sample(mut s.history, s.report, s.now + 2, 300, [], Rules {})
+    assert s.history.trends.is_empty()
+    assert depletion([(0,10),(300,10),(600,10),(900,5),(1200,5),(1500,5),(1800,5)]) < 0.0
+    assert depletion([(0,10),(300,9),(600,8),(900,7),(1200,6),(1500,5),(1800,12)]) < 0.0
+}
+
+test "dashboard activity wraps, expires after gaps, and reports watched activity" {
+    let h = History {}
+    let r = wire_fixture()
+    r.checks.watches = [Watch { name: "private", count: 1 }]
+    let p = point_at(r, 0)
+    for i in 0..1442 {
+        p.at = i * 60
+        record_activity(mut h, r, p, [], Rules {})
+    }
+    assert h.activity.len() == 1440 && h.retained == 1440
+    assert h.activity[h.oldest].at == 120 && h.activity[h.oldest].watches == 1
+    p.at += 86400
+    r.tasks = []
+    record_activity(mut h, r, p, [], Rules {})
+    assert h.retained == 1
+    for x in h.activity { assert x.cpu is .None && x.write is .None }
+}
+
+test "dashboard baseline excludes current minute, missing data and startup" {
+    let h = History {}
+    let r = wire_fixture()
+    r.cpu = 100
+    r.sensors[0].milli = 40000
+    for i in 0..10 {
+        record_sample(mut h, r, i * 60, 60, [], Rules {})
+        assert h.anomalies.is_empty()
+    }
+    r.cpu = 900
+    r.sensors[0].milli = 67000
+    record_sample(mut h, r, 600, 60, [], Rules {})
+    assert h.anomalies.len() == 2
+    assert h.anomalies.contains("CPU above baseline")
+    assert h.anomalies.contains("Temperature above baseline")
+    r.missing = ["sensors", "cpu"]
+    record_sample(mut h, r, 601, 60, [], Rules {})
+    assert h.anomalies.is_empty()
+    record_sample(mut h, r, 1, 60, [], Rules {})
+    assert h.activity.len() == 1
+}
+
+test "dashboard minute peaks keep independent process leaders and job temperatures without private fields" {
+    let s = api_sample()
+    s.history = History {}
+    s.report.checks = Checks {}
+    let rules = Rules { specs: [CheckSpec { kind: "probe", name: "private-probe", line: 1 }] }
+    s.report.tasks[0].name = "reader"
+    s.report.tasks[0].cpu = 1100
+    s.report.tasks[0].write = .None
+    s.report.sensors[0].milli = 40000
+    record_sample(mut s.history, s.report, s.now, 5, [CheckResult {}], rules)
+    s.now += 5
+    s.report.tasks[0].name = "writer"
+    s.report.tasks[0].cpu = 30
+    s.report.tasks[0].write = .Some(10000)
+    s.report.sensors[0].milli = 61000
+    record_sample(mut s.history, s.report, s.now, 5, [CheckResult { running: true }], rules)
+    let data = route(s, new_request("GET", "/api/history?span=day", "", "")).body
+    let x = std.json.Cursor.new(data).field("activity")?.index(0)?
+    assert x.field("cpu")?.field("name")?.as_str()? == "reader"
+    assert x.field("cpu")?.field("percent")?.as_f64()? == 110.0
+    assert x.field("write")?.field("bytes_per_second")?.as_u64()? == 10000
+    assert x.field("checks")?.as_u64()? == 1
+    assert x.field("with_jobs_c")?.as_f64()? == 61.0
+    assert x.field("without_jobs_c")?.as_f64()? == 40.0
+    assert !data.contains("command") && !data.contains("private-probe") && !data.contains("user")
+    s.history = History { skip: ["processlist", "ports", "sensors"] }
+    record_sample(mut s.history, s.report, s.now, 5, [CheckResult { running: true }], rules)
+    let hidden = route(s, new_request("GET", "/api/history", "", "")).body
+    assert !hidden.contains("writer") && !hidden.contains("with_jobs_c")
+}

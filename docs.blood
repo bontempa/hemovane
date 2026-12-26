@@ -11,6 +11,7 @@ GET|/api/process/{pid}|/api/process/1|application/json|Process details. open_fil
 GET|/api/5/processes/extended/{pid}|/api/5/processes/extended/1|application/json|Read process details once, without pinning the process
 GET|/metrics|/metrics|text/plain|Prometheus metrics
 GET|/api/5/pluginslist|/api/5/pluginslist|application/json|Names to use in reading paths
+GET|/api/5/dashboard|/api/5/dashboard|application/json|Seven dashboard readings, forecast days by mount and baseline anomalies
 GET|/api/5/all|/api/5/all|application/json|All available readings
 GET|/api/5/all/msgpack|/api/5/all/msgpack|application/msgpack|All available readings as MessagePack
 GET|/api/5/all/info|/api/5/all/info|application/json|Fields and units for every reading

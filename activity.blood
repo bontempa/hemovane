@@ -1,0 +1,99 @@
+/// Keep only per-minute peak observations, never whole process snapshots.
+namespace hemovane
+
+pub struct Leader {
+    pub at: u64
+    pub pid: u64
+    pub name: str
+    pub value: u64
+}
+
+pub struct Activity {
+    pub at: u64
+    pub cpu: Option<Leader> = .None
+    pub write: Option<Leader> = .None
+    pub checks: u64 = 0
+    pub watches: u64 = 0
+    pub scheduled: f64 = -1.0
+    pub other: f64 = -1.0
+}
+
+priv fn peak(mut previous: Option<Leader>, t: Task, value: u64, now: u64) {
+    if value == 0 { return }
+    if previous is .Some(old) && old.value >= value { return }
+    previous = .Some(Leader { at: now, pid: t.pid, name: link_plain(t.name, 48), value: value })
+}
+
+priv fn record_activity(mut h: History, r: Report, p: HistoryPoint, cache: Vec<CheckResult>, rules: Rules) {
+    let minute = p.at - p.at % 60
+    // Forget process names even when the sampling interval exceeds one minute.
+    while h.retained > 0 && growth(h.activity[h.oldest].at, p.at) >= 86400 {
+        h.activity[h.oldest] = Activity { at: 0 }
+        h.oldest = (h.oldest + 1) % 1440
+        h.retained -= 1
+    }
+    let i = (h.oldest + h.retained + 1439) % 1440
+    if h.retained == 0 || h.activity[i].at != minute {
+        i = (i + 1) % 1440
+        if i == h.activity.len() { h.activity.push(Activity { at: minute }) }
+        else { h.activity[i] = Activity { at: minute } }
+        h.retained += 1
+    }
+    let processes = !is_missing(r, "processlist") && !h.skip.contains("processlist")
+    let watches = !is_missing(r, "amps") && !h.skip.contains("amps") && processes
+    if processes {
+        let cpu = !is_missing(r, "cpu") && !h.skip.contains("cpu") && !is_missing(r, "processlist.cpu_percent")
+        let writes = !is_missing(r, "diskio") && !h.skip.contains("diskio") && !is_missing(r, "processlist.write")
+        for t in r.tasks {
+            if cpu { peak(mut h.activity[i].cpu, t, t.cpu, p.at) }
+            if writes && t.write is .Some(v) { peak(mut h.activity[i].write, t, v, p.at) }
+        }
+    }
+    if p.values[8] < 0.0 || h.skip.contains("sensors") { return }
+    // The watcher has polled existing children and started due checks. Count
+    // only actual outstanding jobs, not a configured frequency or a due time.
+    let checks: u64 = 0
+    for k in 0..std.num.min(cache.len(), rules.specs.len()) {
+        if !cache[k].running { continue }
+        let kind = rules.specs[k].kind
+        if (kind == "watch" && watches) || (kind == "folder" && !is_missing(r, "folders") && !h.skip.contains("folders")) || (kind == "probe" && !is_missing(r, "ports") && !h.skip.contains("ports")) { checks += 1 }
+    }
+    let active: u64 = 0
+    if watches { for w in r.checks.watches { if w.count > 0 { active += 1 } } }
+    h.activity[i].checks = std.num.max(h.activity[i].checks, checks)
+    h.activity[i].watches = std.num.max(h.activity[i].watches, active)
+    if checks + active > 0 { h.activity[i].scheduled = std.num.max(h.activity[i].scheduled, p.values[8]) }
+    else { h.activity[i].other = std.num.max(h.activity[i].other, p.values[8]) }
+}
+
+priv fn write_peak(mut j: std.json.Writer, key: str, value: Option<Leader>) {
+    let .Some(x) = value else { return }
+    j.key(key)
+    j.begin_object()
+    j.field_str("name", x.name)
+    j.field_u64("pid", x.pid)
+    j.field_u64("at", x.at)
+    if key == "cpu" { j.field_f64("percent", percent(x.value)) } else { j.field_u64("bytes_per_second", x.value) }
+    j.end_object()
+}
+
+priv fn write_activity(mut j: std.json.Writer, h: History, now: u64, span: u64) {
+    j.key("activity")
+    j.begin_array()
+    for i in 0..h.retained {
+        let x = h.activity[(h.oldest + i) % 1440]
+        if growth(x.at, now) >= span { continue }
+        j.begin_object()
+        j.field_u64("at", x.at)
+        write_peak(mut j, "cpu", x.cpu)
+        write_peak(mut j, "write", x.write)
+        if x.scheduled >= 0.0 || x.other >= 0.0 {
+            j.field_u64("checks", x.checks)
+            j.field_u64("watches", x.watches)
+            j.key("with_jobs_c"); summary_value(mut j, x.scheduled)
+            j.key("without_jobs_c"); summary_value(mut j, x.other)
+        }
+        j.end_object()
+    }
+    j.end_array()
+}

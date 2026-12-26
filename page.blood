@@ -392,7 +392,14 @@ input::placeholder{color:var(--mut);opacity:1}.badge{background:color-mix(in srg
 .program{display:flex;align-items:center;gap:6px}
 .program small{flex:none}
 @media(max-width:980px){.number{flex-wrap:wrap;gap:3px}.number small{flex-basis:100%;min-height:14px}}
-#noHistory{margin:0 0 var(--gap)}
+#noHistory,#activity,#unusual{margin:0 0 var(--gap)}
+#unusual{color:var(--temp);overflow-wrap:anywhere}
+#activity{padding:12px 16px;overflow-wrap:anywhere}
+#activity summary{cursor:pointer;font-weight:600}
+#activity summary:focus-visible{outline:2px solid var(--cpu)}
+#activity input{width:100%;accent-color:var(--cpu);height:26px;margin:4px 0}
+#activity .peaks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:8px}
+#activity .sub{margin-top:5px}
 #view .prose{white-space:pre-wrap;max-height:24em;line-height:1.65}
 #view .prose:focus-visible{outline-offset:4px}
 #view .insight-status{flex-wrap:wrap}
@@ -418,6 +425,15 @@ input::placeholder{color:var(--mut);opacity:1}.badge{background:color-mix(in srg
 <div id="range" role="group" aria-label="Chart history"><button id="ten">10 min</button><button id="hour">1 hour</button><button id="day">1 day</button></div>
 <div id="actions" hidden class="actions"><input type="search" id="filter" name="filter" aria-label="Search" autocomplete="off" spellcheck="false"><label class="check" id="groupLabel"><input type="checkbox" id="group" name="group">Group by program</label></div></div>
 <p class="mut" id="noHistory" hidden>History is off on this server. Only current readings are shown.</p>
+<div id="unusual" role="status" hidden></div>
+<section id="activity" hidden><details><summary>Minute peaks · processes &amp; heat</summary>
+<div id="comparison" class="sub"></div>
+<input type="range" id="minute" min="0" max="0" value="0" aria-label="Inspect minute peaks">
+<div class="between"><strong id="minuteAt"></strong><button id="latest" class="bare">Latest minute</button></div>
+<div class="peaks"><div><div class="sub">Top CPU · one core = 100%</div><span id="cpuPeak"></span></div>
+<div><div class="sub">Top disk writer</div><span id="writePeak"></span></div>
+<div><div class="sub">Hottest sensor · with / without jobs</div><span id="heatPeak"></span></div></div>
+<div class="sub" id="jobCounts"></div></details></section>
 <div id="view" class="stack"></div>
 <footer class="between"><span id="version" translate="no">hemovane</span><a id="docs" href="docs" hidden>API guide</a><button class="bare" id="help">Keyboard shortcuts  ?</button></footer>
 </main>
@@ -658,6 +674,29 @@ function draw(){
 }
 // Older reports do not have a storage series. Only add observations we actually saw.
 const diskReadings=new Map();
+let minutes=[],chosen=null;
+function minuteAt(i){
+ const x=minutes[i];if(!x)return;
+ const name=p=>join(p.name,'PID '+p.pid,stampSeconds.format(p.at*1000));
+ const time=when(x.at);
+ $('minute').value=i;$('minute').setAttribute('aria-valuetext',time);text($('minuteAt'),time);
+ text($('cpuPeak'),x.cpu?join(pct(x.cpu.percent),name(x.cpu)):dash);
+ text($('writePeak'),x.write?join(rate(x.write.bytes_per_second),name(x.write)):dash);
+ text($('heatPeak'),temp(x.with_jobs_c)+' / '+temp(x.without_jobs_c));
+ text($('jobCounts'),known(x.checks)?'Peak scheduled checks: '+x.checks+' · Active watch groups: '+x.watches+' · Overlap does not imply cause.':'No thermal observations.');
+}
+function activityView(){
+ $('activity').hidden=!canChart()||!minutes.length||!['overview','hardware','processes','storage'].includes(tab);
+ if($('activity').hidden)return;
+ const i=minutes.findIndex(x=>x.at===chosen);
+ if(i<0)chosen=null;
+ $('minute').max=minutes.length-1;
+ const peak=k=>{const a=minutes.map(x=>x[k]).filter(known);return a.length?temp(Math.max(...a)):dash};
+ text($('comparison'),'Range high with checks or watched jobs: '+peak('with_jobs_c')+' · Without: '+peak('without_jobs_c')+' · Move the slider to compare minutes.');
+ minuteAt(i<0?minutes.length-1:i);
+}
+$('minute').oninput=e=>{const i=Number(e.target.value);chosen=minutes[i]?.at;minuteAt(i)};
+$('latest').onclick=()=>{chosen=null;activityView()};
 function historyData(h){
  const points=arr(h.points).filter(r=>known(r.at));step=h.step_seconds||5;
  if(points.length&&!Object.hasOwn(points.at(-1),'storage_percent')&&span!=='day'){
@@ -667,7 +706,8 @@ function historyData(h){
   for(const pt of points)pt.storage_percent=diskReadings.get(pt.at);
  }
  historyRows=points.filter(r=>r.at>=points.at(-1).at-duration());
- draw();text($('historyError'),'');
+ minutes=arr(h.activity).filter(x=>x.at>=Math.floor((points.at(-1)?.at-duration())/60)*60);
+ activityView();draw();text($('historyError'),'');
 }
 function sum(list,key){const vs=list.map(r=>r[key]).filter(known);return vs.length?vs.reduce((s,v)=>s+v,0):null}
 function activity(p,name,list,x,y,id){
@@ -706,7 +746,9 @@ function mounts(p,short){
   label(status,'level',level?capital(level):'','mount-level').hidden=!level;
   label(status,'percent',pct(v));bar(n,v,tone,f.path||'Storage');
   const desc=join(known(f.available)?size(f.available)+' free':'',known(f.total)?size(f.total)+' total':'',short?'':f.type);
-  label(n,'desc',desc,'sub','div');
+  const days=report.forecast_days?.[f.path];
+  const estimate=Number.isFinite(days)?days===0?'Full':days<1?'Under a day left':'~'+num(days)+' days left':!short&&canChart()&&!f.read_only&&report.forecast_days?'No reliable trend':'';
+  label(n,'desc',join(desc,estimate),'sub','div');
   if(!short)label(n,'detail',join(known(f.used)?size(f.used)+' used':'',yes('Read only','Read/write')(f.read_only),f.repeat?'Repeat mount':''),'sub','div');
  }
  trim(g,i);
@@ -736,7 +778,7 @@ function overview(root){
  if(!hero.firstChild)hero.append($('art').content.cloneNode(true));
  hero.style.setProperty('--angle',storm?'-29deg':n?'-12deg':'0deg');
  const h=box(hero,'info','facts'),k=box(h,'k','flex sub');dot(k,n?openAlerts[0].level:calm?'fine':'');label(k,'k',n>1?'Highest level: '+capital(openAlerts[0].level):'System status');
- const verdict=calm?'All calm':!n?'No readings':n>1?n+' open alerts':({critical:'1 critical alert',warning:'1 warning',careful:'1 caution'}[openAlerts[0].level]||'1 open alert');
+ const verdict=calm&&arr(r.anomalies).length?'Outside baseline':calm?'All calm':!n?'No readings':n>1?n+' open alerts':({critical:'1 critical alert',warning:'1 warning',careful:'1 caution'}[openAlerts[0].level]||'1 open alert');
  label(h,'verdict',verdict,'','strong');
  for(const [i,v] of [join(m.cpu_name||r.cpu_name,r.core_percent?.length?r.core_percent.length+' cores':''),join(m.os,m.kernel,m.arch)].entries()){const el=label(h,i,v,'brief mut','div');el.title=v;el.hidden=!v}
  const foot=box(hero,'foot','between');label(foot,'up',known(r.uptime_seconds)?'Up '+age(r.uptime_seconds):'Uptime unknown');
@@ -1066,7 +1108,10 @@ function render(){
  revision++;const root=$('view');views[tab](root);
  for(const s of root.querySelectorAll('section'))if(s.rev!==revision)s.hidden=true;
  for(const [k,plot] of plots)if(plot.graph.closest('section').hidden)plots.delete(k);
- $('range').hidden=!canChart()||!plots.size;
+ activityView();
+ $('range').hidden=!canChart()||(!plots.size&&$('activity').hidden);
+ const unusual=arr(report.anomalies).join(' · ');
+ text($('unusual'),unusual);$('unusual').hidden=!canChart()||!unusual;
  $('noHistory').hidden=canChart()||!['overview','storage','network','hardware'].includes(tab);
  root.classList.toggle('no-history',!canChart());
 }
@@ -1089,7 +1134,7 @@ const platformFacts=r=>[r.memory_pressure,r.thermal_state,r.app_memory,r.wired_m
 function show(r){
  absent=new Set(arr(r.missing));
  const change=report&&report.features?.history!==r.features?.history;
- if(change){tab='';historyRows=[]}
+ if(change){tab='';historyRows=[];minutes=[];chosen=null}
  if(r.features?.history===false)text($('historyError'),'');
  report=r;trackLinks(r.network,performance.now());openAlerts=arr(r.alerts).filter(a=>!known(a.ended));
  const levels=['critical','warning','careful'];openAlerts.sort((a,b)=>levels.indexOf(a.level)-levels.indexOf(b.level));

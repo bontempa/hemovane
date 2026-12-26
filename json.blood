@@ -493,6 +493,7 @@ priv fn served_report(s: Served) -> str {
     j.field_u64("interval_seconds", s.interval)
     j.field_str("version", VERSION)
     j.field_u64("started", s.started)
+    if s.policy.history { write_trends(mut j, s, "") }
     j.key("features")
     j.begin_object()
     let ask = if s.report.extras.insight is .Some(x) { x.open || !s.token.is_empty() } else { false }

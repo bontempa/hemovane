@@ -1,0 +1,150 @@
+/// Server-only analysis: no new system calls, no disk state, no export path.
+namespace hemovane
+
+priv fn dashboard_json(s: Served) -> str fails { std.json.Bad } {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    for name in words("quicklook mem sensors network fs uptime load") {
+        if reading(s, name) is .Some(body) { j.field_raw(name, body)? }
+        else { j.field_null(name) }
+    }
+    write_trends(mut j, s, s.prefix)
+    j.end_object()
+    j.finish()
+}
+
+pub struct SpaceTrend {
+    pub path: str
+    pub kind: str
+    pub total: u64
+    pub seen: u64
+    pub samples: Vec<(u64, u64)> = []
+    pub seconds_per_byte: f64 = -1.0
+}
+
+// Least squares over elapsed seconds and available bytes. Reject weak fits,
+// flat/recovering volumes and one-off drops rather than projecting every write.
+priv fn depletion(rows: Vec<(u64, u64)>) -> f64 {
+    if rows.len() < 7 { return -1.0 }
+    let first = rows[0]
+    let last = rows[rows.len() - 1]
+    if last.0 < first.0 + 1800 || last.1 >= first.1 { return -1.0 }
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    let xy: f64 = 0.0
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    let n: f64 = 0.0
+    let drops: u64 = 0
+    let previous = first.1
+    for pair in rows {
+        if pair.1 < previous { drops += 1 }
+        previous = pair.1
+        let x = (pair.0 - first.0).to_f64()
+        let y = first.1.to_f64() - pair.1.to_f64()
+        n += 1.0
+        let dx = x - mx
+        let dy = y - my
+        mx += dx / n
+        my += dy / n
+        xx += dx * (x - mx)
+        yy += dy * (y - my)
+        xy += dx * (y - my)
+    }
+    if drops < 3 || xy <= 0.0 || xy * xy < 0.7 * xx * yy { return -1.0 }
+    xx / xy
+}
+
+priv fn track_space(mut trends: Vec<SpaceTrend>, f: Filesystem, now: u64, interval: u64) {
+    if f.path.is_empty() || f.path.len() > 512 || f.kind.len() > 64 { return }
+    let i = trends.len()
+    for k in 0..trends.len() { if trends[k].path == f.path { i = k; break } }
+    if f.read_only || f.total == 0 || f.available > f.total {
+        if i < trends.len() { let _ = trends.remove(i) ?? return }
+        return
+    }
+    if i == trends.len() {
+        if i >= 64 { return }
+        trends.push(SpaceTrend { path: f.path.clone(), kind: f.kind.clone(), total: f.total, seen: now })
+    }
+    if trends[i].total != f.total || trends[i].kind != f.kind || growth(trends[i].seen, now) > std.num.max(900, interval * 3) {
+        trends[i] = SpaceTrend { path: f.path.clone(), kind: f.kind.clone(), total: f.total, seen: now }
+    }
+    trends[i].seen = now
+    let n = trends[i].samples.len()
+    if n > 0 && now < trends[i].samples[n - 1].0 + 300 { return }
+    if n > 0 && growth(trends[i].samples[0].0, now) >= 86400 {
+        let recent: Vec<(u64, u64)> = []
+        for pair in trends[i].samples { if growth(pair.0, now) < 86400 { recent.push(pair) } }
+        trends[i].samples = move recent
+    }
+    trends[i].samples.push((now, f.available))
+    trends[i].seconds_per_byte = depletion(trends[i].samples)
+}
+
+priv fn days_left(h: History, f: Filesystem, now: u64) -> f64 {
+    if f.read_only || f.total == 0 { return -1.0 }
+    for t in h.trends {
+        if t.path != f.path || t.total != f.total || t.kind != f.kind || t.seen != now { continue }
+        if f.available == 0 { return 0.0 }
+        if t.seconds_per_byte > 0.0 && f.available < t.samples[0].1 { return f.available.to_f64() * t.seconds_per_byte / 86400.0 }
+    }
+    -1.0
+}
+
+priv fn write_trends(mut j: std.json.Writer, s: Served, prefix: str) {
+    j.key("forecast_days")
+    j.begin_object()
+    if !is_missing(s.report, "fs") && !s.history.skip.contains("fs") {
+        for f in s.report.filesystems {
+            j.key(prefixed(prefix, f.path))
+            summary_value(mut j, if s.policy.history { days_left(s.history, f, s.now) } else { -1.0 })
+        }
+    }
+    j.end_object()
+    j.key("anomalies")
+    j.begin_array()
+    if s.policy.history { for message in s.history.anomalies { j.str(message) } }
+    j.end_array()
+}
+
+// Compare a live sample only to completed minutes. Floors prevent quiet
+// machines from alerting on ordinary rounding noise and tiny transfers.
+priv fn deviations(h: History, p: HistoryPoint) -> Vec<str> {
+    let out: Vec<str> = []
+    let minute = p.at - p.at % 60
+    let n = h.day.rows.len()
+    let metrics: Vec<(u64, str, str, f64)> = [(0, "cpu", "CPU", 25.0), (1, "mem", "Memory", 10.0), (7, "diskio", "Disk writes", 10485760.0), (8, "sensors", "Temperature", 8.0)]
+    for (idx, source, label, floor) in metrics {
+        if p.values[idx] < 0.0 || h.skip.contains(source) { continue }
+        let count: f64 = 0.0
+        let mean: f64 = 0.0
+        let scatter: f64 = 0.0
+        for k in 0..std.num.min(n, 61) {
+            let row = h.day.rows[(h.day.start + n - 1 - k) % n]
+            if growth(row.at, minute) > 3600 { break }
+            if row.at >= minute || row.values[idx] < 0.0 { continue }
+            count += 1.0
+            let delta = row.values[idx] - mean
+            mean += delta / count
+            scatter += delta * (row.values[idx] - mean)
+        }
+        let excess = p.values[idx] - mean
+        if count >= 10.0 && excess >= floor && excess * excess * (count - 1.0) > 16.0 * scatter { out.push("$label above baseline") }
+    }
+    out
+}
+
+priv fn record_sample(mut h: History, r: Report, now: u64, interval: u64, cache: Vec<CheckResult>, rules: Rules) {
+    let p = point_at(r, now)
+    remember(mut h, p)
+    h.anomalies = deviations(h, p)
+    if !is_missing(r, "fs") && !h.skip.contains("fs") {
+        for f in r.filesystems { track_space(mut h.trends, f, now, interval) }
+    }
+    let i: u64 = 0
+    while i < h.trends.len() {
+        if h.trends[i].seen != now { let _ = h.trends.remove(i) ?? return } else { i += 1 }
+    }
+    record_activity(mut h, r, p, cache, rules)
+}

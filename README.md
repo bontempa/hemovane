@@ -80,12 +80,22 @@ An alert can also run a command. None is set by default. Commands run without a 
 | `/api/history` | the last hour, or the last day with `?span=day` |
 | `/api/process/PID` | more about one process |
 | `/api/5/NAME` | one reading with Glances field names, such as `cpu`, `mem`, `fs` or `containers`; also `/history`, `/limits`, one field or one item |
+| `/api/5/dashboard` | `quicklook`, `mem`, `sensors`, `network`, `fs`, `uptime`, `load`, `forecast_days` and `anomalies` |
 | `/api/5/all` | all of those together, or packed at `/api/5/all/msgpack` |
 | `/metrics` | Prometheus text |
 | `/mcp` | read-only tools for AI assistants, with `--mcp` |
 | `/health` | `ok`, without a password |
 
 The `/api/5` routes let a dashboard made for Glances read either program. History is kept in memory and starts again when hemovane does.
+
+### Trends and minute peaks
+
+`GET /api/5/dashboard` returns the same JSON values as the seven individual readings from one sample. An unavailable or disabled reading is `null`. The web page uses the existing `/api/report` and `/api/history` requests. Nothing polls the host on demand.
+
+* **Storage** estimates days until free space runs out if recent use continues. `forecast_days` uses the mount names in that response (including `--mount-prefix` on v5). The server tracks up to 64 writable mounts, one observation per five minutes or slower, for a day. It needs at least seven samples spanning 30 minutes, three decreases and a falling linear fit (R² ≥ 0.7). Full disks show zero; read-only, flat, recovering or uncertain trends show `null`. Detach, resize or a long gap resets the estimate.
+* **Above baseline** notes compare current CPU, memory, disk writes and hottest temperature with at least ten previous minute averages in the last hour. A rise must exceed four standard deviations and reach 25 or 10 percentage points, 10 MiB/s or 8 °C respectively. `anomalies` contains only short labels, never names. These observations do not trigger commands or change alert thresholds.
+* Open **Minute peaks** and move the slider to inspect `/api/history`’s `activity` rows. Each minute keeps the largest positive CPU sample (100% per core) and write rate (bytes/s) independently, with observation time, short process name and PID. A dash means no positive reading observed, not necessarily idle: short processes and inaccessible writes can be missed. PIDs can be reused; peaks are not totals. No arguments, usernames or job output are retained here. Use `--no-history` to disable analysis and retention.
+* Temperature peaks are separated into samples with and without scheduled checks or active watch groups. Counts are minute maxima. Only checks actually started and still tracked at sampling, or watched processes present in a sample, count. To follow an external scheduled job, add a `[watch backup]` section with `name = backup-worker` and `min = 0` (substitute the process name). No scheduler logs or calendars are read. Overlap alone does not establish cause.
 
 ### Who can see it
 

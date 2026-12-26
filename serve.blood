@@ -77,8 +77,8 @@ priv fn route(s: Served, q: Request) -> Reply {
     if q.method == "POST" && path != s.policy.mcp_path { return refuse("405 Method Not Allowed") }
     if path == "/metrics" { return Reply { status: "200 OK", kind: "text/plain; version=0.0.4; charset=utf-8", body: metrics(s.report) } }
     if path == "/api/history" {
-        if query == "span=day" { return json_reply(history_json(s.history.day, s.now, 86400, 60)) }
-        if query.is_empty() || query == "span=hour" { return json_reply(history_json(s.history.hour, s.now, 3600, s.interval)) }
+        if query == "span=day" { return json_reply(history_json(s.history.day, s.history, s.now, 86400, 60)) }
+        if query.is_empty() || query == "span=hour" { return json_reply(history_json(s.history.hour, s.history, s.now, 3600, s.interval)) }
         return refuse("400 Bad Request")
     }
     if path == "/" { return Reply { status: "200 OK", kind: "text/html; charset=utf-8", body: PAGE } }
@@ -191,7 +191,7 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
         mcp: s.mcp
     }
     observe(mut watcher_state, mut state.report, state.now)
-    if state.policy.history { remember(mut state.history, point_at(state.report, state.now)) }
+    if state.policy.history { record_sample(mut state.history, state.report, state.now, state.interval, watcher_state.cache, state.rules) }
     export_report(s.export, state.report, state.now, mut warned)
     before = move after_first
     let browser: Vec<Errand> = []
@@ -215,7 +215,7 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
             state.report = compare(before, after, page, hz, .Cpu)
             state.now = wall_seconds()
             observe(mut watcher_state, mut state.report, state.now)
-            if state.policy.history { remember(mut state.history, point_at(state.report, state.now)) }
+            if state.policy.history { record_sample(mut state.history, state.report, state.now, state.interval, watcher_state.cache, state.rules) }
             export_report(s.export, state.report, state.now, mut warned)
             readings += 1
             before = move after

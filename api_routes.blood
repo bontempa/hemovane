@@ -139,6 +139,7 @@ priv fn api_route(s: Served, q: Request) -> Reply {
     }
     if parts.len() == 0 { return refuse("404 Not Found") }
     let name = api_name(parts[0])
+    if parts.len() == 1 && name == "dashboard" { return json_reply(dashboard_json(s) ?? return refuse("503 Service Unavailable")) }
     if parts.len() == 1 && api_misc(s, name) is .Some(data) { return json_reply(data) }
     if name != "all" && !api_readings(s).contains(name) { return refuse("404 Not Found") }
     if parts.len() == 2 && (parts[1] == "info" || parts[1] == "limits") { return json_reply(api_meta(s, name, parts[1] == "info")) }
