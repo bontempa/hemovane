@@ -1,4 +1,4 @@
-<img src="logo.svg" width="96" alt="hemovane logo: a blood drop on a weather vane">
+<img src="logo.svg" width="96" alt="hemovane logo: a white drop pointing across a gauge">
 
 # hemovane
 
