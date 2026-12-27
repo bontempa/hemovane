@@ -13,7 +13,7 @@ One executable, with no separate database or metrics service.
 
 ## Build
 
-You need Blood 0.0.23, Clang 16 or newer, and LLD.
+You need Blood 0.0.25, Clang 16 or newer, and LLD.
 
 ```sh
 blood pkg fetch --frozen
