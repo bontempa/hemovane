@@ -2,6 +2,10 @@
 
 # hemovane
 
+[![CI](https://github.com/bontempa/hemovane/actions/workflows/build.yml/badge.svg)](https://github.com/bontempa/hemovane/actions/workflows/build.yml)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue)](package.blood)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 A small system monitor written in [Blood](https://github.com/anomalyco/blood), for Linux and macOS. It shows processors, memory, temperatures, network, disks, storage, containers and processes, in a browser, live in the terminal, or as plain text and JSON. It keeps a day of history, raises alerts and can send its readings to 22 other systems.
 
 <picture>
@@ -17,12 +21,18 @@ You need Blood 0.0.25, Clang 16 or newer, and LLD.
 
 ```sh
 blood pkg fetch
+blood check
+blood lint
 blood test
-blood build hemovane.main -o ./hemovane
+blood build hemovane.main --release -o ./hemovane
 ./hemovane
 ```
 
 Set `BLOOD_CPU=generic` when building for an older processor than your own.
+
+CI builds and tests Linux x86-64, Linux ARM64 and macOS ARM64. Linux x86-64 also runs the history restart test and checks the dashboard in Chromium with synthetic readings.
+
+Every successful build includes a tested archive. Pushing a `vX.Y.Z` tag publishes all three archives and `SHA256SUMS` to [Releases](https://github.com/bontempa/hemovane/releases) after the matrix passes. Compare the SHA-256 digest of your download with `SHA256SUMS`, then extract `hemovane` and `LICENSE` with `tar -xzf <archive>`.
 
 ## Use
 

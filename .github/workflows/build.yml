@@ -12,6 +12,9 @@ jobs:
           - runner: ubuntu-24.04
             target: linux-x86_64
             file: hemovane
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+            file: hemovane
           - runner: macos-15
             target: macos-arm64
             file: hemovane
@@ -29,7 +32,13 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - name: Verify and unpack Blood
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18
+      - name: Verify and unpack Blood on macOS
+        if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
@@ -51,13 +60,18 @@ jobs:
           PY
       - name: Check and build
         run: |
-          blood --version
-          # --frozen never downloads, so it cannot fill an empty cache. Fetch, then prove the lock held.
-          blood pkg fetch
+          if [[ $RUNNER_OS == Linux ]]; then
+            source .github/scripts/blood.sh
+            printf 'BLOOD_CC=%s\nBLOOD_CACHE_DIR=%s\n' "$BLOOD_CC" "$BLOOD_CACHE_DIR" >> "$GITHUB_ENV"
+            printf '/usr/lib/llvm-18/bin\n%s\n' "$sdk" >> "$GITHUB_PATH"
+          else
+            blood --version
+            blood pkg fetch
+          fi
           git diff --exit-code -- package.lock
           blood check
           blood lint
-          blood build hemovane.main -o "$PROGRAM"
+          blood build hemovane.main --release -o "$PROGRAM"
       - name: Test
         run: blood test
       - name: Run once, read JSON and query the loopback server
@@ -114,3 +128,55 @@ jobs:
           name: hemovane-${{ matrix.target }}
           path: ${{ matrix.file }}
           if-no-files-found: error
+      - name: Exercise synthetic history across process restarts
+        if: matrix.target == 'linux-x86_64'
+        run: python3 tests/history_restart.py
+      - name: Exercise dashboard in Chromium
+        if: matrix.target == 'linux-x86_64'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --no-save --ignore-scripts playwright@1.66.1
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/browser.cjs
+      - name: Package and run the extracted executable
+        run: |
+          version="ci-$GITHUB_SHA"
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            version=$GITHUB_REF_NAME
+          fi
+          archive="hemovane-$version-$TARGET.tar.gz"
+          tar -czf "$archive" "$PROGRAM" LICENSE
+          unpack=$(mktemp -d)
+          tar -xzf "$archive" -C "$unpack"
+          cmp LICENSE "$unpack/LICENSE"
+          (cd "$unpack" && ./hemovane --help)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: hemovane-*-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Validate release tag
+        shell: bash
+        run: '[[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - name: Publish tested archives and checksums
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archives=(hemovane-"$GITHUB_REF_NAME"-{linux-x86_64,linux-arm64,macos-arm64}.tar.gz)
+          sha256sum "${archives[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes "${archives[@]}" SHA256SUMS
