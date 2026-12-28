@@ -18,6 +18,8 @@ pub struct Served {
     pub rules: Rules = Rules {}
     pub started: u64 = 0
     pub page: bool = true
+    /// Assembled once by the listener; API-only callers need no page.
+    pub dashboard: str = ""
     pub mcp: bool = false
 }
 
@@ -81,7 +83,7 @@ priv fn route(s: Served, q: Request) -> Reply {
         if query.is_empty() || query == "span=hour" { return json_reply(history_json(s.history.hour, s.history, s.now, 3600, s.interval)) }
         return refuse("400 Bad Request")
     }
-    if path == "/" { return Reply { status: "200 OK", kind: "text/html; charset=utf-8", body: PAGE } }
+    if path == "/" { return Reply { status: "200 OK", kind: "text/html; charset=utf-8", body: if s.dashboard.is_empty() { web_page(PAGE) } else { s.dashboard.clone() } } }
     if path == "/status" { return api_status(s) }
     if path == "/health" || path == "/healthz" { return Reply { status: "200 OK", kind: "text/plain; charset=utf-8", body: "ok\n" } }
     if path == "/api/report" {
@@ -188,6 +190,7 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
         rules: watcher_state.rules.clone()
         started: wall_seconds()
         page: !s.no_page
+        dashboard: if s.no_page { "" } else { web_page(PAGE) }
         mcp: s.mcp
     }
     observe(mut watcher_state, mut state.report, state.now)

@@ -1,22 +1,28 @@
 namespace hemovane
 
 test "dashboard is one small self-contained document" {
-    assert PAGE.starts_with("<!doctype html>")
-    assert PAGE.ends_with("</body></html>\n")
-    assert !PAGE[1..].contains("<!doctype")
-    assert !PAGE.contains("https://")
-    assert !PAGE.contains("http://")
-    assert !PAGE.contains("src=\"//")
-    assert !PAGE.contains("href=\"//")
-    assert PAGE.len() < 120000
+    let page = web_page(PAGE)
+    assert page.contains(hemocore.ui.STYLE)
+    assert page.contains(hemocore.ui.SCRIPT)
+    assert page.contains("Hemo.nav(")
+    assert !page.contains("innerHTML")
+    assert !page.contains("fetch('/")
+    assert !page.contains("request('/")
+    assert page.starts_with("<!doctype html>")
+    assert page.ends_with("</body></html>\n")
+    assert !page[1..].contains("<!doctype")
+    assert !page.contains("https://")
+    assert !page.contains("http://")
+    assert !page.contains("src=\"//")
+    assert !page.contains("href=\"//")
+    assert page.len() < 120000
 }
 
 test "the API guide uses local navigation and text responses" {
-    assert DOC_PAGE.contains("href=\"./\"")
-    assert DOC_PAGE.contains("api/openapi.json")
-    assert DOC_PAGE.contains("output.textContent")
-    assert !DOC_PAGE.contains("innerHTML")
-    assert !PAGE.contains("innerHTML")
-    assert !PAGE.contains("fetch('/")
-    assert !PAGE.contains("request('/")
+    let page = web_page(DOC_PAGE)
+    assert page.contains(hemocore.ui.SCRIPT)
+    assert page.contains("href=\"./\"")
+    assert page.contains("api/openapi.json")
+    assert page.contains("output.textContent")
+    assert !page.contains("innerHTML")
 }

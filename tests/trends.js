@@ -1,8 +1,10 @@
 // Run `node tests/trends.js > fixture.html` and open the file offline.
 // No external HTTP, host samples, credentials, or browser dependencies.
 if (typeof window === 'undefined') {
- const page=require('node:fs').readFileSync(require('node:path').join(__dirname,'../page.blood'),'utf8');
- const html=page.slice(page.indexOf('<!doctype html>'),page.lastIndexOf('"##'));
+ const source=file=>require('node:fs').readFileSync(require('node:path').join(__dirname,'..',file),'utf8');
+ const page=source('page.blood'),ui=source('hemocore/ui.blood');
+ const part=(file,name)=>file.split('const '+name+': str = r##"')[1].split('"##')[0];
+ const html=part(page,'PAGE_HEAD')+part(ui,'STYLE')+part(ui,'SCRIPT')+part(page,'VIEW_SETTINGS')+part(page,'PAGE');
  const script=require('node:fs').readFileSync(__filename,'utf8');
  const fixture=script.slice(script.indexOf('const sample='+'{'),script.lastIndexOf('}'));
  const run=`window.addEventListener('load',async()=>{
