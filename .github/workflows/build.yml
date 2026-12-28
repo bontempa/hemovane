@@ -52,7 +52,9 @@ jobs:
       - name: Check and build
         run: |
           blood --version
-          blood pkg fetch --frozen
+          # --frozen never downloads, so it cannot fill an empty cache. Fetch, then prove the lock held.
+          blood pkg fetch
+          git diff --exit-code -- package.lock
           blood check
           blood lint
           blood build hemovane.main -o "$PROGRAM"

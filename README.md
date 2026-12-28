@@ -16,7 +16,7 @@ One executable, with no separate database or metrics service.
 You need Blood 0.0.25, Clang 16 or newer, and LLD.
 
 ```sh
-blood pkg fetch --frozen
+blood pkg fetch
 blood test
 blood build hemovane.main -o ./hemovane
 ./hemovane
