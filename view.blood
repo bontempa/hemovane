@@ -250,7 +250,7 @@ priv fn summary(mut p: Page, r: Report, ui: Screen) {
     let time = if ui.skip.contains("uptime") || is_missing(r, "uptime") { "" } else { "up ${span(r.uptime)}" }
     if !ui.skip.contains("processcount") && !is_missing(r, "processcount") { time.push("  ${r.task_count} processes") }
     line(mut p, fit_fields(time, growth(p.used, p.cols)), .Quiet)
-    if !ui.hidden.contains("a") && (!r.cores.is_empty() || r.cpu > 0 || r.kernel.parts.switches > 0) {
+    if !ui.hidden.contains("a") && !unavailable(r.missing, "cpu.total") {
         let cpu = r.kernel.parts
         let note = if r.cores.is_empty() { "" } else { "${r.cores.len()} cores" }
         if cpu.user + cpu.system + cpu.iowait + cpu.switches > 0 {
@@ -274,7 +274,8 @@ priv fn summary(mut p: Page, r: Report, ui: Screen) {
     let m = r.memory
     if m.total > 0 && !ui.hidden.contains("b") {
         let used = growth(m.available, m.total)
-        gauge(mut p, "mem", share(used, m.total), "${size(used)} / ${size(m.total)}  available ${size(m.available)}")
+        if unavailable(r.missing, "mem.percent") { line(mut p, "mem ${size(m.total)} total · usage unavailable", .Quiet) }
+        else { gauge(mut p, "mem", share(used, m.total), "${size(used)} / ${size(m.total)}  available ${size(m.available)}") }
     }
     if m.swap_total > 0 && !ui.hidden.contains("c") {
         let used = growth(m.swap_free, m.swap_total)

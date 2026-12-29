@@ -79,7 +79,7 @@ priv fn route(s: Served, q: Request) -> Reply {
     if q.method == "POST" && path != s.policy.mcp_path { return refuse("405 Method Not Allowed") }
     if path == "/metrics" { return Reply { status: "200 OK", kind: metrics.CONTENT_TYPE_PROMETHEUS, body: metrics(s.report) ?? return refuse("500 Internal Server Error") } }
     if path == "/api/history" {
-        if query == "span=day" { return json_reply(history_json(s.history.day, s.history, s.now, 86400, 60)) }
+        if query == "span=day" { return json_reply(history_json(s.history.day, s.history, s.now, 86400, std.num.max(60, s.interval))) }
         if query.is_empty() || query == "span=hour" { return json_reply(history_json(s.history.hour, s.history, s.now, 3600, s.interval)) }
         return refuse("400 Bad Request")
     }

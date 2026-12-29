@@ -34,7 +34,7 @@ Set `BLOOD_CPU=generic` when building for an older processor than your own.
 
 CI builds and tests Linux x86-64, Linux ARM64 and macOS ARM64. Linux x86-64 also runs the history restart test and checks the dashboard in Chromium with synthetic readings.
 
-Every successful build includes a tested archive. Pushing a `vX.Y.Z` tag publishes all three archives and `SHA256SUMS` to [Releases](https://github.com/bontempa/hemovane/releases) after the matrix passes. Compare the SHA-256 digest of your download with `SHA256SUMS`, then extract `hemovane` and `LICENSE` with `tar -xzf <archive>`.
+Every successful build includes a tested archive. Pushing a `vX.Y.Z` tag publishes all three archives and `SHA256SUMS` to [Releases](https://github.com/bontempa/hemovane/releases) after the matrix passes. Compare the SHA-256 digest of your download with `SHA256SUMS`, then extract `hemovane`, `LICENSE` and `hemovane.example.conf` with `tar -xzf <archive>`.
 
 ## Run with Docker
 

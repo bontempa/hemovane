@@ -351,7 +351,7 @@ td:has(.pick){padding-block:0}
 <div id="view" class="stack"></div>
 <footer class="between"><span id="version" translate="no">hemovane</span><a id="docs" href="docs" hidden>API guide</a><button class="bare" id="help">Keyboard shortcuts  ?</button></footer>
 </main>
-<dialog class="hc-dialog" id="panel" aria-labelledby="selected"><div class="between"><h2 id="selected"></h2><button id="close"></button></div><div id="detail"></div><p id="message" class="sub" role="status"></p><div id="extra"></div></dialog>
+<dialog class="hc-dialog" id="panel" aria-labelledby="selected"><div class="between"><h2 id="selected" tabindex="-1"></h2><button id="close"></button></div><div id="detail"></div><p id="message" class="sub" role="status"></p><div id="extra"></div></dialog>
 <template id="art"><svg class="sky" viewBox="0 0 170 172" fill="none" aria-hidden="true">
 <defs><radialGradient id="halo"><stop stop-color="currentColor" stop-opacity=".22"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></radialGradient></defs>
 <circle cx="85" cy="85" r="81" fill="url(#halo)"/>
@@ -506,21 +506,24 @@ function plot(p,name,mini=false){
  outer.chart={graph,cursor,tip,empty,paths:graph.querySelectorAll('path'),ticks:mini?null:box(p,'ticks','between ticks')};
  plots.set(name,outer.chart);
 }
+// Day points are rounded down to whole minutes. Allow the next bucket after
+// a fractional-minute sample interval without joining across a missed beat.
+function gapLimit(){return Math.max(1.6*step,span==='day'?Math.ceil(step/60)*60:0)}
 // Keep the highs and lows of each narrow group, but never merge across a gap.
 // Cursor lookup still uses every point, including points between those extrema.
 function trace(rows,key,buckets){
- const stride=Math.ceil(rows.length/buckets),out=[];
+ const stride=Math.ceil(rows.length/buckets),out=[],gap=gapLimit();
  if(stride<3)return null;
  for(let i=0;i<rows.length;){
   if(!known(rows[i][key])){out.push(-1);i++;continue}
   let start=i,lo=i,hi=i;
-  while(i+1<rows.length&&i-start+1<stride&&known(rows[i+1][key])&&rows[i+1].at-rows[i].at<=1.6*step){
+  while(i+1<rows.length&&i-start+1<stride&&known(rows[i+1][key])&&rows[i+1].at-rows[i].at<=gap){
    i++;if(rows[i][key]<rows[lo][key])lo=i;if(rows[i][key]>rows[hi][key])hi=i;
   }
   if(start===0||out.at(-1)===-1)out.push(start);
   if(out.at(-1)!==Math.min(lo,hi))out.push(Math.min(lo,hi));
   if(lo!==hi)out.push(Math.max(lo,hi));
-  if(i+1===rows.length||rows[i+1].at-rows[i].at>1.6*step||!known(rows[i+1][key])){
+  if(i+1===rows.length||rows[i+1].at-rows[i].at>gap||!known(rows[i+1][key])){
    if(out.at(-1)!==i)out.push(i);out.push(-1);
   }
   i++;
@@ -529,7 +532,7 @@ function trace(rows,key,buckets){
 }
 function draw(){
  if(!plots.size)return;
- const rows=historyRows,last=rows.at(-1);
+ const rows=historyRows,last=rows.at(-1),gap=gapLimit();
  const xs=rows.map(r=>Math.round(10000*position(r.at))/10);
  for(const [name,{graph,paths,ticks,empty}] of plots){
   const [,fmt,a,b]=series[name];let max=fmt===pct?100:1,min=0,any=false;
@@ -548,7 +551,7 @@ function draw(){
    const visible=trace(rows,key,ticks?260:110);
    for(let n=0;n<(visible?visible.length:rows.length);n++){
     const i=visible?visible[n]:n,r=rows[i];if(!r||!known(r[key])){finish();continue}
-    if(!visible&&r.at-prev>1.6*step)finish();
+    if(!visible&&r.at-prev>gap)finish();
     end=xs[i];if(prev==null)start=end;
     const cmd=(prev==null?'M':'L')+end+' '+(2+Math.round(960*(max-r[key])/(max-min))/10)+(prev==null?'h0':'');
     line+=cmd;if(!j)fill+=cmd;prev=r.at;
@@ -824,9 +827,12 @@ function checkDrawer(r){
  text($('message'),'This process is no longer in the list. Showing its last readings.');
 }
 function panel(name){
- inspected=null;detailRequest?.abort();text($('selected'),name);text($('message'),'');
+ const dialog=$('panel');
+ inspected=null;detailRequest?.abort();detailRequest=null;text($('selected'),name);text($('message'),'');
  for(const id of ['detail','extra']){$(id).replaceChildren();$(id).slots=null}
- $('panel').showModal();$('panel').scrollTop=0;
+ // A drill-down replaces the focused PID button without reopening the dialog.
+ if(dialog.open)$('selected').focus({preventScroll:true});else dialog.showModal();
+ dialog.scrollTop=0;
 }
 $('close').onclick=()=>$('panel').close();$('panel').onclose=()=>detailRequest?.abort();
 $('help').onclick=()=>{panel('Keyboard shortcuts');pairs($('detail'),[['/ or Ctrl+K','Search processes or containers'],['?','Show shortcuts'],['Left / right','Move the chart cursor'],['Home / End','First / last reading'],['Enter','Open selected item'],['Escape','Close panel or menu']])};
@@ -1052,27 +1058,32 @@ document.addEventListener('keydown',e=>{
  if(e.key==='?'){e.preventDefault();$('help').click()}
 });
 let paused=false,timer,controller,lastGood='',auth=false;
+let historyTimer,historyController,historyDelay=5000;
 async function request(path,signal){
  const response=await fetch(path,{signal,cache:'no-store'});
  if(!response.ok)throw response.status;
  return response.json();
 }
+const polling=()=>!document.hidden&&!paused&&!auth;
+function stopHistory(){
+ clearTimeout(historyTimer);historyTimer=null;
+ historyController?.abort();historyController=null;
+}
 function restart(){
- clearTimeout(timer);controller?.abort();
- if(!document.hidden&&!paused&&!auth)tick();
+ clearTimeout(timer);controller?.abort();controller=null;stopHistory();
+ if(polling())tick();
 }
 function scheduleWriting(){
  clearTimeout(timer);controller?.abort();controller=null;
- timer=setTimeout(tick,900);
+ if(polling())timer=setTimeout(tick,900);
 }
 function locked(code){
- clearTimeout(timer);controller?.abort();auth=true;Hemo.tool($('pause'),'refresh','Retry');Hemo.status($('state'),'offline');
+ clearTimeout(timer);controller?.abort();stopHistory();auth=true;Hemo.tool($('pause'),'refresh','Retry');Hemo.status($('state'),'offline');
  text($('error'),code===429?'Rate limited. Wait a minute, then retry.':'Sign in needed. Retry to enter your password.');
 }
 async function tick(){
  const current=controller=new AbortController(),start=Date.now();let delay=5000,timeout;
- const schedule=()=>{timer=setTimeout(tick,delay)};
- const stale=()=>current!==controller||paused||document.hidden||auth;
+ const stale=()=>current!==controller||!polling();
  try{
   timeout=setTimeout(()=>current.abort(),4500);
   const r=await request('api/report',current.signal);if(stale())return;
@@ -1084,35 +1095,48 @@ async function tick(){
   }
   delay=Math.max(1000,(r.interval_seconds||5)*1000);
   Hemo.status($('state'),'live');text($('error'),'');
-  // Only the report can change between samples while the provider is writing.
-  if(r.insight?.state==='writing'){timer=setTimeout(tick,900);return}
-  if(r.features?.history===false||historyFrozen())return schedule();
+  historyDelay=delay;
+  if(r.features?.history===false)stopHistory();
+  else if(historyTimer==null&&!historyController)tickHistory();
+  if(r.insight?.state==='writing')delay=900;
  }catch(e){
   if(stale())return;
   if(e===401||e===429){locked(e);return}
   Hemo.status($('state'),'offline');
   text($('error'),(current.signal.aborted?'Request timed out.':'Could not read the report.')+(lastGood?' Last update: '+lastGood+'.':''));
-  timer=setTimeout(tick,delay);return;
  }finally{clearTimeout(timeout)}
+ if(!stale())timer=setTimeout(tick,Math.max(250,delay-(Date.now()-start)));
+}
+async function tickHistory(){
+ historyTimer=null;
+ if(!polling())return;
+ const current=historyController=new AbortController(),start=Date.now();
+ const stale=()=>current!==historyController||!polling();
+ const timeout=setTimeout(()=>current.abort(),4500);
  try{
-  timeout=setTimeout(()=>current.abort(),4500);
-  const h=await request('api/history?span='+(span==='day'?'day':'hour'),current.signal);if(stale())return;
+  if(historyFrozen())return;
+  const h=await request('api/history?span='+(span==='day'?'day':'hour'),current.signal);if(stale()||historyFrozen())return;
   // A new server may not have completed its first longer history bucket yet.
-  if(historyFrozen())return schedule();historyData(h);if(!historyRows.length&&span==='day'){
-   const recent=await request('api/history?span=hour',current.signal);if(stale())return;
-   if(historyFrozen())return schedule();
+  if(!h.points?.length&&span==='day'){
+   const recent=await request('api/history?span=hour',current.signal);if(stale()||historyFrozen())return;
    if(recent.points?.length){
     $('day').setAttribute('aria-pressed','false');span='hour';$('hour').setAttribute('aria-pressed','true');
-    historyData(recent);
+    historyData(recent);return;
    }
   }
+  historyData(h);
 
  }catch(e){
   if(stale())return;
   if(e===401||e===429){locked(e);return}
   if(!historyFrozen())text($('historyError'),'Could not update history. Retrying…');
- }finally{clearTimeout(timeout)}
- timer=setTimeout(tick,Math.max(250,delay-(Date.now()-start)));
+ }finally{
+  clearTimeout(timeout);
+  if(!stale()){
+   historyController=null;
+   historyTimer=setTimeout(tickHistory,Math.max(250,historyDelay-(Date.now()-start)));
+  }
+ }
 }
 $('pause').onclick=()=>{
  paused=!auth&&!paused;auth=false;

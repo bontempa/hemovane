@@ -104,6 +104,8 @@ pub struct Settings {
 pub struct Memory {
     pub total: u64 = 0
     pub available: u64 = 0
+    /// Set by platform samplers, including for a measured zero.
+    pub available_known: bool = false
     pub swap_total: u64 = 0
     pub swap_free: u64 = 0
     pub free: u64 = 0

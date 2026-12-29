@@ -29,9 +29,9 @@ test "Darwin reader: pressure is not a percentage; GPU and battery fields stay o
 
 test "Darwin reader: long link counters, disk nanoseconds, mounts with spaces" {
     let s = empty_sample(0)
-    mac_rows(mut s, "net\ten0\t5000000000\t123\t1\t10000000000\t11\t5\ndisk\tdisk0\t300\t500\t30\t10\t41000000\t5000000\nfs\t/Volumes/My Files\tapfs\t2048\t1000\t1048\t0\t/dev/disk2\nfs\t/Volumes/Other\tapfs\t2048\t1000\t1048\t1\t/dev/disk2\n")
+    mac_rows(mut s, "net\ten0\t5000000000\t123\t1\t10000000000\t11\t5\t4\ndisk\tdisk0\t300\t500\t30\t10\t41000000\t5000000\t20\nfs\t/Volumes/My Files\tapfs\t2048\t1000\t1048\t0\t/dev/disk2\nfs\t/Volumes/Other\tapfs\t2048\t1000\t1048\t1\t/dev/disk2\n")
     assert s.network[0].speed == 10000000000 && s.network[0].input == 5000000000
-    assert s.disks[0].read_ms == 41 && s.disks[0].writes == 10
+    assert s.disks[0].read_ns == 41000000 && s.disks[0].writes == 10
     assert s.filesystems[0].path == "/Volumes/My Files" && s.filesystems[0].first
     assert !s.filesystems[1].first && s.filesystems[1].read_only
 }

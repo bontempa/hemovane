@@ -172,10 +172,11 @@ jobs:
             version=$GITHUB_REF_NAME
           fi
           archive="hemovane-$version-$TARGET.tar.gz"
-          tar -czf "$archive" "$PROGRAM" LICENSE
+          tar -czf "$archive" "$PROGRAM" LICENSE hemovane.example.conf
           unpack=$(mktemp -d)
           tar -xzf "$archive" -C "$unpack"
           cmp LICENSE "$unpack/LICENSE"
+          cmp hemovane.example.conf "$unpack/hemovane.example.conf"
           (cd "$unpack" && ./hemovane --help)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

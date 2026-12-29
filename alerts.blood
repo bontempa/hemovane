@@ -89,9 +89,9 @@ priv fn add_ratio(mut rows: Vec<Reading>, c: Rules, key: str, part: u64, total: 
 
 priv fn alert_readings(c: Rules, r: Report) -> Vec<Reading> {
     let out: Vec<Reading> = []
-    add_percent(mut out, c, "cpu", r.cpu)
-    add_percent(mut out, c, "cpu.iowait", r.kernel.parts.iowait)
-    add_percent(mut out, c, "cpu.steal", r.kernel.parts.steal)
+    if !unavailable(r.missing, "cpu.total") { add_percent(mut out, c, "cpu", r.cpu) }
+    if !unavailable(r.missing, "cpu.iowait") { add_percent(mut out, c, "cpu.iowait", r.kernel.parts.iowait) }
+    if !unavailable(r.missing, "cpu.steal") { add_percent(mut out, c, "cpu.steal", r.kernel.parts.steal) }
     let loads = words(r.load)
     if loads.len() >= 3 && r.cores.len() > 0 {
         for i in 1..3 {
@@ -103,7 +103,7 @@ priv fn alert_readings(c: Rules, r: Report) -> Vec<Reading> {
             }
         }
     }
-    add_ratio(mut out, c, "memory", growth(r.memory.available, r.memory.total), r.memory.total)
+    if !unavailable(r.missing, "mem.percent") { add_ratio(mut out, c, "memory", growth(r.memory.available, r.memory.total), r.memory.total) }
     add_ratio(mut out, c, "swap", growth(r.memory.swap_free, r.memory.swap_total), r.memory.swap_total)
     let con = r.kernel.connections
     add_ratio(mut out, c, "tracked", con.tracked, con.tracked_max)

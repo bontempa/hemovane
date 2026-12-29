@@ -211,7 +211,8 @@ priv fn cycle_sort(mut ui: Screen, reverse: bool) {
 priv fn pressure_order(r: Report) -> Order {
     let p = r.kernel.pressure
     let disk = std.num.max(p.io, r.kernel.parts.iowait)
-    let mem = std.num.max(p.memory, share(growth(r.memory.available, r.memory.total), r.memory.total))
+    let used = if unavailable(r.missing, "mem.percent") { 0 } else { share(growth(r.memory.available, r.memory.total), r.memory.total) }
+    let mem = std.num.max(p.memory, used)
     let cpu = std.num.max(p.cpu, r.cpu)
     if disk >= 600 && disk * 7 >= std.num.max(cpu, mem) * 6 { return .Io }
     if mem >= 700 && mem > cpu { return .Memory }

@@ -88,7 +88,7 @@ priv fn observe(mut w: Watcher, mut r: Report, now: u64) needs { std.sys.Fs, std
     let tick = std.sys.Clock.now()
     while w.cache.len() < w.rules.specs.len() { w.cache.push(CheckResult {}) }
     poll_checks(mut w, tick)
-    r.missing = w.missing.clone()
+    for key in w.missing { if !r.missing.contains(key) { r.missing.push(key.clone()) } }
     r.checks = check_rows(w.rules, w.cache, r.tasks)
     fill_extras(w.extras, mut r)
     fill_peers(w.peers, mut r)

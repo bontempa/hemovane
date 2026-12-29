@@ -125,8 +125,10 @@ static void network(Rows *r) {
             char *name=links[i].ifmd_name;
             if (!*name || (flags & IFF_LOOPBACK)) continue;
             struct if_data64 d=links[i].ifmd_data;
-            row(r,"net\t%s\t%llu\t%llu\t%d\t%llu\t%llu\t%llu\n",clean(name),d.ifi_ibytes,d.ifi_obytes,
-                !!(flags & IFF_UP) && !!(flags & IFF_RUNNING),d.ifi_baudrate,d.ifi_ierrors,d.ifi_oerrors);
+            unsigned index=if_nametoindex(name);
+            if (!index) continue;
+            row(r,"net\t%s\t%llu\t%llu\t%d\t%llu\t%llu\t%llu\t%u\n",clean(name),d.ifi_ibytes,d.ifi_obytes,
+                !!(flags & IFF_UP) && !!(flags & IFF_RUNNING),d.ifi_baudrate,d.ifi_ierrors,d.ifi_oerrors,index);
         }
     }
     free(links);
@@ -188,7 +190,7 @@ static void devices(Rows *r, int gpu) {
                     if (!bsd || CFGetTypeID(bsd)!=CFStringGetTypeID() || !CFStringGetCString(bsd,disk,sizeof disk,kCFStringEncodingUTF8))
                         snprintf(disk,sizeof disk,"%.90s-%llu",name,id);
                     if (bsd) CFRelease(bsd);
-                    row(r,"disk\t%s\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n",clean(disk),in,out,reads,writes,rt,wt);
+                    row(r,"disk\t%s\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%llu\n",clean(disk),in,out,reads,writes,rt,wt,id);
                 }
             }
         }

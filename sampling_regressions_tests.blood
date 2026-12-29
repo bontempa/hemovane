@@ -1,0 +1,139 @@
+namespace hemovane
+
+priv fn measured(at: u64, cpu: str, ram: str) -> Snapshot {
+    let s = empty_sample(at)
+    s.cpus = cpu_lines(cpu, true)
+    parse_stat_totals(mut s.kernel, cpu)
+    s.memory = parse_memory(ram)
+    s
+}
+
+priv fn sample_response(report: Report) -> Served {
+    Served { report: report.clone(), host: "fixture", cpu_name: "fixture", interval: 120, prefix: "", now: 360 }
+}
+
+test "failed CPU samples never become idle, but measured idle survives all projections" {
+    let before = measured(1, "cpu 5 0 0 20\ncpu0 5 0 0 20", "")
+    let zero_ticks = measured(1, "cpu 0 0 0 0", "")
+    let idle_ticks = measured(1000000001, "cpu 0 0 0 40", "")
+    let idle = compare(zero_ticks, idle_ticks, 4096, 100, .Cpu)
+    assert idle.cpu == 0 && !is_missing(idle, "cpu.total")
+    let after = measured(1000000001, "cpu 5 0 0 40\ncpu0 5 0 0 40", "")
+    let failed = measured(1000000001, "", "")
+    let bad = measured(1000000001, "cpu 5 0 broken 40\ncpu0 5 0 0 40", "")
+    let reset = measured(1000000001, "cpu 2 0 0 10", "")
+    let stopped = measured(1000000001, "cpu 5 0 0 20", "")
+    for r in [compare(before, failed, 4096, 100, .Cpu), compare(failed, after, 4096, 100, .Cpu), compare(before, bad, 4096, 100, .Cpu), compare(before, reset, 4096, 100, .Cpu), compare(before, stopped, 4096, 100, .Cpu)] {
+        let s = sample_response(r)
+        assert std.json.Cursor.new(served_report(s)).field("cpu_percent")?.kind()? == .Null
+        assert std.json.Cursor.new((reading(s, "cpu") ?? "{}")).get_field("idle")?.is_none()
+        assert std.json.Cursor.new((reading(s, "quicklook") ?? "{}")).get_field("cpu")?.is_none()
+        assert !metrics(r)?.contains("hemovane_cpu_busy_ratio")
+        let point = point_at(r, s.now)
+        assert point.values[0] < 0.0 && point.detail[0] < 0.0 && r.cores.is_empty()
+    }
+    let r = compare(before, after, 4096, 100, .Cpu)
+    let s = sample_response(r)
+    assert std.json.Cursor.new(served_report(s)).field("cpu_percent")?.as_f64()? == 0.0
+    assert std.json.Cursor.new((reading(s, "cpu") ?? "{}")).field("idle")?.as_f64()? == 100.0
+    assert std.json.Cursor.new((reading(s, "quicklook") ?? "{}")).field("cpu")?.as_f64()? == 0.0
+    assert metrics(r)?.contains("hemovane_cpu_busy_ratio 0")
+    assert point_at(r, s.now).values[0] == 0.0 && r.cores == [0u64]
+}
+
+test "absent or malformed MemAvailable is unknown, unlike measured zero" {
+    let before = empty_sample(1)
+    for tail in ["", "MemAvailable: missing kB\n"] {
+        let after = measured(1000000001, "", "MemTotal: 100 kB\nMemFree: 5 kB\n$tail")
+        let s = sample_response(compare(before, after, 4096, 100, .Cpu))
+        let mem = std.json.Cursor.new(reading(s, "mem") ?? "{}")
+        assert mem.field("total")?.as_u64()? == 102400 && mem.field("free")?.as_u64()? == 5120
+        for key in ["available", "used", "percent"] { assert mem.get_field(key)?.is_none() }
+        assert std.json.Cursor.new(served_report(s)).field("memory")?.field("available")?.kind()? == .Null
+        assert std.json.Cursor.new(reading(s, "quicklook") ?? "{}").get_field("mem")?.is_none()
+        assert !metrics(s.report)?.contains("hemovane_memory_available_bytes")
+        assert point_at(s.report, s.now).values[1] < 0.0
+    }
+    let after = measured(1000000001, "", "MemTotal: 100 kB\nMemAvailable: 0 kB\n")
+    let s = sample_response(compare(before, after, 4096, 100, .Cpu))
+    let mem = std.json.Cursor.new(reading(s, "mem") ?? "{}")
+    assert mem.field("available")?.as_u64()? == 0 && mem.field("used")?.as_u64()? == 102400
+    assert mem.field("percent")?.as_f64()? == 100.0 && point_at(s.report, s.now).values[1] == 100.0
+    assert metrics(s.report)?.contains("hemovane_memory_available_bytes 0")
+}
+
+test "watcher preserves sample-specific gaps alongside configured exclusions" {
+    let a = measured(1, "cpu 5 0 0 20", "")
+    let b = measured(1000000001, "", "MemTotal: 100 kB\n")
+    let r = compare(a, b, 4096, 100, .Cpu)
+    // No checks, hooks, exporters, peers or Insight provider are configured.
+    provide { Native, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Dns.Memory, std.os.Libc } {
+        let w = Watcher { missing: ["load"] }
+        defer stop_watcher(move w)
+        observe(mut w, mut r, 360)
+        assert r.missing.contains("load") && r.missing.contains("cpu.total") && r.missing.contains("mem.available")
+        let pt = point_at(r, 360)
+        assert pt.values[0] < 0.0 && pt.values[1] < 0.0
+    }
+}
+
+test "same-name disk and link replacements do not publish rates or history until the next matching sample" {
+    let before = empty_sample(1)
+    let changed = empty_sample(1000000001)
+    let next = empty_sample(2000000001)
+    mac_rows(mut before, "net\teth0\t10\t20\t1\t0\t0\t0\t4\ndisk\tdisk0\t10\t20\t1\t1\t900000\t900000\t12\n")
+    mac_rows(mut changed, "net\teth0\t3000\t4000\t1\t0\t0\t0\t7\ndisk\tdisk0\t3000\t4000\t100\t100\t900000\t1000000\t37\n")
+    mac_rows(mut next, "net\teth0\t3008\t4009\t1\t0\t0\t0\t7\ndisk\tdisk0\t3100\t4100\t101\t101\t1100000\t1600000\t37\n")
+    let first = compare(before, changed, 4096, 100, .Cpu)
+    let second = compare(changed, next, 4096, 100, .Cpu)
+    let gap = point_at(first, 1)
+    assert first.network.is_empty() && first.disks.is_empty()
+    assert gap.values[4] < 0.0 && gap.values[6] < 0.0 && gap.items.is_empty()
+    assert second.network[0].input == 8 && second.network[0].output == 9
+    assert second.disks[0].input == 100 && second.disks[0].read_wait == 200 && second.disks[0].write_wait == 600
+    let valid = point_at(second, 2)
+    assert valid.values[4] == 8.0 && valid.values[6] == 100.0
+}
+
+test "Linux sampler uses link and disk instance identifiers, not recycled names and major:minor" {
+    provide { std.sys.MemFs() } {
+        for path in ["/proc", "/proc/net", "/sys", "/sys/block", "/sys/block/sda", "/sys/class", "/sys/class/net", "/sys/class/net/eth0"] {
+            std.sys.Fs.create_dir(path)?
+        }
+        std.sys.write_text("/sys/class/net/eth0/ifindex", "4\n")?
+        std.sys.write_text("/sys/block/sda/dev", "8:0\n")?
+        std.sys.write_text("/sys/block/sda/diskseq", "10\n")?
+        std.sys.write_text("/proc/net/dev", "eth0: 10 0 0 0 0 0 0 0 20 0 0\n")?
+        std.sys.write_text("/proc/diskstats", "8 0 sda 1 0 1 1 1 0 1 1\n")?
+        let links = read_network()
+        let disks = read_disks()
+        assert !links[0].identity.is_empty() && !disks[0].identity.is_empty()
+        std.sys.write_text("/sys/class/net/eth0/ifindex", "7\n")?
+        std.sys.write_text("/sys/block/sda/diskseq", "14\n")?
+        std.sys.write_text("/proc/net/dev", "eth0: 1000 0 0 0 0 0 0 0 2000 0 0\n")?
+        std.sys.write_text("/proc/diskstats", "8 0 sda 40 0 50 50 40 0 50 50\n")?
+        let new_links = read_network()
+        let new_disks = read_disks()
+        assert flows(links, new_links, 1000000000).is_empty() && flows(disks, new_disks, 1000000000).is_empty()
+        std.sys.write_text("/proc/net/dev", "eth0: 1005 0 0 0 0 0 0 0 2006 0 0\n")?
+        std.sys.write_text("/proc/diskstats", "8 0 sda 41 0 53 51 41 0 54 51\n")?
+        assert flows(new_links, read_network(), 1000000000)[0].input == 5
+        assert flows(new_disks, read_disks(), 1000000000)[0].input == 1536
+        std.sys.write_text("/sys/block/sda/dev", "8:16\n")?
+        assert read_disks()[0].identity.is_empty()
+    }
+}
+
+test "a day history response reports effective cadence without moving minute buckets" {
+    let s = sample_response(wire_fixture())
+    remember(mut s.history, point_at(s.report, 125))
+    remember(mut s.history, point_at(s.report, 245))
+    let day = std.json.Cursor.new(route(s, new_request("GET", "/api/history?span=day", "", "")).body)
+    assert day.field("step_seconds")?.as_u64()? == 120
+    assert day.field("points")?.index(0)?.field("at")?.as_u64()? == 120
+    assert day.field("points")?.index(1)?.field("at")?.as_u64()? == 240
+    s.interval = 5
+    let fast = std.json.Cursor.new(route(s, new_request("GET", "/api/history?span=day", "", "")).body)
+    let hour = std.json.Cursor.new(route(s, new_request("GET", "/api/history?span=hour", "", "")).body)
+    assert fast.field("step_seconds")?.as_u64()? == 60 && hour.field("step_seconds")?.as_u64()? == 5
+}

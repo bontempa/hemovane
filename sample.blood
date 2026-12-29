@@ -53,6 +53,33 @@ priv fn disk_names() -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+priv fn sysfs_identity(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return ""
+    let .Some(id) = st.file_id() else { return "" }
+    "${id.dev}:${id.low}"
+}
+
+priv fn disk_identity(name: str) -> str needs { std.sys.Fs } {
+    let path = "/sys/block/$name"
+    let dev = slurp("$path/dev").trim()
+    let inode = sysfs_identity(path)
+    let seq = slurp("$path/diskseq").trim()
+    if dev.is_empty() || inode.is_empty() { "" } else { "$dev/$inode/$seq" }
+}
+
+priv fn read_disks() -> Vec<Counter> needs { std.sys.Fs } {
+    let names = disk_names()
+    let before: Map<str, str> = Map.new()
+    for name in names { before.insert(name.clone(), disk_identity(name)) }
+    let rows = parse_disk_io(slurp("/proc/diskstats"), names)
+    for row in mut rows {
+        let id = disk_identity(row.name)
+        // Match major:minor and reject replacements during the counter read.
+        row.identity = if id.starts_with("${row.identity}/") && id == (before.lookup(row.name) ?? "") { id } else { "" }
+    }
+    rows
+}
+
 /// Labelled hardware monitors, or the kernel's thermal zones on machines without any.
 priv fn read_sensors(mut fans: Vec<Fan>) -> Vec<Sensor> needs { std.sys.Fs } {
     let out: Vec<Sensor> = []
@@ -159,7 +186,7 @@ priv fn linux_sample(mut s: Snapshot, skip: Vec<str>) needs { std.sys.Fs, std.sy
     }
     if !skip.contains("uptime") { s.uptime = parse_uptime(slurp("/proc/uptime")) }
     if !skip.contains("network") { s.network = read_network() }
-    if !skip.contains("diskio") { s.disks = parse_disk_io(slurp("/proc/diskstats"), disk_names()) }
+    if !skip.contains("diskio") { s.disks = read_disks() }
     if !skip.contains("fs") { s.filesystems = read_filesystems() }
     if !skip.contains("processlist") { s.processes = read_processes() }
     s.kernel = read_kernel(stat, Native.page_size(), skip)

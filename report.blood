@@ -21,9 +21,14 @@ priv fn cpu_share(before: CpuTimes, after: CpuTimes) -> u64 {
     share(growth(before.busy, after.busy), growth(before.total, after.total))
 }
 
-priv fn wait_us(ms: u64, ops: u64) -> u64 {
+priv fn cpu_rate_valid(before: CpuTimes, after: CpuTimes) -> bool {
+    after.total > before.total && after.busy >= before.busy &&
+        after.busy - before.busy <= after.total - before.total
+}
+
+priv fn wait_us(ns: u64, ops: u64) -> u64 {
     if ops == 0 { return 0 }
-    (ms.to_f64() * 1000.0 / ops.to_f64()).round().to_u64()
+    (ns.to_f64() / 1000.0 / ops.to_f64()).round().to_u64()
 }
 
 /// Rates for devices present in both readings.
@@ -31,7 +36,7 @@ priv fn flows(before: Vec<Counter>, after: Vec<Counter>, elapsed_ns: u64) -> Vec
     let out: Vec<Flow> = []
     for a in after {
         for b in before {
-            if a.name == b.name {
+            if a.name == b.name && !a.identity.is_empty() && a.identity == b.identity {
                 let reads = growth(b.reads, a.reads)
                 let writes = growth(b.writes, a.writes)
                 out.push(Flow {
@@ -43,8 +48,8 @@ priv fn flows(before: Vec<Counter>, after: Vec<Counter>, elapsed_ns: u64) -> Vec
                     errors_out: per_second(growth(b.errors_out, a.errors_out), elapsed_ns)
                     reads: per_second(reads, elapsed_ns)
                     writes: per_second(writes, elapsed_ns)
-                    read_wait: wait_us(growth(b.read_ms, a.read_ms), reads)
-                    write_wait: wait_us(growth(b.write_ms, a.write_ms), writes)
+                    read_wait: wait_us(growth(b.read_ns, a.read_ns), reads)
+                    write_wait: wait_us(growth(b.write_ns, a.write_ns), writes)
                     name: a.name.clone()
                     input: per_second(growth(b.input, a.input), elapsed_ns)
                     output: per_second(growth(b.output, a.output), elapsed_ns)
@@ -60,7 +65,27 @@ priv fn compare(before: Snapshot, after: Snapshot, page: u64, hz: u64, order: Or
     let elapsed = growth(before.at_ns, after.at_ns)
     let cores: Vec<u64> = []
     let n = std.num.min(before.cpus.len(), after.cpus.len())
-    for i in 1..n { cores.push(cpu_share(before.cpus[i], after.cpus[i])) }
+    let cpu_known = elapsed > 0 && n > 0 && cpu_rate_valid(before.cpus[0], after.cpus[0])
+    let core_rates_known = cpu_known && before.cpus.len() == after.cpus.len()
+    if core_rates_known {
+        for i in 1..n {
+            if !cpu_rate_valid(before.cpus[i], after.cpus[i]) { core_rates_known = false; break }
+            cores.push(cpu_share(before.cpus[i], after.cpus[i]))
+        }
+    }
+    let missing: Vec<str> = []
+    if !cpu_known {
+        for key in words("cpu.total cpu.idle cpu.user cpu.system cpu.nice cpu.iowait cpu.irq cpu.steal cpu.guest quicklook.cpu") {
+            missing.push(key.clone())
+        }
+    }
+    if !core_rates_known {
+        for key in words("percpu core cpu.cpucore load.cpucore quicklook.cpu_log_core") { missing.push(key.clone()) }
+    }
+    if !after.memory.available_known { missing.push("mem.available") }
+    if !after.memory.available_known || after.memory.total == 0 {
+        for key in ["mem.used", "mem.percent", "quicklook.mem"] { missing.push(key.clone()) }
+    }
     let rows = tasks(before.processes, after.processes, elapsed, page, hz)
     sort_tasks(mut rows, order)
     let was: Vec<Container> = match before.containers {
@@ -72,8 +97,9 @@ priv fn compare(before: Snapshot, after: Snapshot, page: u64, hz: u64, order: Or
         .None => .None
     }
     Report {
-        cpu: if n > 0 { cpu_share(before.cpus[0], after.cpus[0]) } else { 0 }
-        cores: cores
+        cpu: if cpu_known { cpu_share(before.cpus[0], after.cpus[0]) } else { 0 }
+        cores: if core_rates_known { move cores } else { [] }
+        missing: move missing
         memory: after.memory
         load: after.load.clone()
         uptime: after.uptime

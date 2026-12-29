@@ -19,10 +19,22 @@ priv fn read_number(path: str) -> Option<u64> needs { std.sys.Fs } {
     .Some(n)
 }
 
+priv fn link_identity(base: str) -> str needs { std.sys.Fs } {
+    let index = read_number("$base/ifindex") ?? 0
+    let inode = sysfs_identity(base)
+    if index > 0 && !inode.is_empty() { "$index/$inode" } else { "" }
+}
+
 priv fn read_network() -> Vec<Counter> needs { std.sys.Fs } {
+    let before: Map<str, str> = Map.new()
+    for name in names_in("/sys/class/net") {
+        if name != "lo" { before.insert(name.clone(), link_identity("/sys/class/net/$name")) }
+    }
     let rows = parse_network(slurp("/proc/net/dev"))
     for row in mut rows {
         let base = "/sys/class/net/${row.name}"
+        let id = link_identity(base)
+        if id == (before.lookup(row.name) ?? "") { row.identity = id }
         let state = slurp("$base/operstate").trim()
         row.up = state == "up" || (state == "unknown" && slurp("$base/carrier").trim() == "1")
         let speed = read_number("$base/speed") ?? 0

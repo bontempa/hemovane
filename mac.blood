@@ -43,11 +43,12 @@ priv fn mac_rows(mut s: Snapshot, text: str) {
         if f.len() < 2 { continue }
         let key = f[0]
         if (key == "core" || key == "total") && f.len() == 5 {
-            let user = number_at(f, 1)
-            let system = number_at(f, 2)
-            let nice = number_at(f, 3)
+            let user = std.num.parse_u64(f[1]) ?? continue
+            let system = std.num.parse_u64(f[2]) ?? continue
+            let nice = std.num.parse_u64(f[3]) ?? continue
+            let idle = std.num.parse_u64(f[4]) ?? continue
             let busy = user + system + nice
-            let total = busy + number_at(f, 4)
+            let total = busy + idle
             s.kernel.parts.user += user
             s.kernel.parts.system += system
             s.kernel.parts.nice += nice
@@ -65,6 +66,7 @@ priv fn mac_rows(mut s: Snapshot, text: str) {
             s.kernel.conditions.compressed = .Some(compressed)
             s.memory.total = number_at(f, 1)
             s.memory.available = growth(app + wired + compressed, s.memory.total)
+            s.memory.available_known = true
             s.memory.free = number_at(f, 5)
             s.memory.cached = number_at(f, 6)
             s.memory.active = number_at(f, 7)
@@ -75,12 +77,12 @@ priv fn mac_rows(mut s: Snapshot, text: str) {
         } else if key == "paging" {
             s.kernel.swap_in = .Some(number_at(f, 1))
             s.kernel.swap_out = .Some(number_at(f, 2))
-        } else if key == "net" && f.len() == 8 {
+        } else if key == "net" && f.len() == 9 {
             s.network.push(Counter { name: f[1].clone(), input: number_at(f, 2), output: number_at(f, 3),
-                up: f[4] == "1", speed: number_at(f, 5), errors_in: number_at(f, 6), errors_out: number_at(f, 7) })
-        } else if key == "disk" && f.len() == 8 {
+                up: f[4] == "1", speed: number_at(f, 5), errors_in: number_at(f, 6), errors_out: number_at(f, 7), identity: f[8].clone() })
+        } else if key == "disk" && f.len() == 9 {
             s.disks.push(Counter { name: f[1].clone(), input: number_at(f, 2), output: number_at(f, 3),
-                reads: number_at(f, 4), writes: number_at(f, 5), read_ms: number_at(f, 6) / 1000000, write_ms: number_at(f, 7) / 1000000 })
+                reads: number_at(f, 4), writes: number_at(f, 5), read_ns: number_at(f, 6), write_ns: number_at(f, 7), identity: f[8].clone() })
         } else if key == "fs" && f.len() == 8 {
             let first = !devices.contains(f[7])
             let _ = devices.insert(f[7].clone())

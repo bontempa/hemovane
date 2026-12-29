@@ -29,7 +29,9 @@ priv fn metrics(r: Report) -> str fails { metrics.Error } {
     if !unavailable(r.missing, "mem") {
         if r.memory.total > 0 {
             prom_gauge(out, "memory_total_bytes", "Physical memory in bytes.", r.memory.total.to_f64())?
-            prom_gauge(out, "memory_available_bytes", "Available memory in bytes.", r.memory.available.to_f64())?
+            if !is_missing(r, "mem.available") {
+                prom_gauge(out, "memory_available_bytes", "Available memory in bytes.", r.memory.available.to_f64())?
+            }
         }
     }
     if !unavailable(r.missing, "memswap") {

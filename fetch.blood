@@ -121,10 +121,10 @@ priv fn fetch_page(mut p: Page, r: Report, rules: Rules, s: Settings) needs { st
     }
     if p.vane && index == 3 { vane(mut p, index); end_line(mut p) }
     end_line(mut p)
-    if !skip.contains("cpu") { fetch_meter(mut p, rules, "cpu", "Processor", r.cpu, if r.cores.is_empty() || skip.contains("percpu") { "" } else { "${r.cores.len()} cores" }) }
+    if !skip.contains("cpu") && !unavailable(r.missing, "cpu.total") { fetch_meter(mut p, rules, "cpu", "Processor", r.cpu, if r.cores.is_empty() || skip.contains("percpu") { "" } else { "${r.cores.len()} cores" }) }
     let m = r.memory
     let used = growth(m.available, m.total)
-    if !skip.contains("mem") && m.total > 0 { fetch_meter(mut p, rules, "memory", "Memory", share(used, m.total), "${size(used)} / ${size(m.total)}") }
+    if !skip.contains("mem") && m.total > 0 && !unavailable(r.missing, "mem.percent") { fetch_meter(mut p, rules, "memory", "Memory", share(used, m.total), "${size(used)} / ${size(m.total)}") }
     if !skip.contains("fs") {
         for f in r.filesystems {
             if f.first && f.total > 0 { fetch_meter(mut p, rules, "fs.${f.path}", f.path, fullness(f), "${size(f.used)} / ${size(f.total)}  ${f.kind}") }

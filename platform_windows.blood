@@ -25,5 +25,6 @@ priv fn windows_sample(mut s: Snapshot, skip: Vec<str>) needs { std.sys.Env, Nat
     }
     s.memory.total = std.bytes.load_u64_le(bytes, 24)
     s.memory.available = std.bytes.load_u64_le(bytes, 32)
+    s.memory.available_known = s.memory.total > 0
     s.uptime = std.bytes.load_u64_le(bytes, 40)
 }

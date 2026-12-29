@@ -6,6 +6,8 @@ test "memory counters are bytes and total network errors become rates" {
     assert m.slab == 1024 && m.buffers == 6144 && m.cached == 7168
     let b = parse_network("eth0: 2 1 1 0 0 0 0 0 4 1 2 0")
     let a = parse_network("eth0: 8 3 3 0 0 0 0 0 8 3 6 0")
+    b[0].identity = "4"
+    a[0].identity = "4"
     let n = flows(b, a, 2000000000)
     assert n[0].input_total == 8 && n[0].output_total == 8
     assert n[0].errors_in == 1 && n[0].errors_out == 2
@@ -31,8 +33,8 @@ test "cpu share compares two readings" {
 }
 
 test "flows are per second and ignore resets" {
-    let b: Vec<Counter> = [Counter { name: "a", input: 100, output: 900 }]
-    let a: Vec<Counter> = [Counter { name: "a", input: 1100, output: 5 }, Counter { name: "new", input: 9, output: 9 }]
+    let b: Vec<Counter> = [Counter { name: "a", input: 100, output: 900, identity: "4" }]
+    let a: Vec<Counter> = [Counter { name: "a", input: 1100, output: 5, identity: "4" }, Counter { name: "new", input: 9, output: 9 }]
     let f = flows(b, a, 2000000000)
     assert f.len() == 1
     assert f[0].input == 500
