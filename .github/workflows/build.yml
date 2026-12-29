@@ -1,5 +1,15 @@
 name: Build and test
-on: [push, pull_request]
+on:
+  push:
+    branches-ignore:
+      - 'dependabot/**'
+    tags:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 permissions:
   contents: read
 
@@ -29,14 +39,22 @@ jobs:
       PROGRAM: ${{ matrix.file }}
       BLOOD_CPU: generic
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Linux build tools
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18
+          missing=()
+          for package in clang-18 lld-18; do
+            if [[ $(dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status}' "$package" 2>/dev/null) != 'ok installed' ]]; then
+              missing+=("$package")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
       - name: Verify and unpack Blood on macOS
         if: runner.os == 'macOS'
         run: |
@@ -58,7 +76,15 @@ jobs:
           with open(os.environ['GITHUB_PATH'], 'a') as path:
               print(compiler.resolve().parent, file=path)
           PY
+      - name: Cache Blood SDK download
+        if: runner.os == 'Linux' && github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/blood-sdk
+          key: blood-sdk-linux-${{ runner.arch }}-${{ hashFiles('.github/scripts/blood.sh') }}
       - name: Check and build
+        env:
+          BLOOD_SDK_DOWNLOAD_DIR: ${{ github.ref_type != 'tag' && format('{0}/blood-sdk', runner.temp) || '' }}
         run: |
           if [[ $RUNNER_OS == Linux ]]; then
             source .github/scripts/blood.sh
@@ -122,7 +148,7 @@ jobs:
                   except subprocess.TimeoutExpired:
                       server.kill()
           PY
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: hemovane-${{ matrix.target }}
@@ -154,13 +180,18 @@ jobs:
           name: package-${{ matrix.target }}
           path: hemovane-*-${{ matrix.target }}.tar.gz
           if-no-files-found: error
+          compression-level: 0
 
   publish:
     needs: build
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - name: Validate release tag
         shell: bash
@@ -170,6 +201,13 @@ jobs:
           pattern: package-*
           merge-multiple: true
           path: dist
+      - name: Attest tested release archives
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/hemovane-${{ github.ref_name }}-linux-x86_64.tar.gz
+            dist/hemovane-${{ github.ref_name }}-linux-arm64.tar.gz
+            dist/hemovane-${{ github.ref_name }}-macos-arm64.tar.gz
       - name: Publish tested archives and checksums
         working-directory: dist
         shell: bash
