@@ -265,10 +265,19 @@ function nav(mount, items) {
   menu.hidden = true;
   menu.id = (mount.id || 'hc') + '-more';
   more.setAttribute('aria-controls', menu.id);
+  const inMore = node => more.contains(node) || menu.contains(node);
+  const options = () => [...menu.children].filter(a => !a.hidden);
   function close(focus) {
+    if (menu.hidden) return;
     menu.hidden = true;
     more.setAttribute('aria-expanded', 'false');
     if (focus) more.focus();
+  }
+  function open(last = false) {
+    menu.hidden = false;
+    more.setAttribute('aria-expanded', 'true');
+    const choices = options();
+    (last ? choices.at(-1) : choices[0])?.focus();
   }
   function link(item) {
     const a = el('a');
@@ -283,19 +292,31 @@ function nav(mount, items) {
     node.className = +value > 0 && tone ? 'hc-alert hc-' + tone : '';
   }
   function layout() {
+    const focused = document.activeElement;
     const shown = items.filter(x => !hidden.has(x.id)), bar = shown.filter(x => !x.more);
     const fits = shown.length <= 5 && bar.length === shown.length;
-    bar.forEach((x, i) => {
-      const [top, low] = links.get(x.id), over = !fits && i >= 4;
-      top.classList.toggle('hc-wide', over);
-      low.classList.add('hc-phone');
-      low.hidden = !over;
-    });
-    more.classList.toggle('hc-phone', !shown.some(x => x.more));
-    more.hidden = fits;
-    if (fits) close();
     // More stands for the views it hides at this width: their alerts, and the open one.
     const within = shown.filter(x => x.more || phone.matches && !fits && bar.indexOf(x) >= 4);
+    let replacement, overflowedFocus = false;
+    for (const x of items) {
+      const nodes = links.get(x.id), overflow = within.includes(x);
+      const low = nodes.at(-1), top = x.more ? null : nodes[0];
+      low.hidden = !overflow;
+      if (top) {
+        top.hidden = hidden.has(x.id);
+        top.classList.toggle('hc-wide', overflow);
+        if (focused === top) overflowedFocus = overflow;
+        if (focused === low && !overflow && !top.hidden) replacement = top;
+      }
+    }
+    more.hidden = within.length === 0;
+    if (more.hidden) close();
+    if (mount.contains(focused) && (focused.hidden || overflowedFocus)) {
+      // A resize or show() can remove the focused control. Prefer the same
+      // destination, then More, then the active or first remaining bar link.
+      (replacement || (!more.hidden ? more : mount.querySelector(':scope > a[aria-current]:not([hidden])') ||
+        mount.querySelector(':scope > a:not([hidden])')))?.focus();
+    }
     const inside = within.filter(x => alerts.has(x.id)).map(x => alerts.get(x.id));
     mark(more.lastChild, inside.reduce((n, x) => n + x.value, 0) || '', inside.some(x => x.tone === 'bad') ? 'bad' : inside[0]?.tone);
     if (within.some(x => x.id === current)) more.setAttribute('aria-current', 'true');
@@ -308,21 +329,47 @@ function nav(mount, items) {
       else a.removeAttribute('aria-current');
     }
     layout();
-    close();
+    close(menu.contains(document.activeElement));
   }
   for (const item of items) {
     if (!item.more) mount.append(link(item));
     menu.append(link(item));
   }
   mount.append(more, menu);
-  more.onclick = () => {
-    if (!menu.hidden) return close();
-    menu.hidden = false;
-    more.setAttribute('aria-expanded', 'true');
-    [...menu.children].find(a => a.checkVisibility())?.focus();
-  };
-  document.addEventListener('click', e => { if (!menu.hidden && !more.contains(e.target)) close(); });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !menu.hidden) close(true); });
+  more.onclick = () => { if (menu.hidden) open(); else close(false); };
+  menu.addEventListener('click', e => {
+    if (!e.defaultPrevented && e.target.closest('a') && !(e.ctrlKey || e.metaKey || e.shiftKey || e.altKey)) {
+      close(e.detail === 0 && menu.contains(document.activeElement));
+    }
+  });
+  mount.addEventListener('focusout', e => {
+    if (inMore(e.target) && !inMore(e.relatedTarget)) close(false);
+  });
+  document.addEventListener('click', e => { if (!inMore(e.target)) close(false); });
+  mount.addEventListener('keydown', e => {
+    if (e.defaultPrevented || !inMore(e.target)) return;
+    if (e.key === 'Escape' && !menu.hidden) {
+      e.preventDefault();
+      e.stopPropagation();
+      close(true);
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    if (e.target === more && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      open(e.key === 'ArrowUp');
+    } else if (!menu.hidden && menu.contains(e.target)) {
+      const choices = options(), index = choices.indexOf(e.target), count = choices.length;
+      let next;
+      if (e.key === 'ArrowDown') next = (index + 1) % count;
+      else if (e.key === 'ArrowUp') next = (index + count - 1) % count;
+      else if (e.key === 'Home') next = 0;
+      else if (e.key === 'End') next = count - 1;
+      else return;
+      e.preventDefault();
+      choices[next]?.focus();
+    }
+  });
   phone.addEventListener('change', layout);
   layout();
   return {
@@ -337,7 +384,6 @@ function nav(mount, items) {
     show(id, on) {
       if (hidden.has(id) !== on) return;
       if (on) hidden.delete(id); else hidden.add(id);
-      for (const a of links.get(id)) a.hidden = !on;
       layout();
     }
   };
@@ -388,13 +434,20 @@ function confirm({ title, note, items = [], accept = 'Continue', danger }) {
 // "/" and Ctrl/Cmd+K reach the page's search box.
 function searchKey(find) {
   document.addEventListener('keydown', e => {
-    const slash = e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.closest?.('input,select,textarea,[contenteditable]');
+    if (e.defaultPrevented || e.isComposing) return;
+    const slash = e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey;
     const palette = (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k';
     if (!slash && !palette) return;
     const input = typeof find === 'function' ? find() : find;
-    if (!input || document.querySelector('dialog[open]') || !input.checkVisibility()) return;
-    e.preventDefault();
+    if (!input || !input.checkVisibility({ visibilityProperty: true })) return;
+    const path = e.composedPath();
+    if ((slash || !path.includes(input)) && path.some(node =>
+      node instanceof Element && (node.isContentEditable || Element.prototype.matches.call(node, 'input,select,textarea,[role="textbox"],[role="combobox"]')))) return;
+    const dialog = path.find(node => node instanceof HTMLDialogElement && node.open);
+    if (dialog ? input.closest('dialog[open]') !== dialog : document.querySelector('dialog[open]')) return;
     input.focus();
+    if (!input.matches(':focus')) return;
+    e.preventDefault();
     input.select();
   });
 }

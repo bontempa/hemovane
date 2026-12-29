@@ -1086,7 +1086,7 @@ async function tick(){
   Hemo.status($('state'),'live');text($('error'),'');
   // Only the report can change between samples while the provider is writing.
   if(r.insight?.state==='writing'){timer=setTimeout(tick,900);return}
-  if(r.features?.history===false)return schedule();
+  if(r.features?.history===false||historyFrozen())return schedule();
  }catch(e){
   if(stale())return;
   if(e===401||e===429){locked(e);return}
@@ -1098,8 +1098,9 @@ async function tick(){
   timeout=setTimeout(()=>current.abort(),4500);
   const h=await request('api/history?span='+(span==='day'?'day':'hour'),current.signal);if(stale())return;
   // A new server may not have completed its first longer history bucket yet.
-  if(frozen())return schedule();historyData(h);if(!historyRows.length&&span==='day'){
+  if(historyFrozen())return schedule();historyData(h);if(!historyRows.length&&span==='day'){
    const recent=await request('api/history?span=hour',current.signal);if(stale())return;
+   if(historyFrozen())return schedule();
    if(recent.points?.length){
     $('day').setAttribute('aria-pressed','false');span='hour';$('hour').setAttribute('aria-pressed','true');
     historyData(recent);
@@ -1109,7 +1110,7 @@ async function tick(){
  }catch(e){
   if(stale())return;
   if(e===401||e===429){locked(e);return}
-  text($('historyError'),'Could not update history. Retrying…');
+  if(!historyFrozen())text($('historyError'),'Could not update history. Retrying…');
  }finally{clearTimeout(timeout)}
  timer=setTimeout(tick,Math.max(250,delay-(Date.now()-start)));
 }
@@ -1121,6 +1122,8 @@ $('pause').onclick=()=>{
 function frozen(){
  return $('panel').open||!$('peers').hidden||!getSelection()?.isCollapsed||document.activeElement.matches('.pick');
 }
+// Skip history work while inspecting a snapshot, but keep checking reports for process exits.
+function historyFrozen(){return frozen()||historyRows.length>0&&document.activeElement.matches('.graph, #minute')}
 Hemo.tool($('pause'),'pause','Pause');Hemo.status($('state'),'connecting');
 for(const id of ['ten','hour','day']){
  $(id).setAttribute('aria-pressed',span===id);

@@ -5,6 +5,7 @@ if (typeof window === 'undefined') {
  const page=source('page.blood'),ui=source('hemocore/ui.blood');
  const part=(file,name)=>file.split('const '+name+': str = r##"')[1].split('"##')[0];
  const html=part(page,'PAGE_HEAD')+part(ui,'STYLE')+part(ui,'SCRIPT')+part(page,'VIEW_SETTINGS')+part(page,'PAGE');
+ if(process.argv.includes('--page')){process.stdout.write(html);return}
  const script=require('node:fs').readFileSync(__filename,'utf8');
  const fixture=script.slice(script.indexOf('const sample='+'{'),script.lastIndexOf('}'));
  const run=`window.addEventListener('load',async()=>{
