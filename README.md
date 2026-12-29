@@ -10,7 +10,7 @@ Monitor processors, memory, temperatures, network, disks, storage, containers an
 
 [Hemo Suite](https://github.com/bontempa/hemo-suite) · [Hemodock](https://github.com/bontempa/hemodock) · [Hemofiles](https://github.com/bontempa/hemofiles) · [HemoGate](https://github.com/bontempa/hemogate) · [Hemoscout](https://github.com/bontempa/hemoscout) · [Hemovane](https://github.com/bontempa/hemovane)
 
-[Run hemovane](#use) · [Web page and API](#web-page-and-api)
+[Run hemovane](#use) · [Run with Docker](#run-with-docker) · [Web page and API](#web-page-and-api)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/web-light.png">
@@ -35,6 +35,33 @@ Set `BLOOD_CPU=generic` when building for an older processor than your own.
 CI builds and tests Linux x86-64, Linux ARM64 and macOS ARM64. Linux x86-64 also runs the history restart test and checks the dashboard in Chromium with synthetic readings.
 
 Every successful build includes a tested archive. Pushing a `vX.Y.Z` tag publishes all three archives and `SHA256SUMS` to [Releases](https://github.com/bontempa/hemovane/releases) after the matrix passes. Compare the SHA-256 digest of your download with `SHA256SUMS`, then extract `hemovane` and `LICENSE` with `tar -xzf <archive>`.
+
+## Run with Docker
+
+Tagged releases publish `ghcr.io/bontempa/hemovane:VERSION` for Linux `amd64` and `arm64`. CI builds each image from the same executable it tests for the native release, then starts the image and checks `/healthz` before publishing.
+
+Set `version` to a published release number without the leading `v`. Start the container and check its health from the host:
+
+```sh
+version=0.3.0
+docker run -d --name hemovane --read-only --cap-drop ALL \
+  --security-opt no-new-privileges \
+  -p 127.0.0.1:61209:61209 "ghcr.io/bontempa/hemovane:$version"
+curl -fsS http://127.0.0.1:61209/healthz
+```
+
+Open `http://127.0.0.1:61209` in your browser. The image runs as `10001:10001`, mounts no host data or Docker socket, and keeps history in memory by default. Readings reflect what the container can see. Keep the published port on loopback and keep untrusted containers off its network: the default server does not require a password.
+
+To keep graphs, mount a dedicated volume writable by `10001:10001` at `/state`. Pass the full command after the image name: `--serve --bind 0.0.0.0 --port 61209 --history-dir /state/graphs`.
+
+To build the image yourself, use a tested Linux executable for your image architecture, built on Ubuntu 24.04 as in CI. Extract its archive into a clean directory and set `context` to that directory. From the checkout matching the archive's source, record the commit and use only those files as the Docker build context:
+
+```sh
+revision=$(git rev-parse HEAD)
+printf '%s\n' "$revision" > "$context/SOURCE_REVISION"
+docker build --build-arg SOURCE_REVISION="$revision" -f Dockerfile \
+  -t hemovane:local "$context"
+```
 
 ## Use
 

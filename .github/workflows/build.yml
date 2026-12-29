@@ -22,9 +22,11 @@ jobs:
           - runner: ubuntu-24.04
             target: linux-x86_64
             file: hemovane
+            image_arch: amd64
           - runner: ubuntu-24.04-arm
             target: linux-arm64
             file: hemovane
+            image_arch: arm64
           - runner: macos-15
             target: macos-arm64
             file: hemovane
@@ -182,13 +184,53 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+      - name: Build and smoke-test container from the tested executable
+        if: runner.os == 'Linux'
+        env:
+          IMAGE_ARCH: ${{ matrix.image_arch }}
+        run: |
+          context=$(mktemp -d)
+          install -m 0755 "$PROGRAM" "$context/hemovane"
+          install -m 0644 LICENSE "$context/LICENSE"
+          printf '%s\n' "$GITHUB_SHA" > "$context/SOURCE_REVISION"
+          # Save one runnable manifest per architecture for the final index.
+          docker build --platform "linux/$IMAGE_ARCH" --provenance=false \
+            --build-arg SOURCE_REVISION="$GITHUB_SHA" -f Dockerfile -t "hemovane:ci-$IMAGE_ARCH" "$context"
+          cid=$(docker run -d --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges "hemovane:ci-$IMAGE_ARCH")
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          for attempt in {1..30}; do
+            [[ $(docker inspect --format '{{.State.Running}}' "$cid") == true ]] || break
+            if [[ $(docker exec "$cid" curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:61209/healthz) == ok ]]; then
+              [[ $(docker exec "$cid" id -u) == 10001 && $(docker exec "$cid" id -g) == 10001 ]]
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$cid"
+          exit 1
+      - name: Save tested container image
+        if: runner.os == 'Linux' && github.repository == 'bontempa/hemovane' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+        env:
+          IMAGE_ARCH: ${{ matrix.image_arch }}
+        run: docker save "hemovane:ci-$IMAGE_ARCH" | gzip -1 > "$RUNNER_TEMP/image-$IMAGE_ARCH.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux' && github.repository == 'bontempa/hemovane' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+        with:
+          name: image-${{ matrix.image_arch }}
+          path: ${{ runner.temp }}/image-${{ matrix.image_arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
+
   publish:
     needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    if: github.repository == 'bontempa/hemovane' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
+      packages: write
       id-token: write
       attestations: write
       artifact-metadata: write
@@ -208,6 +250,27 @@ jobs:
             dist/hemovane-${{ github.ref_name }}-linux-x86_64.tar.gz
             dist/hemovane-${{ github.ref_name }}-linux-arm64.tar.gz
             dist/hemovane-${{ github.ref_name }}-macos-arm64.tar.gz
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: images
+      - name: Publish tested container images
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/bontempa/hemovane:${GITHUB_REF_NAME#v}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            docker load -i "images/image-$arch.tar.gz"
+            local_image="hemovane:ci-$arch"
+            [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$local_image") == "linux/$arch" ]]
+            [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$local_image") == "$GITHUB_SHA" ]]
+            docker tag "$local_image" "$image-$arch"
+            docker push "$image-$arch"
+          done
+          docker buildx imagetools create -t "$image" "$image-amd64" "$image-arm64"
       - name: Publish tested archives and checksums
         working-directory: dist
         shell: bash
