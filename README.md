@@ -6,14 +6,16 @@
 [![Version](https://img.shields.io/badge/version-0.3.0-blue)](package.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-A small system monitor written in [Blood](https://github.com/anomalyco/blood), for Linux and macOS. It shows processors, memory, temperatures, network, disks, storage, containers and processes, in a browser, live in the terminal, or as plain text and JSON. It keeps a day of history, raises alerts and can send its readings to 22 other systems.
+Monitor processors, memory, temperatures, network, disks, storage, containers and processes on Linux and macOS. View readings in a browser, live in the terminal, or as plain text and JSON. hemovane keeps a day of history, raises alerts and can send readings to 22 other systems. One [Blood](https://github.com/anomalyco/blood) executable, with no separate database or metrics service.
+
+[Hemo Suite](https://github.com/bontempa/hemo-suite) · [Hemodock](https://github.com/bontempa/hemodock) · [Hemofiles](https://github.com/bontempa/hemofiles) · [HemoGate](https://github.com/bontempa/hemogate) · [Hemoscout](https://github.com/bontempa/hemoscout) · [Hemovane](https://github.com/bontempa/hemovane)
+
+[Run hemovane](#use) · [Web page and API](#web-page-and-api)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/web-light.png">
   <img src="docs/web-dark.png" width="820" alt="The web page with invented data: system status, processor, memory, disk and temperature with small charts, then network, storage, programs and containers">
 </picture>
-
-One executable, with no separate database or metrics service.
 
 ## Build
 
