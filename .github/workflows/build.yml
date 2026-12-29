@@ -27,7 +27,7 @@ jobs:
             target: linux-arm64
             file: hemovane
             image_arch: arm64
-          - runner: macos-15
+          - runner: macos-26
             target: macos-arm64
             file: hemovane
     runs-on: ${{ matrix.runner }}
