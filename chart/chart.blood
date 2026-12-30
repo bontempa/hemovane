@@ -1,0 +1,215 @@
+namespace hemovane_chart
+
+// The host exposes the displayed rows and consumes SVG drawing commands. No
+// memory ownership, browser state or document objects cross this interface.
+extern service ChartHost {
+    fn at(i: i32) -> f64 = "chart_at";
+    fn value(i: i32, series: i32) -> f64 = "chart_value";
+    fn command(series: i32, kind: i32, x: f64, y: f64) = "chart_command";
+    fn change(start: f64, width: f64) = "chart_change";
+}
+
+@export("chart_duration")
+pub fn chart_duration(span: i32) -> f64 { duration(span) }
+
+priv fn duration(span: i32) -> f64 {
+    if span == 0 { 600.0 } else if span == 1 { 3600.0 } else { 86400.0 }
+}
+
+priv fn floor(n: f64) -> f64 {
+    let trunc = n.to_i64().to_f64()
+    if trunc > n { trunc - 1.0 } else { trunc }
+}
+
+priv fn round(n: f64) -> f64 { floor(n + 0.5) }
+priv fn ceil(n: f64) -> f64 { -floor(-n) }
+priv fn min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+priv fn clamp(n: f64, lo: f64, hi: f64) -> f64 { max(lo, min(hi, n)) }
+priv fn minimum(span: i32, step: f64) -> f64 { min(duration(span), max(2.0, 2.0 * step)) }
+priv fn gap(span: i32, step: f64) -> f64 { max(1.6 * step, if span == 2 { ceil(step / 60.0) * 60.0 } else { 0.0 }) }
+
+@export("chart_window")
+pub fn chart_window(span: i32, step: f64, now: f64, from: f64, to: f64, adjusted: i32, action: i32, a: f64, b: f64) needs { ChartHost } {
+    let w = to - from
+    let bounds = match action {
+        0 => (from - w / 2.0, w),
+        1 => (from + w / 2.0, w),
+        2 => (from + (if adjusted != 0 { w / 4.0 } else { w / 2.0 }), w / 2.0),
+        3 => (from - w / 2.0, w * 2.0),
+        4 => (from, duration(span)),
+        _ => {
+            let target = max(minimum(span, step), std.f64.abs(b - a) * w)
+            (from + (a + b) / 2.0 * w - target / 2.0, target)
+        },
+    }
+    let full = duration(span)
+    let width = clamp(round(bounds.1), minimum(span, step), full)
+    let start = clamp(round(bounds.0), now - full, now - width)
+    ChartHost.change(start, if width == full { 0.0 } else { width })
+}
+
+@export("chart_controls")
+pub fn chart_controls(span: i32, step: f64, now: f64, from: f64, to: f64, adjusted: i32, readings: i32) -> i32 {
+    let flags = 0i32
+    if adjusted == 0 || from <= now - duration(span) { flags += 1 }
+    if adjusted == 0 || to >= now { flags += 2 }
+    if readings == 0 || to - from <= minimum(span, step) { flags += 4 }
+    if adjusted == 0 { flags += 24 }
+    flags
+}
+
+@export("chart_hit")
+pub fn chart_hit(x: f64, left: f64, width: f64) -> f64 { clamp((x - left) / width, 0.0, 1.0) }
+
+@export("chart_brush")
+pub fn chart_brush(a: f64, b: f64, pixels: f64) -> i32 {
+    if std.f64.abs(b - a) * pixels < 8.0 { 0 } else { 1 }
+}
+
+priv fn nearest(n: i32, t: f64) -> i32 needs { ChartHost } {
+    let l = 0i32
+    let r = n - 1
+    while l < r {
+        let m = l + (r - l) / 2
+        if ChartHost.at(m) < t { l = m + 1 } else { r = m }
+    }
+    if l > 0 && t - ChartHost.at(l - 1) < ChartHost.at(l) - t { l - 1 } else { l }
+}
+
+@export("chart_cursor")
+pub fn chart_cursor(n: i32, point: f64, span: i32, step: f64, mode: i32, from: f64, to: f64) -> i32 needs { ChartHost } {
+    if n <= 0 { return -1 }
+    let t = if mode == 0 { point } else { from + point * (to - from) }
+    if mode == 0 && (t < ChartHost.at(0) || t > ChartHost.at(n - 1)) { return -1 }
+    let i = nearest(n, t)
+    if mode == 1 && std.f64.abs(t - ChartHost.at(i)) > gap(span, step) / 2.0 { -1 } else { i }
+}
+
+@export("chart_index")
+pub fn chart_index(n: i32, i: i32, action: i32) -> i32 { reading_index(n, i, action) }
+
+priv fn reading_index(n: i32, i: i32, action: i32) -> i32 {
+    if n <= 0 { return -1 }
+    let target = match action { 0 => i, 1 => i - 1, 2 => i + 1, 3 => 0, 4 => n - 1, 5 => i - 10, _ => i + 10 }
+    if target < 0 { 0 } else if target >= n { n - 1 } else { target }
+}
+
+@export("chart_position")
+pub fn chart_position(t: f64, from: f64, to: f64) -> f64 { position(t, from, to) }
+
+priv fn position(t: f64, from: f64, to: f64) -> f64 { (t - from) / (to - from) }
+
+@export("chart_in_window")
+pub fn chart_in_window(t: f64, from: f64, to: f64, minute: i32) -> i32 {
+    if in_window(t, from, to, minute != 0) { 1 } else { 0 }
+}
+
+priv fn in_window(t: f64, from: f64, to: f64, minute: bool) -> bool {
+    let start = if minute { floor(from / 60.0) * 60.0 } else { from }
+    t >= start && t <= to
+}
+
+@export("chart_alert_bucket")
+pub fn chart_alert_bucket(t: f64, exact: i32) -> f64 {
+    if !(t >= 0.0 && t < 1000000000000.0) || floor(t) != t { return -1.0 }
+    let minute = floor(t / 60.0) * 60.0
+    if exact != 0 && t != minute { -1.0 } else { minute }
+}
+
+@export("chart_alert_state")
+pub fn chart_alert_state(t: f64, now: f64, enabled: i32, paused: i32, rows: i32, peaks: i32) -> i32 {
+    alert_state(t, now, enabled, paused, rows, peaks)
+}
+
+priv fn alert_state(t: f64, now: f64, enabled: i32, paused: i32, rows: i32, peaks: i32) -> i32 {
+    if enabled == 0 { return 0 }
+    if !known(now) { return if paused == 0 { 1 } else { 2 } }
+    if t <= now - duration(2) { return 3 }
+    if rows == 0 { return 4 }
+    if peaks == 0 { return 5 }
+    6
+}
+
+// NaN denotes a missing observation at the adapter boundary.
+priv fn known(n: f64) -> bool { n == n }
+
+struct Pen {
+    start: f64 = 0.0
+    end: f64 = 0.0
+    live: bool = false
+    last: i32 = -1
+}
+
+priv fn paint(mut pen: Pen, i: i32, s: i32, from: f64, to: f64, lo: f64, hi: f64) needs { ChartHost } {
+    if pen.last == i { return }
+    let x = round(10000.0 * position(ChartHost.at(i), from, to)) / 10.0
+    let y = (20.0 + round(960.0 * (hi - ChartHost.value(i, s)) / (hi - lo))) / 10.0
+    ChartHost.command(s, if pen.live { 1 } else { 0 }, x, y)
+    if !pen.live { pen.start = x }
+    pen.end = x
+    pen.live = true
+    pen.last = i
+}
+
+priv fn finish(mut pen: Pen, s: i32) needs { ChartHost } {
+    if pen.live && s == 0 { ChartHost.command(s, 2, pen.end, pen.start) }
+    pen.live = false
+    pen.last = -1
+}
+
+@export("chart_plot")
+pub fn chart_plot(n: i32, from: f64, to: f64, span: i32, step: f64, buckets: i32, count: i32, ceiling: f64) -> f64 needs { ChartHost } {
+    let lo = 0.0
+    let hi = ceiling
+    let any = false
+    for i in 0i32..n {
+        for s in 0i32..count {
+            let v = ChartHost.value(i, s)
+            if known(v) { lo = min(lo, v); hi = max(hi, v); any = true }
+        }
+    }
+    if !any { return -1.0 }
+    let limit = gap(span, step)
+    let stride = (n + buckets - 1) / buckets
+    for s in 0i32..count {
+        let pen = Pen {}
+        let i = 0i32
+        while i < n {
+            let v = ChartHost.value(i, s)
+            if !known(v) { finish(mut pen, s); i += 1; continue }
+            if stride < 3 {
+                if pen.live && ChartHost.at(i) - ChartHost.at(pen.last) > limit { finish(mut pen, s) }
+                paint(mut pen, i, s, from, to, lo, hi)
+            } else {
+                let start = i
+                let low = i
+                let high = i
+                let low_value = v
+                let high_value = v
+                while i + 1 < n && i - start + 1 < stride {
+                    let next = ChartHost.value(i + 1, s)
+                    if !known(next) || ChartHost.at(i + 1) - ChartHost.at(i) > limit { break }
+                    i += 1
+                    if next < low_value { low = i; low_value = next }
+                    if next > high_value { high = i; high_value = next }
+                }
+                if !pen.live { paint(mut pen, start, s, from, to, lo, hi) }
+                if low <= high {
+                    paint(mut pen, low, s, from, to, lo, hi)
+                    paint(mut pen, high, s, from, to, lo, hi)
+                } else {
+                    paint(mut pen, high, s, from, to, lo, hi)
+                    paint(mut pen, low, s, from, to, lo, hi)
+                }
+                if i + 1 == n || ChartHost.at(i + 1) - ChartHost.at(i) > limit || !known(ChartHost.value(i + 1, s)) {
+                    paint(mut pen, i, s, from, to, lo, hi)
+                    finish(mut pen, s)
+                }
+            }
+            i += 1
+        }
+        finish(mut pen, s)
+    }
+    hi
+}

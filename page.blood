@@ -24,12 +24,15 @@ try{
 "##
 
 priv fn web_page(content: str) -> str {
-    "$PAGE_HEAD${hemocore.ui.STYLE}${hemocore.ui.SCRIPT}$VIEW_SETTINGS$content"
+    let dashboard = content == PAGE
+    let page = if dashboard { PAGE.replace("@chart-wasm@", CHART_WASM) } else { content.clone() }
+    let shared = if dashboard { SHARED_DASHBOARD_SCRIPT } else { hemocore.ui.SCRIPT }
+    "$PAGE_HEAD${hemocore.ui.STYLE}$shared$VIEW_SETTINGS$page"
 }
 
-const PAGE: str = r##"<title>hemovane</title>
+// chart/prepare.py compacts the inline app script and emits the served PAGE.
+const DASHBOARD_SOURCE: str = r##"<title>hemovane</title>
 <style>
-/* The machine picker shares the brand slot. Keep its logo usable when space is tight. */
 .hc-brand{flex:0 1 auto;max-width:26%}
 #switch{font:inherit;letter-spacing:inherit;min-height:42px;justify-content:start}
 #switch:disabled{color:inherit;cursor:default}
@@ -113,6 +116,8 @@ td :focus-visible,th :focus-visible{outline-offset:-2px}
 .row:last-child{border:0;padding-bottom:0}
 .row:first-child{padding-top:0}
 .hc-note .sub{margin-top:4px}
+.alert-jump{display:inline-flex;align-items:center;min-height:44px}
+#alertMinuteStatus{margin:0}
 .prose{white-space:pre-wrap;max-height:24em;line-height:1.65;overflow:auto}
 .check{display:flex;align-items:center;gap:6px;min-height:var(--control)}
 .scroll{overflow-x:auto;scrollbar-width:thin;scroll-padding-top:50px}
@@ -352,6 +357,7 @@ td:has(.pick){padding-block:0}
 <div id="range" class="hc-seg hc-push" role="group" aria-label="Chart history"><button id="ten">10 min</button><button id="hour">1 hour</button><button id="day">1 day</button></div>
 <div id="actions" hidden class="actions hc-push"><label class="hc-find"><input type="search" id="filter" name="filter" aria-label="Search" autocomplete="off" spellcheck="false"><kbd>/</kbd></label><label class="check" id="groupLabel"><input type="checkbox" id="group" name="group">Group by program</label></div></div>
 <p class="hc-note hc-info" id="noHistory" hidden>History is off on this server. Only current readings are shown.</p>
+<div class="hc-note hc-info" id="alertMinute" hidden><p id="alertMinuteStatus" tabindex="-1" role="status"></p><a class="alert-jump" href="#overview">Back to live charts</a></div>
 <section class="hc-card" id="chartWindow" aria-labelledby="chartWindowTitle" hidden>
 <div class="chart-summary"><strong id="chartWindowTitle">Chart window</strong><div id="chartWindowReadout" class="sub" role="status"></div><div id="chartWindowBounds" class="sub"></div><div id="chartWindowHint" class="sub">Drag across a chart to zoom, or use the controls.</div></div>
 <div class="hc-seg chart-tools" role="group" aria-label="Chart window controls" aria-describedby="chartWindowHint">
@@ -380,6 +386,7 @@ td:has(.pick){padding-block:0}
 <path d="M85 29C79 42 69 49 69 59a16 16 0 0 0 32 0C101 49 91 40 85 29" fill="#ed405c"/><path d="M75 57q-2 7 5 11" stroke="#ffb6bf" stroke-linecap="round" stroke-width="3"/>
 </svg></template>
 <template id="canvas"><svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><path opacity=".13" fill="var(--tone)"/><g fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.65"><path vector-effect="non-scaling-stroke" stroke="var(--tone)"/><path vector-effect="non-scaling-stroke" stroke-dasharray="4 3" stroke="var(--alt)"/></g></svg></template>
+<script id="chartModule" type="application/octet-stream">@chart-wasm@</script>
 <script>
 'use strict';
 const $=id=>document.getElementById(id), known=v=>v!=null && v!=='', dash='—';
@@ -399,24 +406,25 @@ const pct=n=>known(n)?decimal.format(n)+'%':dash;
 const temp=unit('°C'), per=unit('/s');
 function size(n){
  if(!known(n))return dash;
- let i=0;while(n>=1024&&i<6){n/=1024;i++}
- return (i?decimal.format(n):num(n))+' '+['B','KiB','MiB','GiB','TiB','PiB','EiB'][i];
+ const i=M.vs_bytes_unit(n),v=n/1024**i;
+ return (i?decimal.format(v):num(v))+' '+['B','KiB','MiB','GiB','TiB','PiB','EiB'][i];
 }
 const rate=n=>known(n)?size(n)+'/s':dash;
 function age(s){
  if(!known(s))return dash;
  const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);
- return d?d+'d '+h+'h':h?h+'h '+m+'m':m?m+'m '+s%60+'s':s+'s';
+ return [()=>s+'s',()=>m+'m '+s%60+'s',()=>h+'h '+m+'m',()=>d+'d '+h+'h'][M.vs_age_unit(s)]();
 }
 const capital=v=>v?v[0].toUpperCase()+v.slice(1):dash;
 const yes=(a,b)=>v=>known(v)?v?a:b:dash;
-const states={R:'Running',S:'Sleeping',Z:'Zombie',I:'Idle',D:'Waiting',T:'Stopped',t:'Tracing',X:'Dead'};
-const stateName=s=>Object.hasOwn(states,s)?states[s]:raw(s);
-const wait=n=>known(n)?n>=1000?unit('ms')(n/1000):unit('µs')(n):dash;
-const speed=n=>!n?dash:n>=1e9?unit('Gb/s')(n/1e9):unit('Mb/s')(n/1e6);
+const states=[null,'Running','Sleeping','Zombie','Idle','Waiting','Stopped','Tracing','Dead'];
+const stateName=s=>states[M.vs_state_name(typeof s==='string'&&s.length===1?s.charCodeAt(0):0)]??raw(s);
+const wait=n=>known(n)?M.vs_wait_unit(n)?unit('ms')(n/1000):unit('µs')(n):dash;
+const speed=n=>[()=>dash,()=>unit('Mb/s')(n/1e6),()=>unit('Gb/s')(n/1e9)][M.vs_speed_unit(n)]();
 const raw=v=>known(v)?v:dash;
 const tabs=['overview','processes','containers','storage','network','hardware','alerts'];
-let tab='',span=['ten','hour','day'].includes(config.span)?config.span:'ten',report,openAlerts=[],page=0;
+const spans=['ten','hour','day'];
+let tab='',span,report,openAlerts=[],page=0,alertMinute=null;
 const filters={processes:typeof config.filter==='string'?config.filter:'',containers:typeof config.container==='string'?config.container:''};
 const sorts={processes:[config.order,config.direction],containers:[config.by,config.dir]};
 $('group').checked=config.group===true;
@@ -424,12 +432,10 @@ function save(){
  const [order,direction]=sorts.processes,[by,dir]=sorts.containers;
  try{localStorage.setItem('hemovane.view',JSON.stringify({span,tab,group:$('group').checked,filter:filters.processes,container:filters.containers,order,direction,by,dir}))}catch{}
 }
-const arr=v=>Array.isArray(v)?v.filter(x=>x!=null):[],has=v=>!!v&&Object.values(v).some(known),join=(...a)=>a.filter(x=>known(x)&&x!==dash).join(' · ');
+const arr=v=>Array.isArray(v)?v.filter(x=>x!=null):[],has=v=>!!v&&observed(Object.values(v)),join=(...a)=>a.filter(x=>known(x)&&x!==dash).join(' · ');
 const color=(n,key)=>{const v='var(--'+key+')';if(n.style.getPropertyValue('--tone')!==v)n.style.setProperty('--tone',v);return n};
-const tones=s=>/^(running|healthy|up|fine|ok|live|online|ready|sent|connected)$/i.test(s)?'green':/^(failed|error|down|critical|offline|unhealthy|failing)$/i.test(s)?'red':/^(warning|careful|waiting|degraded)$/i.test(s)?'orange':'muted';
-function alertFor(subject){
- return openAlerts.find(a=>a.subject===subject||subject==='temperature'&&a.subject?.startsWith('temperature.')||subject==='cpu'&&a.subject?.startsWith('cpu.'))?.level;
-}
+const tones=s=>['muted','green','red','orange'][model([s],[],()=>chartWasm.chart_rp_tone(0))];
+const alertFor=subject=>openAlerts[model(openAlerts,['subject'],()=>chartWasm.chart_rp_alert(openAlerts.length),subject,null,false,true)]?.level;
 // Each section owns stable slots. Reuse the same inputs, rows and plots on every tick.
 function slot(parent,key,tag='div',cls='',value){
  const slots=parent.slots??=new Map();let n=slots.get(key);
@@ -457,8 +463,9 @@ function bar(p,value,tone,name){
  i.style.width=Math.max(0,Math.min(100,value||0))+'%';
 }
 function dot(p,state){const d=slot(p,'dot','span','dot hc-dot');if(d.state===state&&d.title)return d;d.state=state;d.style.color='var(--'+tones(state)+')';Hemo.label(d,raw(state));return d}
-const ratio=(n,total)=>known(n)&&total>0?100*n/total:null;
-const fullness=f=>known(f.available)?ratio(f.used,f.used+f.available):null;
+const number=v=>known(v)?Number(v):NaN, reading=v=>Number.isNaN(v)?null:v;
+const ratio=(n,total)=>reading(chartWasm.chart_rp_ratio(number(n),number(total)));
+const fullness=f=>reading(chartWasm.chart_rp_fullness(number(f.used),number(f.available)));
 function stats(p,entries,cls=''){
  const g=box(p,'stats','statgrid '+cls);let i=0;
  for(const [k,v] of entries){if(!known(v)||v===dash)continue;const pair=box(g,i++);label(pair,'k',k,'sub');label(pair,'v',v,'','b')}
@@ -477,47 +484,132 @@ const plots=new Map(),series={
  Network:['green',rate,'network_in','network_out','In','Out','blue'],
  'Disk activity':['cyan',rate,'disk_read','disk_write','Read','Write','purple']
 };
-// Only the full range follows the polling clock. An adjusted window keeps
-// its timestamps and source rows until reset.
 let historyRows=[],chartRows=[],historyNow=null,chartRange=null,step=5,pin=null,index=-1,activeBrush=null;
-function nearest(t){
- let l=0,r=chartRows.length-1;
- while(l<r){const m=(l+r)>>1;if(chartRows[m].at<t)l=m+1;else r=m}
- return l&&t-chartRows[l-1].at<chartRows[l].at-t?l-1:l;
+let plotKeys,plotLines,plotFill,changedRange;
+// A synchronous borrowed view over JSON rows; only scalar readings and
+// indices cross the ABI. The host keeps object identity and locale services.
+let view;
+function model(rows,keys,run,query,groups,top=false,exact=false){
+ const prior=view;view={rows,keys,query,groups,top,exact};try{return run()}finally{view=prior}
 }
-function duration(){return span==='ten'?600:span==='hour'?3600:86400}
-const chartBounds=()=>chartRange??[historyNow-duration(),historyNow];
-const minChartSpan=()=>Math.min(duration(),Math.max(2,2*step));
-const clampChart=(n,min,max)=>Math.max(min,Math.min(max,n));
-function position(t){const [from,to]=chartBounds();return (t-from)/(to-from)}
-function setChartRange(start,width){
- width=clampChart(Math.round(width),minChartSpan(),duration());
- const from=clampChart(Math.round(start),historyNow-duration(),historyNow-width);
- chartRange=width===duration()?null:[from,from+width];pin=null;draw();
+const field=(i,k)=>i<0?view.groups[-i-1]?.[k<0?'count':view.keys[k]]:k<0?view.rows[i]:view.rows[i]?.[view.keys[k]];
+const decoder=new TextDecoder(),words=new Map();
+const POINT=0,MINUTE=1,FILESYSTEM=2,PROJECTED=3,ACTIVITY=4,WINDOW=5;
+const pointKeys=['cpu_percent','memory_percent','swap_percent','load','network_in','network_out','disk_read','disk_write','celsius','storage_percent','gpu_percent'];
+const diskReadings=new Map(),thermalHighs=[];
+let wirePoints,wireMinutes,wireMounts,projectedRows,projectedMinutes,minutes=[],chosen=NaN;
+const scalar=v=>typeof v==='number'&&Number.isFinite(v)?v:NaN;
+function unpackChart(encoded){
+ const wrapper=new WebAssembly.Module(Uint8Array.from(atob(encoded),c=>c.charCodeAt(0)));
+ const sections=WebAssembly.Module.customSections(wrapper,'hemovane.chart.lz4');
+ if(sections.length!==1||sections[0].byteLength<5)throw Error('Missing embedded chart');
+ const src=new Uint8Array(sections[0]),size=new DataView(src.buffer).getUint32(0,true);
+ if(size<8||size>2*1024*1024)throw Error('Invalid embedded chart size');
+ const out=new Uint8Array(size);let i=4,p=0;
+ const malformed=()=>{throw Error('Invalid embedded chart block')};
+ const length=n=>{if(n===15){let b;do{if(i>=src.length)malformed();b=src[i++];n+=b}while(b===255)}return n};
+ while(i<src.length){
+  const token=src[i++],literal=length(token>>4);
+  if(i+literal>src.length||p+literal>size)malformed();
+  out.set(src.subarray(i,i+literal),p);i+=literal;p+=literal;
+  if(i===src.length)break;
+  if(i+2>src.length)malformed();
+  const offset=src[i]|src[i+1]<<8;i+=2;
+  const match=length(token&15)+4;
+  if(!offset||offset>p||p+match>size)malformed();
+  for(let end=p+match;p<end;p++)out[p]=out[p-offset];
+ }
+ if(p!==size)malformed();
+ return out;
 }
-const chartButtons={chartEarlier:(a,w)=>setChartRange(a-w/2,w),chartLater:(a,w)=>setChartRange(a+w/2,w),
- chartZoomIn:(a,w)=>setChartRange(chartRange?a+w/4:a+w/2,w/2),chartZoomOut:(a,w)=>setChartRange(a-w/2,w*2),
- chartReset:()=>{chartRange=null;pin=null;draw()}};
-for(const [id,action] of Object.entries(chartButtons))$(id).onclick=()=>{
- if($(id).getAttribute('aria-disabled')==='true')return;
- const [from,to]=chartBounds();action(from,to-from);
+const chartWasm=new WebAssembly.Instance(new WebAssembly.Module(unpackChart($('chartModule').textContent)),{env:{
+ chart_rp_number:(i,k)=>view.top?Number(field(i,k)):number(field(i,k)),
+ chart_rp_present:(i,k)=>known(field(i,k)),
+ chart_rp_query:(i,k)=>{const v=field(i,k);return view.exact?v===view.query:known(v)&&String(v).toLowerCase().includes(view.query)},
+ chart_rp_compare:(a,b,k)=>collator.compare(field(a,k),field(b,k)),
+ chart_rp_string:(i,p,mode)=>{
+  if(!words.has(p)){const bytes=new Uint8Array(chartWasm.memory.buffer);words.set(p,decoder.decode(bytes.subarray(p,bytes.indexOf(0,p))))}
+  const v=String(i<0?view.query:field(i,view.keys.length?0:-1)),w=words.get(p),s=mode===1||mode>=3?v.toLowerCase():v;
+  return mode<2?s===w:mode===4?s.startsWith(w)&&/^[0-9]+$/.test(s.slice(w.length)):mode===5?w.split('|').includes(s):mode===6?w.split('|').some(x=>s.startsWith(x)):s.startsWith(w);
+ },
+ chart_rp_group:i=>view.groups.id(view.rows[i].name),
+ chart_rp_total:(g,k,v)=>{
+  if(k===-1){const row=view.rows[v];(view.groups[g-1]??={name:row.name,members:[]}).members.push(row)}
+  else view.groups[g-1][k===-2?'count':view.keys[k]]=reading(v);
+ },
+ chart_at:i=>chartRows[i].at,
+ chart_value:(i,s)=>scalar(chartRows[i][plotKeys[s]]),
+ chart_command:(s,k,x,y)=>{
+  if(k===2){plotFill+='L'+x+' 100H'+y+'Z';return}
+  const cmd=(k===0?'M':'L')+x+' '+y+(k===0?'h0':'');
+  plotLines[s]+=cmd;if(!s)plotFill+=cmd;
+ },
+ chart_change:(from,width)=>{changedRange=width?[from,from+width]:null},
+ history_read:(group,i,k)=>{
+  switch(group){
+   case POINT:{const row=wirePoints[i];return k===0?scalar(row?.at):k===1?Number(Object.hasOwn(row,'storage_percent')):scalar(row[pointKeys[k-2]])}
+   case MINUTE:return scalar(wireMinutes[i]?.at);
+   case FILESYSTEM:{const f=wireMounts[i];return k===0?Number(!f||!!f.repeat||!!f.read_only):scalar(k===1?f?.used:f?.available)}
+   case PROJECTED:return historyRows[i].at;
+   case ACTIVITY:{
+    const row=minutes[i];
+    switch(k){case 0:return row.at;case 1:return scalar(row.with_jobs_c);case 2:return scalar(row.without_jobs_c);case 3:return Number(!!row.cpu);case 4:return Number(!!row.write)}
+    break;
+   }
+  }
+ },
+ history_emit:(group,i,value)=>{
+  switch(group){
+   case POINT:projectedRows.push({...wirePoints[i],storage_percent:Number.isNaN(value)?undefined:value});break;
+   case PROJECTED:projectedRows.push(wirePoints[i]);break;
+   case MINUTE:projectedMinutes.push(wireMinutes[i]);break;
+   case WINDOW:if(i<0)chartRows=historyRows;else chartRows.push(historyRows[i]);break;
+   case ACTIVITY:if(i===2)chosen=value;else thermalHighs[i]=value;break;
+  }
+ },
+ history_cache:(op,key,value)=>{
+  switch(op){
+   case 0:return diskReadings.get(key)??NaN;
+   case 1:diskReadings.set(key,value);return 0;
+   case 2:return diskReadings.size;
+   case 3:diskReadings.delete(diskReadings.keys().next().value);return 0;
+  }
+ }
+}}).exports;
+chartWasm.__wasm_call_ctors?.();
+const M=chartWasm;
+span=spans[M.vs_span(spans.indexOf(config.span))];
+const alertAt=()=>alertMinute??NaN;
+const spanCode=()=>chartWasm.history_span(spans.indexOf(span),alertAt());
+const historySpan=()=>spans[spanCode()];
+const chartBounds=()=>{
+ const args=[spanCode(),historyNow??NaN,alertAt(),Number(chartRange!==null),...(chartRange??[0,0])];
+ return [chartWasm.history_bounds(...args,0),chartWasm.history_bounds(...args,1)];
 };
-function chartToolbar(){
- $('chartWindow').hidden=!canChart()||!plots.size;
- if($('chartWindow').hidden)return;
- const [from,to]=chartBounds(),width=to-from;
- const dates=historyNow==null?'':when(from)+' → '+when(to);
- text($('chartWindowReadout'),chartRange?'Inspecting · '+dates:historyNow==null?'Waiting for history…':paused?'Paused at last history update':'Following latest');
- text($('chartWindowBounds'),chartRange?'':dates);
- for(const [id,disabled] of Object.entries({chartEarlier:!chartRange||from<=historyNow-duration(),
-  chartLater:!chartRange||to>=historyNow,chartZoomIn:![...plots.values()].some(p=>p.graph.tabIndex===0)||width<=minChartSpan(),chartZoomOut:!chartRange,chartReset:!chartRange}))
-  $(id).setAttribute('aria-disabled',disabled);
+function changeChart(action,a=0,b=0){
+ const [from,to]=chartBounds();
+ chartWasm.chart_window(spanCode(),step,historyNow,from,to,Number(chartRange!==null),action,a,b);
+ chartRange=changedRange;pin=null;draw();
 }
-function inspect(i){
- if(!chartRows.length)return;
- index=i==null?chartRows.length-1:clampChart(i,0,chartRows.length-1);
- const row=chartRows[index];pin=i==null?null:row.at;
- const x=position(row.at),time=span==='day'?when(row.at):stampSeconds.format(row.at*1000);
+const chartButtons=['chartEarlier','chartLater','chartZoomIn','chartZoomOut','chartReset'];
+chartButtons.forEach((id,action)=>{$(id).onclick=()=>{if($(id).getAttribute('aria-disabled')!=='true')changeChart(action)}});
+function chartToolbar(){
+ const mode=chartWasm.history_toolbar(Number(canChart()),plots.size,alertAt(),Number(chartRange!==null),historyNow??NaN,Number(paused));
+ $('chartWindow').hidden=mode===0;
+ if(!mode)return;
+ const [from,to]=chartBounds();
+ const dates=historyNow==null?'':when(from)+' → '+when(to);
+ text($('chartWindowReadout'),['','Inspecting · '+dates,'Waiting for history…','Paused at last history update','Following latest'][mode]);
+ text($('chartWindowBounds'),mode===1?'':dates);
+ const flags=chartWasm.chart_controls(spanCode(),step,historyNow,from,to,Number(chartRange!==null),Number([...plots.values()].some(p=>p.graph.tabIndex===0)));
+ chartButtons.forEach((id,i)=>$(id).setAttribute('aria-disabled',Boolean(flags&(1<<i))));
+}
+function inspect(i,action=0){
+ const selected=chartWasm.history_inspect(chartRows.length,i??0,action,Number(i==null),alertAt());
+ if(selected===-1)return;
+ index=selected>=0?selected:-selected-2;
+ const row=chartRows[index];pin=selected>=0?row.at:null;
+ const x=chartWasm.chart_position(row.at,...chartBounds()),time=historySpan()==='day'?when(row.at):stampSeconds.format(row.at*1000);
  for(const [name,{cursor,tip,graph}] of plots){
   if(graph.tabIndex<0)continue;
   const [,fmt,a,b,k,l]=series[name],values=b?k+' '+fmt(row[a])+' · '+l+' '+fmt(row[b]):fmt(row[a]);
@@ -526,7 +618,10 @@ function inspect(i){
   graph.setAttribute('aria-valuenow',index);graph.setAttribute('aria-valuetext',time+', '+values);
  }
 }
-function canChart(){return report?.features?.history!==false}
+function canChart(){
+ const capability=report?.features?.history;
+ return Boolean(chartWasm.history_enabled(typeof capability==='boolean'?Number(capability):-1));
+}
 function plot(p,name,mini=false){
  if(!canChart())return;
  if(plots.has(name))return;
@@ -536,77 +631,55 @@ function plot(p,name,mini=false){
  graph.append($('canvas').content.cloneNode(true));
  const cursor=box(graph,'cursor','cursor'),tip=box(outer,'tip','tip'),empty=box(graph,'empty','empty'),brush=box(graph,'brush','brush');
  cursor.hidden=tip.hidden=brush.hidden=true;graph.tabIndex=-1;
- const fraction=(e,rect)=>clampChart((e.clientX-rect.left)/rect.width,0,1);
+ const fraction=(e,rect)=>chartWasm.chart_hit(e.clientX,rect.left,rect.width);
  const read=f=>{
   if(graph.tabIndex<0)return;
-  const [from,to]=chartBounds(),t=from+f*(to-from),i=nearest(t);
-  inspect(Math.abs(t-chartRows[i].at)>gapLimit()/2?null:i);
+  const [from,to]=chartBounds(),i=chartWasm.chart_cursor(chartRows.length,f,spanCode(),step,1,from,to);
+  inspect(i<0?null:i);
  };
  const cancel=()=>{if(activeBrush?.graph===graph){activeBrush=null;brush.hidden=true}};
+ const pointer=(action,e)=>chartWasm.history_pointer(action,Number(graph.tabIndex>=0),alertAt(),Number(e.isPrimary),Number(e.button===0),
+  Number(e.pointerType==='mouse'),Number(activeBrush?.graph===graph),Number(activeBrush!=null),Number(graph.matches(':focus-visible')));
  graph.onpointerdown=e=>{
-  if(graph.tabIndex<0||!e.isPrimary||e.button!==0)return;
+  if(!pointer(0,e))return;
   const rect=graph.getBoundingClientRect();if(!rect.width)return;
   const start=fraction(e,rect);
   activeBrush={graph,id:e.pointerId,start,rect,cancel};graph.setPointerCapture(e.pointerId);read(start);
  };
  graph.onpointermove=e=>{
-  if(graph.tabIndex<0||!e.isPrimary)return;
-  if(activeBrush?.graph!==graph){if(e.pointerType==='mouse')read(fraction(e,graph.getBoundingClientRect()));return}
+  const mode=pointer(1,e);
+  if(!mode)return;
+  if(mode===1){read(fraction(e,graph.getBoundingClientRect()));return}
   const {start,rect}=activeBrush,end=fraction(e,rect),size=Math.abs(end-start);
-  brush.hidden=size*rect.width<8;if(brush.hidden)return;
+  brush.hidden=!chartWasm.chart_brush(start,end,rect.width);if(brush.hidden)return;
   inspect(null);brush.style.left=100*Math.min(start,end)+'%';brush.style.width=100*size+'%';
  };
  graph.onpointerup=e=>{
   if(activeBrush?.graph!==graph||activeBrush.id!==e.pointerId)return;
-  const {start,rect}=activeBrush,end=fraction(e,rect),size=Math.abs(end-start),[from,to]=chartBounds();cancel();
-  if(size*rect.width<8){read(end);return}
-  const width=to-from,target=Math.max(minChartSpan(),size*width);
-  setChartRange(from+(start+end)/2*width-target/2,target);
+  const {start,rect}=activeBrush,end=fraction(e,rect);cancel();
+  if(!chartWasm.chart_brush(start,end,rect.width)){read(end);return}
+  changeChart(5,start,end);
  };
  graph.onpointercancel=graph.onlostpointercapture=cancel;
- graph.onpointerleave=e=>{if(graph.tabIndex>=0&&e.pointerType==='mouse'&&!activeBrush&&!graph.matches(':focus-visible'))inspect(null)};
+ graph.onpointerleave=e=>{if(pointer(2,e))inspect(null)};
  graph.onfocus=()=>{if(graph.tabIndex>=0&&pin==null)inspect(index)};graph.onblur=()=>{if(graph.tabIndex>=0)inspect(null)};
  graph.onkeydown=e=>{
   if(e.key==='Escape'&&activeBrush?.graph===graph){cancel();return}
   if(graph.tabIndex<0)return;
-  const i={ArrowLeft:index-1,ArrowDown:index-1,ArrowRight:index+1,ArrowUp:index+1,Home:0,End:chartRows.length-1,PageDown:index-10,PageUp:index+10}[e.key];
-  if(typeof i==='number'){e.preventDefault();inspect(i)}
+  const key={ArrowLeft:1,ArrowDown:1,ArrowRight:2,ArrowUp:2,Home:3,End:4,PageDown:5,PageUp:6}[e.key];
+  if(typeof key==='number'){e.preventDefault();inspect(index,key)}
  };
  outer.chart={graph,cursor,tip,empty,paths:graph.querySelectorAll('path'),ticks:mini?null:box(p,'ticks','between ticks')};
  plots.set(name,outer.chart);
 }
-// Day points are rounded down to whole minutes. Allow the next bucket after
-// a fractional-minute sample interval without joining across a missed beat.
-function gapLimit(){return Math.max(1.6*step,span==='day'?Math.ceil(step/60)*60:0)}
-// Keep the highs and lows of each narrow group, but never merge across a gap.
-// Cursor lookup still uses every point, including points between those extrema.
-function trace(rows,key,buckets){
- const stride=Math.ceil(rows.length/buckets),out=[],gap=gapLimit();
- if(stride<3)return null;
- for(let i=0;i<rows.length;){
-  if(!known(rows[i][key])){out.push(-1);i++;continue}
-  let start=i,lo=i,hi=i;
-  while(i+1<rows.length&&i-start+1<stride&&known(rows[i+1][key])&&rows[i+1].at-rows[i].at<=gap){
-   i++;if(rows[i][key]<rows[lo][key])lo=i;if(rows[i][key]>rows[hi][key])hi=i;
-  }
-  if(start===0||out.at(-1)===-1)out.push(start);
-  if(out.at(-1)!==Math.min(lo,hi))out.push(Math.min(lo,hi));
-  if(lo!==hi)out.push(Math.max(lo,hi));
-  if(i+1===rows.length||rows[i+1].at-rows[i].at>gap||!known(rows[i+1][key])){
-   if(out.at(-1)!==i)out.push(i);out.push(-1);
-  }
-  i++;
- }
- return out;
-}
 function draw(){
- const [from,to]=chartBounds(),gap=gapLimit();
- const rows=chartRows=chartRange?historyRows.filter(r=>r.at>=from&&r.at<=to):historyRows;
- const xs=rows.map(r=>Math.round(10000*(r.at-from)/(to-from))/10);
+ const [from,to]=chartBounds(),code=spanCode();
+ chartRows=[];chartWasm.history_window(historyRows.length,Number(chartRange!==null),from,to);
+ const rows=chartRows;
  for(const [name,{graph,paths,ticks,empty,cursor,tip}] of plots){
-  const [,fmt,a,b]=series[name];let max=fmt===pct?100:1,min=0,any=false;
-  const keys=b?[a,b]:[a];
-  for(const r of rows)for(const k of keys)if(known(r[k])){max=Math.max(max,r[k]);min=Math.min(min,r[k]);any=true}
+  const [,fmt,a,b]=series[name];
+  plotKeys=b?[a,b]:[a];plotLines=['',''];plotFill='';
+  const max=chartWasm.chart_plot(rows.length,from,to,code,step,ticks?260:110,plotKeys.length,fmt===pct?100:1),any=max>=0;
   const msg=any?'':historyNow==null?'Waiting for data…':'No readings in this window';text(empty,msg);empty.hidden=any;
   graph.tabIndex=any?0:-1;graph.setAttribute('role',any?'slider':'img');
   graph.setAttribute('aria-label',name+' history'+(any?', use arrow keys for readings':': '+msg));
@@ -614,35 +687,23 @@ function draw(){
   else{
    for(const attr of ['aria-valuemin','aria-valuemax','aria-valuenow','aria-valuetext'])graph.removeAttribute(attr);
    cursor.hidden=tip.hidden=true;
-   if(document.activeElement===graph)$('chartReset').focus({preventScroll:true});
+   if(document.activeElement===graph)$(alertMinute==null?'chartReset':'alertMinuteStatus').focus({preventScroll:true});
   }
   if(ticks){
-   const format=span==='day'?when:to-from<600?t=>stampSeconds.format(t*1000):t=>clock.format(t*1000);
+   const format=[when,t=>stampSeconds.format(t*1000),t=>clock.format(t*1000)][chartWasm.history_tick_format(code,to-from)];
    label(ticks,'from',historyNow==null?dash:format(from));label(ticks,'max',any?'Scale '+fmt(max):dash);label(ticks,'to',historyNow==null?dash:format(to));
   }
-  for(let j=0;j<(b?2:1);j++){
-   const key=j?b:a;let line='',fill='',prev=null,start,end;
-   function finish(){if(prev!=null){fill+='L'+end+' 100H'+start+'Z';prev=null}}
-   const visible=trace(rows,key,ticks?260:110);
-   for(let n=0;n<(visible?visible.length:rows.length);n++){
-    const i=visible?visible[n]:n,r=rows[i];if(!r||!known(r[key])){finish();continue}
-    if(!visible&&r.at-prev>gap)finish();
-    end=xs[i];if(prev==null)start=end;
-    const cmd=(prev==null?'M':'L')+end+' '+(2+Math.round(960*(max-r[key])/(max-min))/10)+(prev==null?'h0':'');
-    line+=cmd;if(!j)fill+=cmd;prev=r.at;
-   }
-   finish();
+  for(let j=0;j<plotKeys.length;j++){
+   const line=plotLines[j];
    if(paths[1+j].lastLine!==line){
-    paths[1+j].lastLine=line;paths[1+j].setAttribute('d',line);if(!j)paths[0].setAttribute('d',fill);
+    paths[1+j].lastLine=line;paths[1+j].setAttribute('d',line);if(!j)paths[0].setAttribute('d',plotFill);
    }
   }
  }
- inspect(pin!=null&&rows.length&&pin>=rows[0].at&&pin<=rows.at(-1).at?nearest(pin):null);
+ const pinned=pin==null?-1:chartWasm.chart_cursor(rows.length,pin,code,step,0,from,to);
+ inspect(pinned<0?null:pinned);
  chartToolbar();
 }
-// Older reports do not have a storage series. Only add observations we actually saw.
-const diskReadings=new Map();
-let minutes=[],chosen=null;
 function minuteAt(i){
  const x=minutes[i];if(!x)return;
  const name=p=>join(p.name,'PID '+p.pid,stampSeconds.format(p.at*1000));
@@ -654,36 +715,50 @@ function minuteAt(i){
  text($('jobCounts'),known(x.checks)?'Peak scheduled checks: '+x.checks+' · Active watch groups: '+x.watches+' · Overlap does not imply cause.':'No thermal observations.');
 }
 function activityView(){
- $('activity').hidden=!canChart()||!minutes.length||!['overview','hardware','processes','storage'].includes(tab);
- if($('activity').hidden)return;
- const i=minutes.findIndex(x=>x.at===chosen);
- if(i<0)chosen=null;
- $('minute').max=minutes.length-1;
- const peak=k=>{const a=minutes.map(x=>x[k]).filter(known);return a.length?temp(Math.max(...a)):dash};
- text($('comparison'),'Range high with checks or watched jobs: '+peak('with_jobs_c')+' · Without: '+peak('without_jobs_c')+' · Move the slider to compare minutes.');
- minuteAt(i<0?minutes.length-1:i);
-}
-$('minute').oninput=e=>{const i=Number(e.target.value);chosen=minutes[i]?.at;minuteAt(i)};
-$('latest').onclick=()=>{chosen=null;activityView()};
-function historyData(h,now){
- const points=arr(h.points).filter(r=>known(r.at));step=h.step_seconds||5;
- if(points.length&&!Object.hasOwn(points.at(-1),'storage_percent')&&span!=='day'){
-  const values=arr(report?.filesystems).filter(f=>!f.repeat&&!f.read_only).map(fullness).filter(known);
-  if(values.length)diskReadings.set(points.at(-1).at,Math.max(...values));
-  while(diskReadings.size>3600)diskReadings.delete(diskReadings.keys().next().value);
-  for(const pt of points)pt.storage_percent=diskReadings.get(pt.at);
+ const panel=$('activity'),wasHidden=panel.hidden;
+ const mode=chartWasm.history_activity_mode(Number(canChart()),minutes.length,tabs.indexOf(tab),alertAt());
+ panel.hidden=mode===0;
+ for(const id of ['minute','latest','comparison'])$(id).hidden=alertMinute!=null;
+ const i=chartWasm.history_activity(minutes.length,chosen??NaN,mode);
+ if(i<0)return;
+ if(mode===2){if(wasHidden)panel.querySelector('details').open=true}
+ else{
+  $('minute').max=minutes.length-1;
+  const peak=n=>Number.isNaN(n)?dash:temp(n);
+  text($('comparison'),'Range high with checks or watched jobs: '+peak(thermalHighs[0])+' · Without: '+peak(thermalHighs[1])+' · Move the slider to compare minutes.');
  }
- historyNow=now??null;
- historyRows=points.filter(r=>r.at>=historyNow-duration()&&r.at<=historyNow);
- minutes=arr(h.activity).filter(x=>x.at>=Math.floor((historyNow-duration())/60)*60&&x.at<=historyNow);
- activityView();draw();text($('historyError'),'');
+ minuteAt(i);
 }
-function sum(list,key){const vs=list.map(r=>r[key]).filter(known);return vs.length?vs.reduce((s,v)=>s+v,0):null}
+$('minute').oninput=e=>{const i=e.target.valueAsNumber;chosen=chartWasm.history_choose(minutes.length,i);minuteAt(i)};
+$('latest').onclick=()=>{chosen=null;activityView()};
+function alertDetail(){
+ $('alertMinute').hidden=alertMinute==null;
+ if(alertMinute==null)return;
+ const code=chartWasm.history_alert(alertMinute,historyNow??NaN,Number(canChart()),Number(paused),historyRows.length,minutes.length);
+ const detail=['History is off on this server.','Loading alert minute…','Resume to load this minute.','Alert minute expired.',
+  'No chart reading was retained for this minute.','No process peaks were retained for this minute.','Chart and available peaks for this minute.'][code];
+ text($('alertMinuteStatus'),'Alert minute: '+when(alertMinute)+' · '+detail);
+}
+function historyData(h,now){
+ const rows=v=>Array.isArray(v)?v:[];
+ wirePoints=rows(h.points);wireMinutes=rows(h.activity);wireMounts=rows(report?.filesystems);
+ projectedRows=[];projectedMinutes=[];
+ step=chartWasm.history_step(scalar(h.step_seconds));historyNow=now??null;
+ chartWasm.history_project(wirePoints.length,wireMinutes.length,wireMounts.length,spanCode(),historyNow??NaN,alertAt());
+ historyRows=projectedRows;minutes=projectedMinutes;
+ wirePoints=wireMinutes=wireMounts=projectedRows=projectedMinutes=null;
+ alertDetail();activityView();draw();text($('historyError'),'');
+}
+const sum=(rows,key)=>reading(model(rows,[key],()=>chartWasm.chart_rp_sum(rows.length,0)));
+const observed=(rows,key)=>model(rows,key===undefined?[]:[key],()=>chartWasm.chart_rp_any(rows.length,key===undefined?-1:0));
+const ordered=(rows,keys,d,top=false)=>model(rows,keys,()=>rows.map((_,i)=>i).sort((a,b)=>chartWasm.chart_rp_order(a,b,d,top)).map(i=>rows[i]),null,null,top);
+const rankedMounts=(rows,short)=>ordered(rows.map(f=>({f,v:fullness(f)})).filter(({f,v})=>chartWasm.chart_rp_mount(short,f.repeat,f.read_only,number(v))),['v'],-1);
+const cap=(n,short,limit)=>chartWasm.chart_rp_cap(n,short,limit);
 function activity(p,name,list,x,y,id){
- if(!list.some(n=>known(n[x])||known(n[y])))return;
+ const values=[sum(list,x),sum(list,y)];if(values.every(v=>v===null))return;
  const [tone,fmt,,,a,b,alt]=series[name],s=card(p,name,id,x==='in'?'network':'storage',tone),key=box(s,'key','key');
  for(const [name,k,c,d] of [[a,x,tone,'━'],[b,y,alt,'┄']]){
-  const n=color(box(key,k),c);n.hidden=!list.some(item=>known(item[k]));label(n,'line',d,'','i');label(n,'label',name+' ');label(n,'v',fmt(sum(list,k)),'','b');
+  const n=color(box(key,k),c),v=values[k===x?0:1];n.hidden=v===null;label(n,'line',d,'','i');label(n,'label',name+' ');label(n,'v',fmt(v),'','b');
  }
  plot(s,name);
 }
@@ -692,8 +767,8 @@ function cores(p,short){
  const r=report,c=r.cpu_parts||{},cores=r.core_percent||[],load=String(r.load??'').trim().split(/\s+/);
  const s=card(p,'CPU cores',short?'hardware':'','cpu','blue','',cores.length);
  const g=box(s,'cores','corelist');let count=0;
- const list=cores.map((v,i)=>[i,v]).filter(([,v])=>known(v));if(short&&cores.length>6)list.sort((a,b)=>b[1]-a[1]);
- for(const [i,v] of list.slice(0,short?6:undefined)){
+ const list=cores.map((v,i)=>({i,v})).filter(({v})=>known(v));
+ for(const {i,v} of (short&&cores.length>6?ordered(list,['v'],-1):list).slice(0,cap(list.length,short,6))){
   const n=box(g,count++,'core'),h=box(n,'h','between');label(h,'i','Core '+i,'mut');label(h,'v',pct(v));bar(n,v,'blue','Core '+i);
  }
  trim(g,count);label(s,'more',short&&cores.length>6?'Busiest 6 of '+cores.length+' cores':'','sub','div').hidden=!short||cores.length<=6;
@@ -705,18 +780,18 @@ function cores(p,short){
  if(load[0]){const l=box(s,'load','line between sub');label(l,'k','Load · 1 / 5 / 15 min');label(l,'v',load.join('  /  '))}
 }
 function mounts(p,short){
- const list=arr(report.filesystems).filter(f=>!short||(!f.repeat&&!f.read_only&&known(fullness(f)))).sort((a,b)=>(fullness(b)??-1)-(fullness(a)??-1));
+ const list=rankedMounts(arr(report.filesystems),short);
  const s=card(p,'Storage',short?'storage':'','storage','cyan','',list.length);s.hidden=!list.length;
  const g=box(s,'mounts',short?'':'duo mounts');let i=0;
- for(const f of list.slice(0,short?4:undefined)){
-  const n=box(g,i++,short?'mount':''),h=box(n,'h','between'),v=fullness(f);
+ for(const {f,v} of list.slice(0,cap(list.length,short,4))){
+  const n=box(g,i++,short?'mount':''),h=box(n,'h','between');
   label(h,'path',f.path,short?'ellipsis':'','b').title=f.path||'';const level=alertFor('fs.'+f.path),tone=level?tones(level):'cyan',status=slot(h,'v','span');
   status.style.color=level?'var(--'+tone+')':'';
   label(status,'level',level?capital(level):'','mount-level').hidden=!level;
   label(status,'percent',pct(v));bar(n,v,tone,f.path||'Storage');
   const desc=join(known(f.available)?size(f.available)+' free':'',known(f.total)?size(f.total)+' total':'',short?'':f.type);
   const days=report.forecast_days?.[f.path];
-  const estimate=Number.isFinite(days)?days===0?'Full':days<1?'Under a day left':'~'+num(days)+' days left':!short&&canChart()&&!f.read_only&&report.forecast_days?'No reliable trend':'';
+  const estimate=['','No reliable trend','Full','Under a day left','~'+num(days)+' days left'][chartWasm.chart_rp_forecast(Number.isFinite(days)?days:NaN,!short&&canChart()&&!f.read_only&&!!report.forecast_days)];
   label(n,'desc',join(desc,estimate),'sub','div');
   if(!short)label(n,'detail',join(known(f.used)?size(f.used)+' used':'',yes('Read only','Read/write')(f.read_only),f.repeat?'Repeat mount':''),'sub','div');
  }
@@ -725,17 +800,21 @@ function mounts(p,short){
 function notices(p,items,short=false,past=false){
  const s=card(p,past?'Past alerts':'Open alerts',short?'alerts':'','alerts',items.length&&!past?tones(items[0].level):'green','',items.length);
  const g=box(s,'list',short?'summary-alerts':'');let i=0;
- for(const a of items.slice(0,short?3:undefined)){
+ for(const a of items.slice(0,cap(items.length,short,3))){
   const n=color(box(g,i++,'hc-note'),tones(a.level)),h=box(n,'titleRow','between');
   label(h,'label',join(capital(a.level),a.subject,a.value),short?'ellipsis':'','strong').title=join(a.subject,a.value);
   label(n,'time',past?when(a.began)+' – '+when(a.ended):'Since '+when(a.began),'sub','div');
   const who=arr(a.culprits).join(', ');label(n,'who','Busiest at start: '+who,'sub '+(short?'brief':''),'div').hidden=!who;
+  const jump=label(n,'jump','Inspect alert minute','alert-jump','a');
+  const minute=chartWasm.chart_alert_bucket(typeof a.began==='number'?a.began:NaN,0);
+  jump.hidden=!canChart()||minute<0;
+  if(!jump.hidden)jump.href='#overview?minute='+minute;
  }
  trim(g,i);label(s,'calm',report.alerts==null?'No alert readings.':past?'No past alerts.':'No open alerts.','hc-empty','p').hidden=!!items.length;
 }
 function checks(p,short=false){
  const list=[...arr(report.probes),...arr(report.watches)],s=card(p,'Checks',short?'network':'','checks','green','',list.length),g=box(s,'checks');s.hidden=!list.length;let i=0;
- for(const r of list.slice(0,short?5:undefined)){
+ for(const r of list.slice(0,cap(list.length,short,5))){
   const n=box(g,i++,'row'),h=box(n,'h','flex');dot(h,r.level);label(h,'k',r.name,'grow '+(short?'ellipsis':''));label(h,'v',known(r.millis)?unit('ms')(r.millis):capital(r.level),'sub');
   if(!short)label(n,'more',join(capital(r.level),r.note,known(r.count)?num(r.count)+' processes':'',known(r.cpu_percent)?'CPU '+pct(r.cpu_percent):'',size(r.memory)),'sub','div');
  }
@@ -761,14 +840,14 @@ function overview(root){
   label(number,'reading',fmt(val));label(number,'level',level?capital(level):' ','','small');
   bar(s,percent,signal,name);label(s,'sub',sub,'sub brief','div').title=sub;plot(s,name,true);
  }
- const f=arr(r.filesystems).filter(x=>!x.read_only&&!x.repeat&&known(fullness(x))).sort((a,b)=>fullness(b)-fullness(a))[0];
- const hot=arr(r.sensors).filter(x=>known(x.celsius)).sort((a,b)=>b.celsius-a.celsius)[0];
- const used=known(mem.available)&&known(mem.total)?mem.total-mem.available:null,ram=ratio(used,mem.total),swap=known(mem.swap_free)?ratio(mem.swap_total-mem.swap_free,mem.swap_total):null;
+ const f=rankedMounts(arr(r.filesystems),true)[0]?.f;
+ const hot=ordered(arr(r.sensors),['celsius'],-1)[0];
+ const used=reading(number(mem.total)-number(mem.available)),ram=ratio(used,mem.total),swap=ratio(number(mem.swap_total)-number(mem.swap_free),mem.swap_total);
  const load=String(r.load||'').trim().split(/\s+/)[0];
  vital('CPU',r.cpu_percent,r.cpu_percent,load?'Load '+load+' · 1 min':'All cores','hardware','cpu',known(r.cpu_percent));
  vital('Memory',ram,ram,size(used)+' of '+size(mem.total),'hardware','memory',known(ram));
  vital('Fullest disk',fullness(f||{}),fullness(f||{}),f?join(f.path,size(f.available)+' free'):'','storage','storage',!!f);
- vital('Temperature',hot?.celsius,ratio(hot?.celsius,hot?.critical||100),hot?.name||'Hottest sensor','hardware','temperature',!!hot);
+ vital('Temperature',hot?.celsius,ratio(hot?.celsius,hot?.critical||100),hot?.name||'Hottest sensor','hardware','temperature',known(hot?.celsius));
  vital('Swap',swap,swap,size(mem.swap_free)+' free','hardware','memory',shown<4&&known(swap));
  tiles.hidden=!shown;tiles.style.setProperty('--shown',shown);hero.classList.toggle('wide',!shown);
  const body=box(root,'body','grid summary-body'),left=box(body,'left','stack'),middle=box(body,'middle','stack'),right=box(body,'right','stack');
@@ -787,27 +866,22 @@ const cpu=['cpu_percent','CPU',pct],mem=['memory','Memory',size];
 const processCols=[['name','Program',raw,true],cpu,mem,['pid','PID'],['user','User',raw,true],['state','State',stateName],['threads','Threads',num],['cpu_seconds','CPU time',age],['read','Read',rate],['write','Write',rate],['nice','Nice'],['core','Core'],['virtual_memory','Virtual',size]];
 const totals=['cpu_percent','memory','threads','cpu_seconds','read','write','virtual_memory'];
 const pageSize=25,collator=new Intl.Collator(undefined,{numeric:true});
-function grouped(list){
- const groups=new Map();
- for(const p of list){
-  if(!groups.has(p.name))groups.set(p.name,{name:p.name,members:[],count:0});
-  const g=groups.get(p.name);g.members.push(p);g.count++;
-  for(const k of totals)g[k]=known(p[k])&&(g.count===1||known(g[k]))?(g[k]||0)+p[k]:null;
- }
- return [...groups.values()];
+function grouped(rows){
+ const index=new Map(),groups=[];
+ groups.id=name=>{if(!index.has(name))index.set(name,index.size+1);return index.get(name)};
+ model(rows,totals,()=>chartWasm.chart_rp_groups(rows.length,totals.length),null,groups);
+ return groups;
 }
 
 const containerCols=[['name','Container'],cpu,mem,['status','State'],['age_seconds','Age',age],['received','Received',rate],['sent','Sent',rate],['read','Read',rate],['written','Written',rate]];
 const fields=(obj,cols)=>cols.map(([k,name,format=raw])=>[name,format(obj?.[k])]);
 const sizes=(obj,names)=>Object.entries(names).map(([key,name])=>[name,size(obj?.[key])]);
-// An overflow container would trap a sticky header even when the table fits.
 const widths=new ResizeObserver(changes=>{
  const pending=new Set();
  for(const {target,contentRect} of changes){
   target.observedWidth=contentRect.width;
   pending.add(target.tagName==='TABLE'?target.parentNode:target);
  }
- // Apply after delivery: switching overflow can itself resize the header.
  requestAnimationFrame(()=>{
   for(const el of pending)if(el?.isConnected)el.classList.toggle('fit',el.firstChild.observedWidth<=el.observedWidth+.25);
  });
@@ -846,7 +920,7 @@ function table(p,rows,cols,mode='',short=false){
    }
    if(mode&&(k==='cpu_percent'||k==='memory')){
     const n=box(td,'value','barcell'),cpu=k==='cpu_percent',limit=cpu?row.cpu_limit_percent:row.memory_limit;
-    const max=limit>0?limit:cpu?100*(report.core_percent?.length||1):report.memory?.total;
+    const max=reading(chartWasm.chart_rp_capacity(number(limit),report.core_percent?.length||0,number(report.memory?.total),cpu));
     label(n,'v',value);bar(n,ratio(row[k],max),cpu?'blue':'purple',cpu?'CPU capacity':'Memory capacity');
     n.title=known(max)?'Of '+format(max)+(limit>0?' limit':' on this machine'):'';return;
    }
@@ -859,28 +933,25 @@ function table(p,rows,cols,mode='',short=false){
 // Derive the schema from the whole reading, not from a filtered page.
 function visibleColumns(cols,rows,mode){
  const prefix=mode==='processes'?'processlist':mode;
- return cols.filter(([key])=>key==='name'||key==='count'||(!absent.has(prefix+'.'+key)&&rows.some(x=>known(x[key]))));
+ return cols.filter(([key])=>chartWasm.chart_rp_column(key==='name'||key==='count',absent.has(prefix+'.'+key),observed(rows,key)));
 }
 function topList(p,mode){
  const c=mode==='containers',items=arr(report[mode]),rows=c?items:grouped(items),s=card(p,c?'Top containers':'Top programs',mode,mode,c?'purple':'blue','',rows.length);
  s.hidden=!rows.length;if(!rows.length)return;
- rows.sort((a,b)=>b.cpu_percent-a.cpu_percent||b.memory-a.memory);
- table(s,rows.slice(0,7),visibleColumns((c?containerCols:processCols).slice(0,3),items,mode),mode,true);
+ table(s,ordered(rows,['cpu_percent','memory'],-1,true).slice(0,7),visibleColumns((c?containerCols:processCols).slice(0,3),items,mode),mode,true);
 }
 function listing(root){
  const c=tab==='containers',group=!c&&$('group').checked,all=arr(report[tab]),q=filters[tab].trim().toLowerCase();
- const source=q?all.filter(r=>[r.name,r.user,r.pid,r.image,r.id,r.status].some(v=>known(v)&&String(v).toLowerCase().includes(q))):all;
- const rows=group?grouped(source):source,cols=visibleColumns(c?containerCols:group?[processCols[0],['count','Count',num],...processCols.filter(col=>totals.includes(col[0]))]:processCols,all,tab);
+ const fieldsForFilter=['name','user','pid','image','id','status'];
+ const source=q?model(all,fieldsForFilter,()=>all.filter((_,i)=>chartWasm.chart_rp_filter(i,fieldsForFilter.length)),q):all;
+ const cols=visibleColumns(c?containerCols:group?[processCols[0],['count','Count',num],...processCols.filter(col=>totals.includes(col[0]))]:processCols,all,tab);
  if(!cols.some(col=>col[0]===sorts[tab][0]))sorts[tab]=cols.some(col=>col[0]==='cpu_percent')?['cpu_percent',-1]:['name',1];
- const [k,d]=sorts[tab];rows.sort((a,b)=>{
-  const x=a[k],y=b[k];if(!known(x)||!known(y))return Number(known(y))-Number(known(x));
-  return (d===1?1:-1)*(typeof x==='number'?x-y:collator.compare(x,y));
- });
+ const [k,d]=sorts[tab],rows=ordered(group?grouped(source):source,[k],d===1?1:-1);
  const counts=report.process_counts||{},summary=slot(root,'summary','section');
- stats(summary,c?[['Running',all.some(x=>known(x.status))?all.filter(x=>tones(x.status)==='green').length:null],['CPU',pct(sum(all,'cpu_percent'))],['Memory',size(sum(all,'memory'))],['Received',rate(sum(all,'received'))],['Sent',rate(sum(all,'sent'))]]:[['Total',num(report.process_count??all.length)],...fields(counts,[['running','Running',num],['sleeping','Sleeping',num],['other','Other',num],['threads','Threads',num]])]);
+ stats(summary,c?[['Running',reading(model(all,['status'],()=>chartWasm.chart_rp_running(all.length)))],['CPU',pct(sum(all,'cpu_percent'))],['Memory',size(sum(all,'memory'))],['Received',rate(sum(all,'received'))],['Sent',rate(sum(all,'sent'))]]:[['Total',num(report.process_count??all.length)],...fields(counts,[['running','Running',num],['sleeping','Sleeping',num],['other','Other',num],['threads','Threads',num]])]);
  summary.hidden=summary.firstChild.hidden;
  text($('total'),num(rows.length)+(group?rows.length===1?' program':' programs':''));
- const s=slot(root,'list','section');page=Math.max(0,Math.min(page,Math.ceil(rows.length/pageSize)-1));const start=page*pageSize;
+ const s=slot(root,'list','section');page=chartWasm.chart_rp_page(page,rows.length,pageSize);const start=page*pageSize;
  const sorter=box(s,'sorter','sorter'),sort=slot(sorter,'by','select'),dir=label(sorter,'dir',d===1?'Ascending ↑':'Descending ↓','','button');
  sort.name='sort';sort.setAttribute('aria-label','Sort by');
  const names=cols.map(([k])=>k).join('|');if(sort.names!==names){sort.names=names;sort.replaceChildren(...cols.map(([k,v])=>new Option('Sort by '+v,k)))}
@@ -897,9 +968,9 @@ function listing(root){
 }
 let detailRequest,inspected;
 function checkDrawer(r){
- if(!inspected||!$('panel').open||!Array.isArray(r.processes))return;
- const current=r.processes.find(x=>x?.pid===inspected.pid);
- if(current?.name===inspected.name)return;
+ const listed=Array.isArray(r.processes);
+ const same=listed&&inspected&&r.processes.some(x=>x?.pid===inspected.pid&&x.name===inspected.name);
+ if(!M.vs_drawer_exited(!!inspected,$('panel').open,listed,!!same))return;
  detailRequest?.abort();detailRequest=null;inspected=null;
  text($('message'),'This process is no longer in the list. Showing its last readings.');
 }
@@ -911,28 +982,32 @@ function panel(name){
  if(dialog.open)$('selected').focus({preventScroll:true});else dialog.showModal();
  dialog.scrollTop=0;
 }
-$('close').onclick=()=>$('panel').close();$('panel').onclose=()=>detailRequest?.abort();
+$('close').onclick=()=>$('panel').close();$('panel').onclose=()=>{
+ if(!$('panel').open){detailRequest?.abort();detailRequest=null;inspected=null}
+};
 $('help').onclick=()=>{panel('Keyboard shortcuts');pairs($('detail'),[['/ or Ctrl+K','Search processes or containers'],['?','Show shortcuts'],['Left / right','Move the chart cursor'],['Home / End','First / last reading'],['Enter','Open selected item'],['Escape','Close panel or menu']])};
 async function details(row,c){
  panel(row.name||'Details');
  const info=fields(row,c?[...containerCols.slice(1),['engine','Engine'],['image','Image'],['id','ID'],['ports','Ports'],['cpu_limit_percent','CPU limit',n=>n?pct(n):dash],['memory_limit','Memory limit',n=>n?size(n):dash]]:processCols.slice(1));
  if(row.members){info.push(['Processes',row.count]);pairs($('detail'),info);for(const x of row.members){const b=node('button','PID '+x.pid);b.onclick=()=>details(x,false);$('extra').append(b)}return}
  if(!report.commands_hidden)info.push(['Command',row.command]);pairs($('detail'),info);
- if(c||!Number.isInteger(row.pid)||report.features?.process_details===false)return;
+ if(!M.vs_drawer_fetch(c,Number.isInteger(row.pid),report.features?.process_details!==false))return;
  inspected=row;
  const ctrl=detailRequest=new AbortController(),timer=setTimeout(()=>ctrl.abort(),4500);
  text($('message'),'Loading details…');
+ const result=(status,pid=true,name=true)=>M.vs_drawer_reply(ctrl===detailRequest,$('panel').open,status,pid,name);
  try{
-  const d=await request('api/process/'+row.pid,ctrl.signal);if(ctrl!==detailRequest)return;
-  if(d.pid!==row.pid||d.name&&d.name!==row.name)throw 404;
+  const d=await request('api/process/'+row.pid,ctrl.signal);
+  const status=result(200,d.pid===row.pid,!d.name||d.name===row.name);if(!status)return;
+  if(status!==200)throw status;
   text($('message'),'');
   pairs($('extra'),[['Parent',d.parent],['Started',when(d.started)],['Open files',d.open_files],['Container',d.container],['I/O class',d.io_class],['Allowed cores',d.cores_allowed],...sizes(d.memory,{resident:'Resident',shared:'Shared',private:'Private',swap:'Swap'}),...sizes(d.io,{read:'Total read',written:'Total written'}),['TCP sockets',d.sockets?.tcp],['UDP sockets',d.sockets?.udp],['Voluntary switches',d.switches?.voluntary],['Forced switches',d.switches?.forced],...report.commands_hidden?[]:[['Folder',d.folder],['Command',!row.command?d.command:null]]]);
- }catch(e){if(ctrl===detailRequest){if(e===401||e===429)locked(e);text($('message'),e===404?'The process ended or this server has no further details.':'Could not load details. Reopen to retry.')}}finally{clearTimeout(timer)}
+ }catch(e){const status=result(typeof e==='number'?e:1);if(status){const lock=M.vs_lock(status);if(lock)locked(lock);text($('message'),status===404?'The process ended or this server has no further details.':'Could not load details. Reopen to retry.')}}finally{clearTimeout(timer)}
 }
 
 function section(p,title,list,cols,tone='blue'){
  const rows=arr(list).filter(has),s=card(p,title,'','',tone,'',rows.length);s.hidden=!rows.length;
- if(rows.length){const visible=cols.filter(([k])=>rows.some(r=>known(r[k])));s.hidden=!visible.length;if(!s.hidden)table(s,rows,visible)}
+ if(rows.length){const visible=cols.filter(([k])=>observed(rows,k));s.hidden=!visible.length;if(!s.hidden)table(s,rows,visible)}
 }
 const nameCol=['name','Name'],celsius=['celsius','Temperature',temp],busy=['busy_percent','Busy',pct],driver=['driver','Driver'],clocks=[['mhz','Clock',unit('MHz')],['mhz_max','Maximum',unit('MHz')]],capacity=[['memory_used','Used',size],['memory_total','Memory',size]];
 function storage(p){
@@ -949,15 +1024,11 @@ function storage(p){
 // once active, keep them in view for a minute after the last burst or new error.
 let linkState=new Map();
 function trackLinks(links,now){
- const next=new Map();
- const wifi=new Set(arr(report?.wireless).map(w=>w.name));
+ const next=new Map(),wifi=new Set(arr(report?.wireless).map(w=>w.name));
  for(const link of arr(links)){
   const name=link.name,prev=linkState.get(name);
-  const virtual=/^(veth|br-|br[0-9]+$|docker|virbr|vmnet|vnet|bridge|lo$|awdl|llw|gif|stf)/i.test(name);
-  const rising=['errors_in','errors_out'].some(k=>known(prev?.[k])&&known(link[k])&&link[k]>prev[k]);
-  const busy=!virtual||wifi.has(name)||rising||!known(link.in)||!known(link.out)||link.in>=1024||link.out>=1024;
-  const since=busy?null:prev?prev.since??now:now-60000;
-  next.set(name,{since,quiet:since!=null&&now-since>=60000,errors_in:link.errors_in,errors_out:link.errors_out});
+  const since=model([name],[],()=>chartWasm.chart_rp_link(now,(prev?.since??NaN),!!prev,wifi.has(name),number(link.in),number(link.out),number(prev?.errors_in),number(prev?.errors_out),number(link.errors_in),number(link.errors_out)));
+  next.set(name,{since,quiet:chartWasm.chart_rp_quiet(now,since),errors_in:link.errors_in,errors_out:link.errors_out});
  }
  linkState=next;
 }
@@ -999,26 +1070,28 @@ function hardware(p){
   if(canChart()&&m.swap_total)plot(card(right,'Swap','','memory','purple'),'Swap');
  }
  if(has(press))stats(card(mid,'Time waiting · 10 seconds'),fields(press,[cpu,['memory_percent','Memory',pct],['io_percent','I/O',pct]]));
- if(canChart()&&arr(r.sensors).some(v=>known(v.celsius)))plot(card(mid,'Temperature','','temperature','orange'),'Temperature');
+ if(canChart()&&observed(arr(r.sensors),'celsius'))plot(card(mid,'Temperature','','temperature','orange'),'Temperature');
  const other=box(p,'other','duo');
  section(other,'Temperatures',r.sensors,[nameCol,celsius,['high','High',temp],['critical','Critical',temp]]);
  section(other,'Fans',r.fans,[nameCol,['rpm','Speed',unit('rpm')]]);
  section(other,'Batteries',r.batteries,[nameCol,['charge_percent','Charge',pct],['charging','Status',yes('Charging','Not charging')]]);
  section(other,'Interrupts',r.interrupts,[nameCol,['rate','Interrupts/s',num]]);
- if(canChart()&&arr(r.gpus).some(v=>known(v.busy_percent)))plot(card(other,'Graphics history','','cpu'),'Graphics');
+ if(canChart()&&observed(arr(r.gpus),'busy_percent'))plot(card(other,'Graphics history','','cpu'),'Graphics');
  section(p,'Graphics',r.gpus,[nameCol,driver,busy,...capacity,...clocks,celsius]);
  section(p,'Neural processors',r.npus,[nameCol,driver,busy,...capacity,...clocks,celsius]);
  section(p,'Video engines',r.video_engines,[nameCol,['kind','Type'],busy,['used_percent','Used',pct],['sessions','Sessions']]);
  section(p,'Virtual machines',r.vms,[nameCol,['engine','Engine'],['status','State'],cpu,['cores','Cores'],mem,['memory_total','Total',size],['load','Load'],['release','Release']]);
 }
 function limits([name,v]){
- const format=name==='temperature'?temp:name==='disk'?unit('ms'):name==='folder'?size:/^load|^raid|^drive|^process/.test(name)?num:pct;
- const value=i=>known(v?.[i])?format(v[i]):'Off';
+ const value=i=>{
+  const code=model([name],[],()=>chartWasm.chart_rp_limit(known(v?.[i])));
+  return code?[null,temp,unit('ms'),size,num,pct][code](v[i]):'Off';
+ };
  return {name,careful:value(0),warning:value(1),critical:value(2)};
 }
 function alerts(p){
  const grid=box(p,'grid','alert-grid'),right=box(grid,'right','duo alert-list');
- const past=arr(report.alerts).filter(a=>known(a.ended));
+ const past=alertRows(report,true);
  right.classList.toggle('separate',Math.abs(past.length-openAlerts.length)>2);
  notices(right,openAlerts);notices(right,past,false,true);
 
@@ -1029,29 +1102,29 @@ function alerts(p){
 }
 let writing=false,notice='',cooldown;
 function insight(p){
- const info=report.insight||{},s=card(p,'Insight','','processes','purple'),now=Math.floor(Date.now()/1000),busy=writing||info.state==='writing';
- const wait=info.next_at>now;
+ const info=report.insight||{},s=card(p,'Insight','','processes','purple'),now=Math.floor(Date.now()/1000);
+ const flags=M.vs_insight(writing,['','writing','failed'].indexOf(info.state),info.next_at,now,!!info.text),busy=!!(flags&1),wait=!!(flags&2);
  label(s,'meta',join(info.model,info.at?age(Math.max(0,now-info.at))+' ago':''),'sub','p');
- const prose=label(s,'prose',info.text||(!busy&&info.state!=='failed'?'No report yet.':''),'prose more','p');
- prose.hidden=!info.text&&(busy||info.state==='failed');prose.tabIndex=info.text?0:-1;
+ const prose=label(s,'prose',info.text||(flags&4?'No report yet.':''),'prose more','p');
+ prose.hidden=!info.text&&!(flags&4);prose.tabIndex=info.text?0:-1;
  const foot=box(s,'foot','between line insight-status');
- const state=info.state==='failed'?'Report failed: '+(info.error||'no reason given'):info.status?capital(info.status):info.text?'Done':'';
- const status=slot(foot,'status','span','mut');text(status,busy?'Writing…':join(notice||state,wait?'Try again at '+when(info.next_at):''));
+ const reading=info.state==='failed'?'Report failed: '+(info.error||'no reason given'):info.status?capital(info.status):info.text?'Done':'';
+ const status=slot(foot,'status','span','mut');text(status,busy?'Writing…':join(notice||reading,wait?'Try again at '+when(info.next_at):''));
  status.setAttribute('role','status');status.hidden=!status.textContent.trim();
  clearTimeout(cooldown);
  if(!report.features.ask_insight){const b=foot.slots?.get('ask');if(b)b.hidden=true;foot.hidden=status.hidden;return}
- if(wait&&!busy)cooldown=setTimeout(()=>{if(p.isConnected&&tab==='overview'&&report.features?.insight){notice='';insight(p)}},Math.min(86400000,info.next_at*1000-Date.now()+50));
+ if(flags&8)cooldown=setTimeout(()=>{if(p.isConnected&&tab==='overview'&&report.features?.insight){notice='';insight(p)}},Math.min(86400000,info.next_at*1000-Date.now()+50));
  const b=label(foot,'ask','Request report','','button');b.disabled=busy||wait;
  b.onclick=async()=>{
   if(writing)return;
   writing=true;notice='';insight(p);const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),4500);
   try{
    const res=await fetch('api/insight',{method:'POST',signal:ctrl.signal});
-   if(res.status===401)locked(401);
-   if(res.status!==202&&res.status!==429)throw res.status;
+   const outcome=M.vs_insight_reply(res.status);
+   if(!outcome){const lock=M.vs_lock(res.status);if(lock)locked(lock);throw res.status}
    const next=await res.json();report.insight=next;
-   if(res.status===429)notice='Too soon.';
-   if(next.state==='writing'&&!paused&&!auth&&!document.hidden){
+   if(outcome===2)notice='Too soon.';
+   if(next.state==='writing'&&polling()){
     scheduleWriting();
    }
   }catch(e){notice=e===403?'This server does not allow requests.':'Could not request a report. Try again later.'}
@@ -1067,7 +1140,7 @@ function machines(r){
  else label(menu,'current','Current server: '+($('host').textContent||'hemovane'),'sub','p');
  peers.forEach((x,i)=>{
   const a=slot(menu,i,'a','peer');a.removeAttribute('href');a.referrerPolicy='no-referrer';
-  try{const url=new URL(x.address);if(['http:','https:'].includes(url.protocol)&&!url.username&&!url.password)a.href=url.href}catch{}
+  try{const url=new URL(x.address);if(M.vs_peer(url.protocol==='http:'||url.protocol==='https:',!!(url.username||url.password)))a.href=url.href}catch{}
   dot(a,x.state);label(a,'name',x.name,'','strong');label(a,'state',x.state,'sub');label(a,'cpu','CPU '+pct(x.cpu_percent),'sub').hidden=!known(x.cpu_percent);label(a,'mem','Memory '+pct(x.memory_percent),'sub').hidden=!known(x.memory_percent);
  });trim(menu,peers.length);
 }
@@ -1076,7 +1149,6 @@ $('switch').onclick=()=>{$('peers').hidden=!$('peers').hidden;$('switch').setAtt
 document.addEventListener('click',e=>{if(!e.target.closest('.hc-brand'))closeMenu()});
 const nav=Hemo.nav($('tabs'),tabs.map(id=>({id,title:capital(id)})));
 
-// Only hide a vanished source after the visible view has finished updating.
 function render(){
  revision++;const root=$('view');views[tab](root);
  for(const s of root.querySelectorAll('section'))if(s.rev!==revision)s.hidden=true;
@@ -1084,8 +1156,9 @@ function render(){
  if(!plots.size)chartRange=null;
  if(activeBrush&&![...plots.values()].some(p=>p.graph===activeBrush.graph))activeBrush.cancel();
  chartToolbar();
+ alertDetail();
  activityView();
- $('range').hidden=!canChart()||(!plots.size&&$('activity').hidden);
+ $('range').hidden=alertMinute!=null||!canChart()||(!plots.size&&$('activity').hidden);
  const unusual=arr(report.anomalies).join(' · ');
  text($('unusual'),unusual);$('unusual').hidden=!canChart()||!unusual;
  $('noHistory').hidden=canChart()||!['overview','storage','network','hardware'].includes(tab);
@@ -1093,12 +1166,17 @@ function render(){
 }
 function navigate(){
  if(!report)return;
- if(location.hash==='#main')history.replaceState(null,'','#'+(tab||'overview'));
- const wanted=location.hash.slice(1)||config.tab,next=tabs.includes(wanted)&&available[wanted]?wanted:'overview';
- if(location.hash!=='#'+next)history.replaceState(null,'','#'+next);
+ if(location.hash==='#main')history.replaceState(null,'',alertMinute!=null?'#overview?minute='+alertMinute:'#'+(tab||'overview'));
+ const match=/^#overview\?minute=(\d{1,12})$/.exec(location.hash);
+ const bucket=chartWasm.chart_alert_bucket(match?Number(match[1]):NaN,1),minute=bucket<0?null:bucket;
+ const wanted=location.hash.slice(1)||config.tab,next=tabs[M.vs_tab(tabs.indexOf(wanted),!!available[wanted],minute!=null)];
+ const hash='#'+next+(minute!=null?'?minute='+minute:'');
+ if(location.hash!==hash)history.replaceState(null,'',hash);
+ const changed=minute!==alertMinute;
+ if(changed){alertMinute=minute;historyRows=[];minutes=[];chosen=historyNow=chartRange=pin=null}
  if(tab===next){
   const before=[...plots.values()];render();
-  if(plots.size!==before.length||[...plots.values()].some(p=>!before.includes(p)))draw();
+  if(changed||plots.size!==before.length||[...plots.values()].some(p=>!before.includes(p)))draw();
   return;
  }
  tab=next;page=0;widths.disconnect();plots.clear();pin=null;
@@ -1110,14 +1188,18 @@ function navigate(){
  render();draw();save();
 }
 let absent=new Set();
-const platformFacts=r=>[r.memory_pressure,r.thermal_state,r.app_memory,r.wired_memory,r.compressed_memory].some(known);
+const platformFacts=r=>observed([r.memory_pressure,r.thermal_state,r.app_memory,r.wired_memory,r.compressed_memory]);
+function alertRows(r,past){
+ const items=arr(r.alerts);
+ return model(items,['ended'],()=>items.filter((_,i)=>chartWasm.chart_rp_alert_row(i,past)));
+}
 function show(r){
  absent=new Set(arr(r.missing));
  const change=report&&report.features?.history!==r.features?.history;
  if(change){tab='';historyRows=[];historyNow=chartRange=null;minutes=[];chosen=null}
  if(r.features?.history===false)text($('historyError'),'');
- report=r;trackLinks(r.network,performance.now());openAlerts=arr(r.alerts).filter(a=>!known(a.ended));
- const levels=['critical','warning','careful'];openAlerts.sort((a,b)=>levels.indexOf(a.level)-levels.indexOf(b.level));
+ report=r;trackLinks(r.network,performance.now());
+ const open=alertRows(r,false);openAlerts=ordered(open.map((a,i)=>({a,i,level:model([a],['level'],()=>chartWasm.chart_rp_severity(0))})),['level'],1).map(({a})=>a);
  const any=(...keys)=>keys.some(k=>has(r[k]));
  available={overview:true,processes:!!r.processes?.length||has(r.process_counts)||known(r.process_count),containers:!!r.containers?.length,
  storage:any('disks','filesystems','raids','drives','folders'),network:any('network','wireless','connections','probes','watches','public_ip'),
@@ -1132,16 +1214,20 @@ function show(r){
  navigate();
 }
 
-window.onhashchange=()=>{navigate();window.scrollTo(0,0);if(!document.activeElement.closest('header'))$('heading').focus({preventScroll:true})};
+window.onhashchange=()=>{
+ const previous=alertMinute;navigate();window.scrollTo(0,0);
+ if(alertMinute!=null)$('alertMinuteStatus').focus({preventScroll:true});
+ else if(!document.activeElement.closest('header'))$('heading').focus({preventScroll:true});
+ if(previous!==alertMinute)restart();
+};
 $('filter').oninput=()=>{filters[tab]=$('filter').value;page=0;render();save()};
 $('group').onchange=()=>{page=0;render();save()};
 document.addEventListener('keydown',e=>{
- if(e.key==='Escape'&&!$('peers').hidden){closeMenu();$('switch').focus();return}
- if(e.ctrlKey||e.metaKey||e.altKey||$('panel').open||e.target.matches('input[type=search],select,textarea'))return;
-
- if(e.key==='?'){e.preventDefault();$('help').click()}
+ const action=M.vs_shortcut(['','Escape','?'].indexOf(e.key),!$('peers').hidden,$('panel').open,e.target.matches('input[type=search],select,textarea'),e.ctrlKey||e.metaKey||e.altKey);
+ if(action===1){closeMenu();$('switch').focus()}
+ if(action===2){e.preventDefault();$('help').click()}
 });
-let paused=false,timer,controller,lastGood='',auth=false;
+let mode=0,paused=false,timer,controller,lastGood='';
 let historyTimer,historyController,historyDelay=5000;
 async function request(path,signal,historyClock=false){
  const response=await fetch(path,{signal,cache:'no-store'});
@@ -1150,12 +1236,13 @@ async function request(path,signal,historyClock=false){
   // The native server does not send Date; use it when present, otherwise
   // capture the browser clock at receipt. Never substitute a sample time.
   const serverTime=Date.parse(response.headers?.get('Date'));
-  const now=Math.floor((Number.isFinite(serverTime)?serverTime:Date.now())/1000);
+  const now=Math.floor(M.vs_clock(serverTime,Date.now())/1000);
   return {data:await response.json(),now};
  }
  return response.json();
 }
-const polling=()=>!document.hidden&&!paused&&!auth;
+const polling=()=>M.vs_poll(mode,document.hidden);
+const currentPoll=owns=>M.vs_live(mode,document.hidden,owns);
 function stopHistory(){
  clearTimeout(historyTimer);historyTimer=null;
  historyController?.abort();historyController=null;
@@ -1166,49 +1253,49 @@ function restart(){
 }
 function scheduleWriting(){
  clearTimeout(timer);controller?.abort();controller=null;
- if(polling())timer=setTimeout(tick,900);
+ if(polling())timer=setTimeout(tick,M.vs_delay(0,1));
 }
 function locked(code){
- clearTimeout(timer);controller?.abort();stopHistory();auth=true;Hemo.tool($('pause'),'refresh','Retry');Hemo.status($('state'),'offline');
- text($('error'),code===429?'Rate limited. Wait a minute, then retry.':'Sign in needed. Retry to enter your password.');
+ clearTimeout(timer);controller?.abort();controller=null;stopHistory();mode=2;Hemo.tool($('pause'),'refresh','Retry');Hemo.status($('state'),'offline');
+ text($('error'),code===2?'Rate limited. Wait a minute, then retry.':'Sign in needed. Retry to enter your password.');
 }
 async function tick(){
- const current=controller=new AbortController(),start=Date.now();let delay=5000,timeout;
- const stale=()=>current!==controller||!polling();
+ const current=controller=new AbortController(),start=Date.now();let delay=M.vs_delay(0,0),timeout;
+ const stale=()=>!currentPoll(current===controller);
  try{
   timeout=setTimeout(()=>current.abort(),4500);
   const r=await request('api/report',current.signal);if(stale())return;
   checkDrawer(r);
-  if(!report||!frozen()){
-   if(!writing){notice='';show(r);lastGood=clock.format(Date.now())}
-  }else if(report.insight?.state==='writing'&&r.insight?.state!=='writing'&&!writing&&getSelection()?.isCollapsed){
+  const effect=M.vs_report_effect(!!report,frozen(),writing,report?.insight?.state==='writing',r.insight?.state==='writing',!!getSelection()?.isCollapsed);
+  if(effect===1){notice='';show(r);lastGood=clock.format(Date.now())}
+  if(effect===2){
    report.insight=r.insight;if(tab==='overview'&&r.features?.insight)insight($('view'));
   }
-  delay=Math.max(1000,(r.interval_seconds||5)*1000);
+  historyDelay=M.vs_delay(r.interval_seconds,0);
   Hemo.status($('state'),'live');text($('error'),'');
-  historyDelay=delay;
-  if(r.features?.history===false)stopHistory();
-  else if(historyTimer==null&&!historyController)tickHistory();
-  if(r.insight?.state==='writing')delay=900;
+  const historyAction=M.vs_history_action(r.features?.history!==false,historyTimer!=null||!!historyController);
+  if(historyAction===0)stopHistory();
+  if(historyAction===1)tickHistory();
+  delay=M.vs_delay(r.interval_seconds,r.insight?.state==='writing');
  }catch(e){
   if(stale())return;
-  if(e===401||e===429){locked(e);return}
+  const lock=M.vs_lock(typeof e==='number'?e:0);if(lock){locked(lock);return}
   Hemo.status($('state'),'offline');
   text($('error'),(current.signal.aborted?'Request timed out.':'Could not read the report.')+(lastGood?' Last update: '+lastGood+'.':''));
  }finally{clearTimeout(timeout)}
- if(!stale())timer=setTimeout(tick,Math.max(250,delay-(Date.now()-start)));
+ if(!stale())timer=setTimeout(tick,M.vs_retry_in(delay,Date.now()-start));
 }
 async function tickHistory(){
  historyTimer=null;
  if(!polling())return;
  const current=historyController=new AbortController(),start=Date.now();
- const stale=()=>current!==historyController||!polling();
+ const stale=()=>!currentPoll(current===historyController);
  const timeout=setTimeout(()=>current.abort(),4500);
  try{
   if(historyFrozen())return;
-  const {data:h,now}=await request('api/history?span='+(span==='day'?'day':'hour'),current.signal,true);if(stale()||historyFrozen())return;
+  const {data:h,now}=await request('api/history?span='+(historySpan()==='day'?'day':'hour'),current.signal,true);if(stale()||historyFrozen())return;
   // A new server may not have completed its first longer history bucket yet.
-  if(!h.points?.length&&span==='day'){
+  if(M.vs_history_fallback(alertMinute!=null,h.points?.length||0,spans.indexOf(span))){
    const {data:recent,now:recentNow}=await request('api/history?span=hour',current.signal,true);if(stale()||historyFrozen())return;
    if(recent.points?.length){
     $('day').setAttribute('aria-pressed','false');span='hour';$('hour').setAttribute('aria-pressed','true');
@@ -1219,28 +1306,28 @@ async function tickHistory(){
 
  }catch(e){
   if(stale())return;
-  if(e===401||e===429){locked(e);return}
+  const lock=M.vs_lock(typeof e==='number'?e:0);if(lock){locked(lock);return}
   if(!historyFrozen())text($('historyError'),'Could not update history. Retrying…');
  }finally{
   clearTimeout(timeout);
   if(!stale()){
    historyController=null;
-   historyTimer=setTimeout(tickHistory,Math.max(250,historyDelay-(Date.now()-start)));
+   historyTimer=setTimeout(tickHistory,M.vs_retry_in(historyDelay,Date.now()-start));
   }
  }
 }
 $('pause').onclick=()=>{
- paused=!auth&&!paused;auth=false;
+ mode=M.vs_pause(mode);paused=mode===1;alertDetail();
  Hemo.tool($('pause'),paused?'start':'pause',paused?'Resume':'Pause');Hemo.status($('state'),paused?'paused':'connecting');chartToolbar();restart();
 };
 
 function frozen(){
- return $('panel').open||!$('peers').hidden||!getSelection()?.isCollapsed||document.activeElement.matches('.pick');
+ return M.vs_frozen($('panel').open,!$('peers').hidden,!!getSelection()?.isCollapsed,document.activeElement.matches('.pick'));
 }
 // Skip history work while inspecting a snapshot, but keep checking reports for process exits.
-function historyFrozen(){return frozen()||chartRange!=null||activeBrush!=null||document.activeElement.matches('.graph[role=slider], #minute')}
+function historyFrozen(){return M.vs_history_frozen(frozen(),chartRange!=null,activeBrush!=null,alertMinute!=null,document.activeElement.matches('.graph[role=slider], #minute'))}
 Hemo.tool($('pause'),'pause','Pause');Hemo.status($('state'),'connecting');
-for(const id of ['ten','hour','day']){
+for(const id of spans){
  $(id).setAttribute('aria-pressed',span===id);
  $(id).onclick=()=>{
   if(span===id)return;

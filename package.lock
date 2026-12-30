@@ -4,8 +4,8 @@ Lock {
       name: "kv"
       url: "https://github.com/anomalyco/blood"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:dedd98c6fabe3ceabe14b6c2ca57e55202c6ffeabf9b3885c8b6a5f0acbc798a"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:19af690928c9f5fd1a99d405fa19a6f25bc931e00aed4f2f020a79ee0b4f1de6"
       path: "pkg/kv"
       caps: [.Fs]
     }
@@ -13,8 +13,8 @@ Lock {
       name: "metrics"
       url: "https://github.com/anomalyco/blood"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:32be558b68eebd7826d9558f1eb4d9f741b4fca1af9483d607a76ce3924d52c8"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:fabb43d0903be3e8d99eee377ccdc0a43bb6b388d7f950d8dcdcd79d94984d42"
       path: "pkg/metrics"
     }
   ]

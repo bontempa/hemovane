@@ -19,10 +19,12 @@ Monitor processors, memory, temperatures, network, disks, storage, containers an
 
 ## Build
 
-You need Blood 0.0.25, Clang 16 or newer, and LLD.
+You need Blood 0.0.28, Clang 16 or newer, LLD, Python 3, and Node.js 18+ with npm.
 
 ```sh
 blood pkg fetch
+npm ci --prefix chart --include=dev --ignore-scripts --no-audit --no-fund
+python3 chart/prepare.py out/chart.wasm --embed
 blood check
 blood lint
 blood test
@@ -30,6 +32,13 @@ blood build hemovane.main --release -o ./hemovane
 ./hemovane
 ```
 
+The chart preparation step uses `wasm-ld` (or `BLOOD_WASM_LD`) and the lockfile-pinned
+esbuild to compact the dashboard script. For an offline build with a preinstalled
+matching esbuild, set `ESBUILD` to its executable path instead of running `npm ci`.
+After fetching the locked Blood packages, `blood pkg fetch --offline --frozen`
+verifies they are available for an offline build.
+The executable embeds the dashboard and a losslessly packed Blood client. The
+browser unpacks the client synchronously; no separate assets are needed at runtime.
 Set `BLOOD_CPU=generic` when building for an older processor than your own.
 
 CI builds and tests Linux x86-64, Linux ARM64 and macOS ARM64. Linux x86-64 also runs the history restart test and checks the dashboard in Chromium with synthetic readings.
@@ -137,9 +146,11 @@ install -d -m 700 "$HOME/.local/state/hemovane/graphs"
 
 For an existing service, append `--history-dir` and the absolute directory name to the existing command, keeping all other flags. Use a dedicated local directory controlled by the service user, under trusted parents, for one instance on one machine. Keep it outside the checkout. Restart with the same flags and check `/api/history` and `/api/history?span=day` for pre-restart timestamps. Omit the flag to return to memory only. `--no-history`, `history = no` in `[server]` and quiet mode prevent opening the store; they do not erase it.
 
+If your existing history was written with Blood 0.0.25, follow the [graph history migration guide](docs/history-upgrade.md) before changing binaries.
+
 Blood `kv` keeps at most 3,600 raw second slots and 1,440 minute slots. Restore discards future and expired slots and resumes the current minute's per-field averages. Only numeric summaries and raw v5 detail columns are saved, plus the disabled-source list. Item traces, process peaks, jobs and storage forecasts start fresh. This is a graph cache, not an audit log: the first reading of each minute syncs the WAL and clean shutdown flushes it. A crash can lose recent readings. Expired slots may remain on disk until reuse or reopen; compaction and recovery files take additional space.
 
-A locked, damaged or unwritable store, or a changed disabled-source list, logs a redacted `storage` event with status 503 on stderr and leaves sampling in memory. That status refers to the cache, not the HTTP server. Stop the owner before moving a store aside. To reset, start with a fresh private directory; do not share or repair a running database. For a Linux offline comparison run `python3 tests/history_restart.py` after fetching dependencies. It builds a disposable fixture with no host sampling or listener and compares two days of synthetic readings with and without persistence.
+A locked, damaged or unwritable store, or a changed disabled-source list, logs a redacted `storage` event with status 503 on stderr and prevents server startup. A write failure after opening the store logs a storage event and leaves sampling in memory. Stop the owner before moving a store aside. To reset intentionally, start with a fresh private directory; do not share or repair a running database. For a Linux offline comparison run `python3 tests/history_restart.py` after fetching dependencies. It builds a disposable fixture with no host sampling or listener and compares two days of synthetic readings with and without persistence.
 
 ### Trends and minute peaks
 
@@ -179,12 +190,12 @@ With an `[ai]` section, the page and the live screen can ask Ollama, OpenAI or A
 Drives only answer root, so hemovane reads reports that a small root service leaves in `/run/hemovane/smart`. It needs `smartctl`, from smartmontools:
 
 ```sh
-sudo install contrib/hemovane-smart /usr/local/bin/
+sudo install -m 0755 hemovane /usr/local/bin/hemovane
 sudo cp contrib/hemovane-smart.service contrib/hemovane-smart.timer /etc/systemd/system/
 sudo systemctl enable --now hemovane-smart.timer
 ```
 
-It checks every 30 minutes, does not wake sleeping drives, and leaves serial numbers out.
+The collector checks every 30 minutes without waking standby drives. It keeps the last valid report when a drive is asleep or returns an unreadable report, and publishes only the model and monitored health fields, not the raw `smartctl` output.
 
 ## Reading the numbers
 

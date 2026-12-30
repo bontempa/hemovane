@@ -14,6 +14,18 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
         graph_sample(mut stores, mut s, [])
         if i % 12 == 0 && route(s, Request { path: "/metrics" }).status != "200 OK" { return 3 }
     }
+    if (std.sys.Env.var("GRAPH_COMPACT") ?? "") == "yes" {
+        if stores.is_empty() { return 10 }
+        let _ = stores[0].flush() ?? return 11
+        let _ = stores[0].compact_to_level(1) ?? return 12
+    }
+    if (std.sys.Env.var("GRAPH_METRICS") ?? "") == "yes" {
+        s.report.network[0].input_total = 9007199254740993
+        let reply = route(s, Request { path: "/metrics" })
+        if reply.status != "200 OK" { return 13 }
+        std.sys.Stdio.write_out(reply.body) ?? return 14
+        return 0
+    }
     if (std.sys.Env.var("GRAPH_PAUSE") ?? "") == "yes" {
         std.sys.Stdio.write_out("ready\n") ?? return 8
         let _ = std.sys.Stdio.read_all_bytes(1) ?? return 9

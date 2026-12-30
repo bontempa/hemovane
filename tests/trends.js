@@ -3,15 +3,23 @@
 if (typeof window === 'undefined') {
  const source=file=>require('node:fs').readFileSync(require('node:path').join(__dirname,'..',file),'utf8');
  const page=source('page.blood'),ui=source('hemocore/ui.blood');
+ const embedded=process.env.VANE_GENERATED_ASSET?require('node:fs').readFileSync(process.env.VANE_GENERATED_ASSET,'utf8'):source('chart_asset.generated.blood');
  const part=(file,name)=>file.split('const '+name+': str = r##"')[1].split('"##')[0];
- const html=part(page,'PAGE_HEAD')+part(ui,'STYLE')+part(ui,'SCRIPT')+part(page,'VIEW_SETTINGS')+part(page,'PAGE');
+ const wasm=embedded.match(/CHART_WASM: str = "([A-Za-z0-9+/=]+)"/)[1];
+ const html=part(page,'PAGE_HEAD')+part(ui,'STYLE')+part(embedded,'SHARED_DASHBOARD_SCRIPT')+part(page,'VIEW_SETTINGS')+part(embedded,'PAGE').replace('@chart-wasm@',wasm);
  if(process.argv.includes('--page')){process.stdout.write(html);return}
  const script=require('node:fs').readFileSync(__filename,'utf8');
  const fixture=script.slice(script.indexOf('const sample='+'{'),script.lastIndexOf('}'));
- const run=`window.addEventListener('load',async()=>{
+ const run=`window.addEventListener('load',()=>{
   const result=document.createElement('p');document.body.prepend(result);
-  try{show(sample);historyData(samples,180);testTrends();result.textContent='PASS'}
-  catch(error){result.textContent='FAIL: '+error.message;throw error}
+  const peak=document.getElementById('writePeak');
+  const verify=()=>{
+   if(!peak.textContent.includes('Writer'))return;
+   observer.disconnect();
+   try{testTrends();result.textContent='PASS'}
+   catch(error){result.textContent='FAIL: '+error.message;throw error}
+  };
+  const observer=new MutationObserver(verify);observer.observe(peak,{subtree:true,childList:true,characterData:true});verify();
  });`;
  process.stdout.write(html.replace('<script>',()=>'<script>'+fixture+run+'</script><script>'));
  process.exitCode=0;

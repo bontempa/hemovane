@@ -6,6 +6,7 @@ import resource
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,8 +32,7 @@ def run(work, label, store, start, count):
     return hour, day, errors
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    work = Path(tmp)
+def build_fixture(work):
     for src in ROOT.glob('*.blood'):
         if src.is_file() and not src.name.endswith(('_test.blood', '_tests.blood')):
             shutil.copy(src, work)
@@ -46,6 +46,26 @@ with tempfile.TemporaryDirectory() as tmp:
     (work / 'fixture.blood').write_text(driver + fixture.split('namespace hemovane', 1)[1])
     subprocess.run(['blood', 'pkg', 'fetch', '--offline', '--frozen'], cwd=work, check=True)
     subprocess.run(['blood', 'build', '--release', 'hemovane.main', '-o', './fixture'], cwd=work, check=True)
+
+
+if len(sys.argv) == 3 and sys.argv[1] == '--build-fixture':
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        build_fixture(work)
+        shutil.copy(work / 'fixture', sys.argv[2])
+    sys.exit(0)
+fixture = None
+if len(sys.argv) == 3 and sys.argv[1] == '--run-fixture':
+    fixture = Path(sys.argv[2]).resolve(strict=True)
+elif len(sys.argv) != 1:
+    sys.exit('Usage: history_restart.py [--build-fixture OUTPUT | --run-fixture INPUT]')
+
+with tempfile.TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    if fixture is None:
+        build_fixture(work)
+    else:
+        shutil.copy(fixture, work / 'fixture')
     store = work / 'graphs'
     store.mkdir(mode=0o700)
     baseline = run(work, 'memory', '', START, COUNT)

@@ -106,13 +106,47 @@ priv fn openapi_json(s: Served) -> str {
     j.finish()
 }
 
+priv fn doc_escape(value: str) -> str {
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn doc_cards() -> str {
+    let html = ""
+    for row in ROUTE_BOOK.lines() {
+        let f = row.split("|")
+        let path = doc_escape(f[1])
+        let note = doc_escape(f[4])
+        if f[0] == "GET" {
+            let sample = doc_escape(f[2])
+            html.push("<article><strong class=\"hc-badge hc-ok\">GET</strong><button type=\"button\" data-example=\"$sample\">$path</button><small>$note</small></article>")
+        } else {
+            html.push("<article><strong class=\"hc-badge hc-warn\">POST</strong><code>$path</code><small>$note</small></article>")
+        }
+    }
+    html
+}
+
 priv fn docs_route(s: Served, path: str) -> Reply {
     if path == "/api/openapi.json" { return json_reply(openapi_json(s)) }
     if path != "/docs" { return refuse("404 Not Found") }
     let names = ""
     for name in api_readings(s) { names.push("$name ") }
-    let html = DOC_PAGE.replace("@routes@", std.json.encode(ROUTE_BOOK)).replace("@readings@", names).replace("@version@", VERSION)
+    let html = DOC_PAGE.replace("@routes@", doc_cards()).replace("@readings@", doc_escape(names)).replace("@version@", VERSION).replace("@request-policy@", doc_request_policy())
     Reply { status: "200 OK", kind: "text/html; charset=utf-8", body: web_page(html) }
+}
+
+/// Declarative policy for the restricted docs host. Order matters: MessagePack
+/// wins if a response content type mentions both markers.
+priv fn doc_request_policy() -> str {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_str("allow", "^/(api/|metrics$|healthz?$|status$|docs$)")
+    j.field_str("deny", r##"\\|\.\."##)
+    j.key("response"); j.begin_array()
+    j.begin_object(); j.field_str("match", "msgpack"); j.field_str("literal", "MessagePack · binary data"); j.end_object()
+    j.begin_object(); j.field_str("match", "json"); j.field_bool("pretty", true); j.end_object()
+    j.end_array(); j.end_object()
+    j.finish()
 }
 
 const DOC_PAGE: str = r##"<title>hemovane · API guide</title>
@@ -132,22 +166,21 @@ pre:empty{display:none}summary{padding-block:10px}#readings{word-spacing:.45em;d
 <a class="hc-skip" href="#try">Skip to request</a>
 <header class="hc-top"><div class="hc-wrap"><a href="./" class="hc-brand" aria-label="hemovane dashboard"><svg width="34" height="34" viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="hemovane-g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#ff6b63"/><stop offset="1" stop-color="#c00d33"/></linearGradient></defs><rect width="64" height="64" rx="15" fill="url(#hemovane-g)"/><path fill="none" stroke="#fff" stroke-opacity=".42" stroke-width="5.5" stroke-linecap="round" d="M17.900 48.100A20 20 0 1 1 46.100 48.100"/><path fill="#fff" fill-rule="evenodd" transform="translate(31 35) rotate(0)" d="M0 -10H7.80Q10 -10 10 -7.80V0A10 10 0 1 1 0 -10Z"/></svg>hemovane</a>
 <div class="hc-end"><a href="api/openapi.json">OpenAPI ↗</a><button id="theme"></button></div></div></header>
-<main class="hc-wrap hc-main"><section class="hc-card"><div class="hc-head"><h1>API guide</h1><small>v@version@</small></div><p>Choose a GET route to fill in the request. POST routes are for reference only.</p><div id="routes"></div></section>
+<main class="hc-wrap hc-main"><section class="hc-card"><div class="hc-head"><h1>API guide</h1><small>v@version@</small></div><p>Choose a GET route to fill in the request. POST routes are for reference only.</p><div id="routes">@routes@</div></section>
 <aside class="hc-card" id="try" tabindex="-1"><h2>Try a request</h2><p>Edit the path to change the reading or process ID.</p><form><input aria-label="GET path" name="path" autocomplete="off" value="/api/5/quicklook" spellcheck="false"><button class="hc-primary">Send GET</button></form><p role="status">No request yet.</p><pre tabindex="0" aria-label="Response"></pre><details><summary>Reading names</summary><code id="readings">@readings@</code></details></aside></main>
+<script type="application/json" id="request-policy">@request-policy@</script>
 <script>
 Hemo.theme(document.getElementById('theme'));
 const $=s=>document.querySelector(s),input=$('input'),output=$('pre'),statusLine=$('[role=status]');
-for(const line of (@routes@).trim().split('\n')){
- const [method,path,sample,,note]=line.split('|'),row=document.createElement('article'),verb=document.createElement('strong'),label=document.createElement(method==='GET'?'button':'code'),help=document.createElement('small');
- verb.className='hc-badge '+(method==='POST'?'hc-warn':'hc-ok');verb.textContent=method;label.textContent=path;help.textContent=note;
- if(method==='GET')label.onclick=()=>{input.value=sample;input.focus({preventScroll:true});$('#try').scrollIntoView({block:'nearest'})};
- row.append(verb,label,help);$('#routes').append(row);
-}
+const policy=JSON.parse($('#request-policy').textContent),allow=new RegExp(policy.allow),deny=new RegExp(policy.deny);
+for(const button of document.querySelectorAll('#routes button[data-example]'))
+ button.onclick=()=>{input.value=button.dataset.example;input.focus({preventScroll:true});$('#try').scrollIntoView({block:'nearest'})};
 $('form').onsubmit=async event=>{event.preventDefault();output.textContent='';const send=$('form button'),ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),8000);send.disabled=true;try{
  const path=input.value,base=new URL('.',location.href),url=new URL('.'+path,base);
- if(!/^\/(api\/|metrics$|healthz?$|status$|docs$)/.test(path)||url.origin!==base.origin||!url.pathname.startsWith(base.pathname)||path.includes('\\')||path.includes('..'))throw Error('Use a local API path.');
+ if(!allow.test(path)||deny.test(path)||url.origin!==base.origin||!url.pathname.startsWith(base.pathname))throw Error('Use a local API path.');
  statusLine.textContent='Reading…';const response=await fetch(url,{redirect:'error',cache:'no-store',signal:ctrl.signal}),body=await response.arrayBuffer();
  statusLine.textContent=response.status+' · '+body.byteLength.toLocaleString()+' bytes';const type=response.headers.get('Content-Type')||'',text=new TextDecoder().decode(body);
- output.textContent=type.includes('msgpack')?'MessagePack · binary data':type.includes('json')?JSON.stringify(JSON.parse(text),null,2):text;
+ const display=policy.response.find(rule=>type.includes(rule.match));
+ output.textContent=display?.literal??(display?.pretty?JSON.stringify(JSON.parse(text),null,2):text);
  }catch(error){statusLine.textContent=ctrl.signal.aborted?'Request timed out. Try again.':error.message}finally{clearTimeout(timer);send.disabled=false}};
 </script></body></html>"##

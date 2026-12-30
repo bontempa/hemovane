@@ -1,0 +1,196 @@
+namespace hemovane_chart
+
+// Host handles describe rows, property names and browser strings. The host
+// supplies JSON access, string primitives, and the locale collator only.
+extern service ReportHost {
+    fn number(row: i32, field: i32) -> f64 = "chart_rp_number";
+    fn present(row: i32, field: i32) -> i32 = "chart_rp_present";
+    fn query(row: i32, field: i32) -> i32 = "chart_rp_query";
+    fn compare(a: i32, b: i32, field: i32) -> i32 = "chart_rp_compare";
+    fn string(row: i32, word: std.ffi.CStr, mode: i32) -> i32 = "chart_rp_string";
+    fn group(row: i32) -> i32 = "chart_rp_group";
+    fn total(group: i32, field: i32, value: f64) = "chart_rp_total";
+}
+
+@export("chart_rp_ratio")
+pub fn chart_rp_ratio(n: f64, total: f64) -> f64 {
+    if total > 0.0 { 100.0 * n / total } else { missing() }
+}
+
+@export("chart_rp_fullness")
+pub fn chart_rp_fullness(used: f64, available: f64) -> f64 { chart_rp_ratio(used, used + available) }
+
+@export("chart_rp_sum")
+pub fn chart_rp_sum(n: i32, field: i32) -> f64 needs { ReportHost } {
+    let total = 0.0
+    let seen = false
+    let i = 0i32
+    while i < n {
+        let v = ReportHost.number(i, field)
+        if v == v { total += v; seen = true }
+        i += 1
+    }
+    if seen { total } else { missing() }
+}
+
+@export("chart_rp_any")
+pub fn chart_rp_any(n: i32, field: i32) -> i32 needs { ReportHost } {
+    let i = 0i32
+    while i < n {
+        if ReportHost.present(i, field) != 0 { return 1 }
+        i += 1
+    }
+    0
+}
+
+@export("chart_rp_filter")
+pub fn chart_rp_filter(row: i32, fields: i32) -> i32 needs { ReportHost } {
+    let k = 0i32
+    while k < fields {
+        if ReportHost.query(row, k) != 0 { return 1 }
+        k += 1
+    }
+    0
+}
+
+@export("chart_rp_groups")
+pub fn chart_rp_groups(n: i32, fields: i32) needs { ReportHost } {
+    let i = 0i32
+    while i < n {
+        // The host interns program names; Blood owns group membership,
+        // counting and propagation of missing aggregate inputs.
+        let g = ReportHost.group(i)
+        let count = ReportHost.number(-g, -1)
+        let first = count != count
+        ReportHost.total(g, -1, i.to_f64())
+        ReportHost.total(g, -2, if first { 1.0 } else { count + 1.0 })
+        let k = 0i32
+        while k < fields {
+            let current = ReportHost.number(i, k)
+            let prior = if first { 0.0 } else { ReportHost.number(-g, k) }
+            ReportHost.total(g, k, current + prior)
+            k += 1
+        }
+        i += 1
+    }
+}
+
+priv fn sign(n: f64) -> i32 { if n < 0.0 { -1 } else if n > 0.0 { 1 } else { 0 } }
+
+@export("chart_rp_order")
+pub fn chart_rp_order(a: i32, b: i32, direction: i32, top: i32) -> i32 needs { ReportHost } {
+    let x = ReportHost.number(a, 0)
+    let y = ReportHost.number(b, 0)
+    if top != 0 {
+        // The overview's ranking treats explicit null as zero, while an
+        // omitted metric compares as unordered (then falls back to memory).
+        let cpu = sign(y - x)
+        return if cpu != 0 { cpu } else { sign(ReportHost.number(b, 1) - ReportHost.number(a, 1)) }
+    }
+    let px = ReportHost.present(a, 0)
+    let py = ReportHost.present(b, 0)
+    if px == 0 || py == 0 { return py - px }
+    direction * (if x == x && y == y { sign(x - y) } else { ReportHost.compare(a, b, 0) })
+}
+
+@export("chart_rp_page")
+pub fn chart_rp_page(page: i32, rows: i32, size: i32) -> i32 {
+    let last = if rows == 0 { 0 } else { (rows - 1) / size }
+    if page < 0 { 0 } else if page > last { last } else { page }
+}
+
+priv fn word(i: i32, text: std.ffi.CStr, mode: i32) -> bool needs { ReportHost } {
+    ReportHost.string(i, text, mode) != 0
+}
+
+@export("chart_rp_tone")
+pub fn chart_rp_tone(i: i32) -> i32 needs { ReportHost } {
+    if word(i, c"running|healthy|up|fine|ok|live|online|ready|sent|connected", 5) { return 1 }
+    if word(i, c"failed|error|down|critical|offline|unhealthy|failing", 5) { return 2 }
+    if word(i, c"warning|careful|waiting|degraded", 5) { 3 } else { 0 }
+}
+
+@export("chart_rp_severity")
+pub fn chart_rp_severity(i: i32) -> i32 needs { ReportHost } {
+    if word(i, c"critical", 0) { 0 } else if word(i, c"warning", 0) { 1 } else if word(i, c"careful", 0) { 2 } else { -1 }
+}
+
+@export("chart_rp_alert")
+pub fn chart_rp_alert(n: i32) -> i32 needs { ReportHost } {
+    let temp = word(-1, c"temperature", 0)
+    let cpu = word(-1, c"cpu", 0)
+    let i = 0i32
+    while i < n {
+        if ReportHost.query(i, 0) != 0 || temp && word(i, c"temperature.", 2) || cpu && word(i, c"cpu.", 2) { return i }
+        i += 1
+    }
+    -1
+}
+
+@export("chart_rp_limit")
+pub fn chart_rp_limit(enabled: i32) -> i32 needs { ReportHost } {
+    if enabled == 0 { return 0 }
+    if word(0, c"temperature", 0) { return 1 }
+    if word(0, c"disk", 0) { return 2 }
+    if word(0, c"folder", 0) { return 3 }
+    if word(0, c"load", 2) || word(0, c"raid", 2) || word(0, c"drive", 2) || word(0, c"process", 2) { 4 } else { 5 }
+}
+
+priv fn virtual(i: i32) -> bool needs { ReportHost } {
+    word(i, c"veth|br-|docker|virbr|vmnet|vnet|bridge|awdl|llw|gif|stf", 6) || word(i, c"br", 4) || word(i, c"lo", 1)
+}
+
+@export("chart_rp_link")
+pub fn chart_rp_link(now: f64, since: f64, seen: i32, wifi: i32, rx: f64, tx: f64, old_in: f64, old_out: f64, new_in: f64, new_out: f64) -> f64 needs { ReportHost } {
+    if wifi != 0 || !virtual(0) || !(rx < 1024.0 && tx < 1024.0) || new_in > old_in || new_out > old_out { return missing() }
+    if since == since { since } else if seen != 0 { now } else { now - 60000.0 }
+}
+
+@export("chart_rp_quiet")
+pub fn chart_rp_quiet(now: f64, since: f64) -> i32 { if now - since >= 60000.0 { 1 } else { 0 } }
+
+@export("chart_rp_mount")
+pub fn chart_rp_mount(short: i32, repeat: i32, read_only: i32, fullness: f64) -> i32 {
+    if short == 0 || (repeat == 0 && read_only == 0 && fullness == fullness) { 1 } else { 0 }
+}
+
+priv fn missing() -> f64 { let zero = 0.0; zero / zero }
+
+@export("chart_rp_forecast")
+pub fn chart_rp_forecast(days: f64, trend: i32) -> i32 {
+    if days != days { return if trend != 0 { 1 } else { 0 } }
+    if days == 0.0 { 2 } else if days < 1.0 { 3 } else { 4 }
+}
+
+@export("chart_rp_cap")
+pub fn chart_rp_cap(rows: i32, short: i32, limit: i32) -> i32 { if short != 0 && rows > limit { limit } else { rows } }
+
+@export("chart_rp_column")
+pub fn chart_rp_column(required: i32, missing: i32, observed: i32) -> i32 {
+    if required != 0 || missing == 0 && observed != 0 { 1 } else { 0 }
+}
+
+@export("chart_rp_alert_row")
+pub fn chart_rp_alert_row(row: i32, past: i32) -> i32 needs { ReportHost } {
+    if ReportHost.present(row, 0) == past { 1 } else { 0 }
+}
+
+@export("chart_rp_running")
+pub fn chart_rp_running(n: i32) -> f64 needs { ReportHost } {
+    let i = 0i32
+    let seen = false
+    let count: f64 = 0.0
+    while i < n {
+        if ReportHost.present(i, 0) != 0 {
+            seen = true
+            if chart_rp_tone(i) == 1 { count += 1.0 }
+        }
+        i += 1
+    }
+    if seen { count } else { missing() }
+}
+
+@export("chart_rp_capacity")
+pub fn chart_rp_capacity(limit: f64, cores: i32, memory: f64, cpu: i32) -> f64 {
+    if limit > 0.0 { limit } else if cpu == 0 { memory } else if cores == 0 { 100.0 } else { 100.0 * cores.to_f64() }
+}

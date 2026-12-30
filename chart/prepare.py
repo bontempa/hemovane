@@ -1,0 +1,155 @@
+"""Build the pinned client and compact the single-executable dashboard."""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+
+root = Path(__file__).resolve().parent.parent
+chart = root / 'chart'
+MAGIC = b'\x00asm\x01\x00\x00\x00'
+
+
+def lz4_block(source):
+    """Emit a deterministic LZ4 block using the latest four-byte match."""
+    block, last = bytearray(), {}
+    anchor = pos = 0
+    size = len(source)
+
+    def lengths(n):
+        if n >= 15:
+            extra, rest = divmod(n - 15, 255)
+            block.extend(b'\xff' * extra)
+            block.append(rest)
+
+    # LZ4 keeps the last five bytes literal and starts the last match at
+    # least twelve bytes from the end, even if more bytes could match.
+    while pos + 12 <= size:
+        key = source[pos:pos + 4]
+        previous = last.get(key, -65536)
+        last[key] = pos
+        offset = pos - previous
+        if offset > 65535:
+            pos += 1
+            continue
+        end = pos + 4
+        while end < size - 5 and source[end] == source[end - offset]:
+            end += 1
+        literal, match = pos - anchor, end - pos - 4
+        block.append((min(literal, 15) << 4) | min(match, 15))
+        lengths(literal)
+        block.extend(source[anchor:pos])
+        block.extend(offset.to_bytes(2, 'little'))
+        lengths(match)
+        for i in range(pos + 1, end):
+            last[source[i:i + 4]] = i
+        anchor = pos = end
+
+    literal = size - anchor
+    block.append(min(15, literal) << 4)
+    lengths(literal)
+    block.extend(source[anchor:])
+    return block
+
+
+def packed_wasm(binary):
+    def leb(n):
+        value = bytearray()
+        while n >= 128:
+            value.append((n & 127) | 128)
+            n >>= 7
+        value.append(n)
+        return value
+
+    # Keep the embed a valid WASM module. Its sole custom section contains
+    # the uncompressed length (u32 LE) and a lossless block of the chart.
+    name = b'hemovane.chart.lz4'
+    section = leb(len(name)) + name + len(binary).to_bytes(4, 'little') + lz4_block(binary)
+    return MAGIC + b'\x00' + leb(len(section)) + section
+
+
+def esbuild_tool():
+    manifest = json.loads((chart / 'package.json').read_text(encoding='utf-8'))
+    version = manifest['devDependencies']['esbuild']
+    esbuild = os.environ.get('ESBUILD') or str(chart / 'node_modules/.bin/esbuild')
+    try:
+        actual = subprocess.check_output([esbuild, '--version'], text=True).strip()
+    except FileNotFoundError:
+        raise SystemExit('missing esbuild: run npm ci --prefix chart --include=dev --ignore-scripts or set ESBUILD') from None
+    if actual != version:
+        raise SystemExit(f'expected esbuild {version}, got {actual}')
+    return esbuild
+
+
+def minify(esbuild, script):
+    # A closed scope lets the minifier shorten app-wide bindings. Shared Hemo
+    # and the VIEW_SETTINGS config binding are read, not bundled or renamed.
+    packed = subprocess.check_output([
+        esbuild, '--loader=js', '--charset=utf8', '--format=iife', '--minify',
+    ], input=script.encode('utf-8')).decode('utf-8')
+    if not packed.strip() or '"##' in packed or '</script' in packed.lower():
+        raise SystemExit('minified script is not safe to embed in the dashboard literal')
+    return packed
+
+
+def compact_dashboard(esbuild):
+    """Minify the app script without touching its HTML markup."""
+    source = (root / 'page.blood').read_text(encoding='utf-8')
+    start = 'const DASHBOARD_SOURCE: str = r##"'
+    if source.count(start) != 1:
+        raise SystemExit('expected one dashboard source literal')
+    template, delimiter, _ = source.split(start, 1)[1].partition('"##')
+    head, opening, tail = template.rpartition('\n<script>\n')
+    script, closing, rest = tail.partition('</script>')
+    if not (delimiter and opening and closing and rest == '</body></html>\n'
+            and head.count('@chart-wasm@') == 1):
+        raise SystemExit('unexpected dashboard script boundaries')
+    return head + opening + minify(esbuild, script) + closing + rest
+
+
+def compact_shared_dashboard_script(esbuild):
+    """Derive the Vane dashboard asset from the verified upstream snapshot."""
+    snapshot = root / 'hemocore'
+    ui = (snapshot / 'ui.blood').read_bytes()
+    lines = (snapshot / 'SHA256SUMS').read_text(encoding='ascii').splitlines()
+    hashes = [fields[0] for fields in map(str.split, lines) if fields[1:] == ['ui.blood']]
+    if hashes != [hashlib.sha256(ui).hexdigest()]:
+        raise SystemExit('hemocore/ui.blood does not match the snapshot checksum')
+    marker = 'pub const SCRIPT: str = r##"<script>\n'
+    source = ui.decode('utf-8')
+    if source.count(marker) != 1:
+        raise SystemExit('expected one shared classic script')
+    script, end, _ = source.split(marker, 1)[1].partition('</script>\n"##')
+    if not end or '</script' in script.lower():
+        raise SystemExit('unexpected shared script boundaries')
+    return '<script>\n' + minify(esbuild, script) + '</script>\n'
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('wasm', type=Path, help='path for the compiled WASM')
+parser.add_argument('--embed', action='store_true', help='generate the compact dashboard and WASM native input')
+args = parser.parse_args()
+if args.embed:
+    esbuild = esbuild_tool()
+    dashboard = compact_dashboard(esbuild)
+    shared_script = compact_shared_dashboard_script(esbuild)
+wasm = args.wasm.resolve()
+wasm.parent.mkdir(parents=True, exist_ok=True)
+subprocess.run([
+    'blood', 'build', 'hemovane_chart.chart_duration', '--emit', 'cdylib',
+    '--target', 'wasm32-unknown-unknown', '--opt', 'z', '--lto', 'full', '-o', str(wasm),
+], cwd=chart, check=True)
+if args.embed:
+    binary = wasm.read_bytes()
+    if not binary.startswith(MAGIC):
+        raise SystemExit('expected a compiled WebAssembly module')
+    generated = root / 'chart_asset.generated.blood'
+    temporary = generated.with_suffix('.tmp')
+    encoded = base64.b64encode(packed_wasm(binary)).decode('ascii')
+    temporary.write_text(f'namespace hemovane\n\nconst CHART_WASM: str = "{encoded}"\n'
+                         f'const SHARED_DASHBOARD_SCRIPT: str = r##"{shared_script}"##\n'
+                         f'const PAGE: str = r##"{dashboard}"##\n', encoding='utf-8')
+    temporary.replace(generated)

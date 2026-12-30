@@ -106,6 +106,15 @@ priv fn graph_open(dir: str, mut state: Served) -> Vec<kv.KvDb> needs { std.sys.
     stores
 }
 
+priv fn graph_start(dir: str, mut state: Served) -> Vec<kv.KvDb> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Usage } {
+    let stores = graph_open(dir, mut state)
+    if state.policy.history && !dir.is_empty() && stores.is_empty() {
+        graph_close(move stores)
+        fail Usage { message: "cannot open graph history; restore or migrate it before restarting" }
+    }
+    move stores
+}
+
 priv fn graph_close(move stores: Vec<kv.KvDb>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     for db in move stores {
         let start = std.sys.Clock.now()

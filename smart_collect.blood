@@ -1,0 +1,106 @@
+/// The installed timer runs this collector; smartctl only supplies scan and report bytes.
+namespace hemovane
+
+const SMART_MAX: u64 = 1048576
+
+priv fn smart_word(s: str, slash: bool) -> bool {
+    if s.is_empty() || s.len() > 255 { return false }
+    for c in std.bytes.of_str(s) {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 45 || c == 46 || c == 44 || (slash && c == 47)) { return false }
+    }
+    true
+}
+
+pub struct SmartProbe {
+    pub name: str
+    pub args: Vec<str>
+}
+
+priv fn smart_probe(line: str) -> Option<SmartProbe> {
+    let fields = words(line)
+    if fields.len() < 3 || fields[1] != "-d" { return .None }
+    let dev = fields[0]
+    let kind = fields[2]
+    if !dev.starts_with("/dev/") || !smart_word(dev, true) || !smart_word(kind, false) || kind.starts_with("-") { return .None }
+    let parts = dev.split("/")
+    for i in 1..parts.len() {
+        if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." { return .None }
+    }
+    let name = parts[parts.len() - 1].clone()
+    // --scan calls ordinary ATA drives scsi too. Keep autodetection for those.
+    let args: Vec<str> = ["smartctl", "--json", "-n", "standby", "-a"]
+    if kind != "scsi" { args.push("-d"); args.push(kind.clone()) }
+    args.push(dev.clone())
+    .Some(SmartProbe { name: move name, args: move args })
+}
+
+priv fn smart_metric(mut j: std.json.Writer, group: str, key: str, n: Option<u64>) {
+    if n is .Some(value) { j.key(group); j.begin_object(); j.field_u64(key, value); j.end_object() }
+}
+
+priv fn smart_sector(mut j: std.json.Writer, id: u64, n: Option<u64>) {
+    if n is .Some(value) {
+        j.begin_object(); j.field_u64("id", id); j.key("raw"); j.begin_object()
+        j.field_u64("value", value); j.end_object(); j.end_object()
+    }
+}
+
+/// Project only fields consumed by read_drives. Dropping unrecognized data (including
+/// nested records and messages) is safer than trying to enumerate device identifiers.
+priv fn smart_public_record(name: str, report: str, code: u64) -> str fails { std.json.Bad } {
+    // Bit 1 includes standby and failed opens. Higher bits can mean real drive failure.
+    if report.is_empty() || report.len() > SMART_MAX || (code & 3) != 0 { return "" }
+    let stream = std.json.Cursor.new(report)
+    stream.skip_value()?
+    if !stream.at_end() { return "" }
+    let root = std.json.Cursor.new(report)
+    let .Some(status) = root.opt_field("smart_status")? else { return "" }
+    if status.kind()? != .Object { return "" }
+    let .Some(d) = parse_drive(name, std.bytes.of_str(report))? else { return "" }
+    let .Some(healthy) = d.healthy else { return "" }
+    let j = std.json.Writer.new()
+    j.begin_object()
+    if !d.model.is_empty() { j.field_str("model_name", d.model) }
+    j.key("smart_status"); j.begin_object(); j.field_bool("passed", healthy); j.end_object()
+    smart_metric(mut j, "temperature", "current", d.celsius)
+    smart_metric(mut j, "power_on_time", "hours", d.hours)
+    if d.reallocated.is_some() || d.pending.is_some() {
+        j.key("ata_smart_attributes"); j.begin_object(); j.key("table"); j.begin_array()
+        smart_sector(mut j, 5, d.reallocated); smart_sector(mut j, 197, d.pending)
+        j.end_array(); j.end_object()
+    }
+    j.end_object()
+    j.finish()
+}
+
+priv fn smart_capture(args: Vec<str>) -> Option<Outcome> needs { std.sys.Process, std.sys.Clock } {
+    let job = send_errand(args, "", SMART_MAX, std.sys.Clock.now(), 30) ?? return .None
+    defer end_errand(move job)
+    while true {
+        if poll_errand(mut job, std.sys.Clock.now()) is .Some(value) { return .Some(value) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn smart_publish(path: str, value: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let file = std.sys.AtomicFile.create(path, 384) ?? return false
+    if (try file.write_all(std.bytes.of_str("$value\n"))).is_err() || (try std.os.fchmod(file.borrow_fd().raw_fd(), 420)).is_err() {
+        std.sys.AtomicFile.abort(move file)
+        return false
+    }
+    (try std.sys.AtomicFile.commit_durable(move file, .Ordered)).is_ok()
+}
+
+priv fn smart_collect(dir: str) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let scan = smart_capture(["smartctl", "--scan"]) ?? return 1
+    if scan.code != 0 { return 1 }
+    let failed = false
+    for line in scan.text.lines() {
+        let probe = smart_probe(line) ?? continue
+        let report = smart_capture(probe.args) ?? continue
+        let value = smart_public_record(probe.name, report.text, report.code) ?? ""
+        if !value.is_empty() && !smart_publish("$dir/${probe.name}.json", value) { failed = true }
+    }
+    if failed { 1 } else { 0 }
+}

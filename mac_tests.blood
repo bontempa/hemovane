@@ -13,11 +13,14 @@ test "Darwin reader: total and core times share a denominator" {
 
 test "Darwin reader: pressure is not a percentage; GPU and battery fields stay optional" {
     let s = empty_sample(1)
-    mac_rows(mut s, "ram\t1000\t600\t100\t80\t25\t145\t510\t340\npressure\twarning\nthermal\tfair\nswap\t100\t70\npaging\t19\t20\ngpu\tchip\t23\t-1\nbattery\tInternal\t4\t5\t1\n")
+    mac_rows(mut s, "ram\t1000\t5\t129\t9\t20\t16\t5\t20\t102\t68\npressure\t2\nthermal\t1\nswap\t100\t70\npaging\t5\t19\t20\ngpu\tchip\t23\t-1\ngpu\tmissing\t-1\t-1\nbattery\tInternal\t4\t5\t1\nbattery\tunknown\t4\t0\t-1\n")
     assert s.memory.available == 220 && s.memory.swap_free == 70
+    assert s.memory.cached == 145 && s.memory.free == 25 && s.memory.active == 510 && s.memory.inactive == 340
+    assert s.kernel.swap_in == .Some(95) && s.kernel.swap_out == .Some(100)
     assert s.kernel.conditions.thermal == "fair" && s.kernel.conditions.pressure == "warning"
     assert s.hardware.now.gpus[0].busy == .Some(230) && s.hardware.now.gpus[0].memory_used is .None
     assert s.hardware.now.batteries[0].charge == 800 && s.hardware.now.batteries[0].charging
+    assert s.hardware.now.batteries.len() == 1 && s.hardware.now.gpus.len() == 1
     let j = std.json.Writer.new()
     j.begin_object()
     mac_conditions_json(mut j, s.kernel.conditions)
@@ -29,11 +32,50 @@ test "Darwin reader: pressure is not a percentage; GPU and battery fields stay o
 
 test "Darwin reader: long link counters, disk nanoseconds, mounts with spaces" {
     let s = empty_sample(0)
-    mac_rows(mut s, "net\ten0\t5000000000\t123\t1\t10000000000\t11\t5\t4\ndisk\tdisk0\t300\t500\t30\t10\t41000000\t5000000\t20\nfs\t/Volumes/My Files\tapfs\t2048\t1000\t1048\t0\t/dev/disk2\nfs\t/Volumes/Other\tapfs\t2048\t1000\t1048\t1\t/dev/disk2\n")
+    mac_rows(mut s, "net\ten0\t5000000000\t123\t1\t10000000000\t11\t5\t4\t1\t0\nnet\tlo0\t3\t4\t1\t5\t0\t0\t1\t1\t1\ndisk\tdisk0\t300\t500\t30\t10\t41000000\t5000000\t20\tDriver\ndisk\t\t1\t2\t3\t4\t5\t6\t21\tFallback\nfs\t/Volumes/My Files\tapfs\t4\t2\t2\t0\t/dev/disk2\t512\t0\t1\t1000\nfs\t/Volumes/Other\tapfs\t4\t2\t2\t1\t/dev/disk2\t512\t0\t1\t1000\nfs\t/System/Volumes/Hidden\tapfs\t4\t2\t2\t0\t/dev/disk3\t512\t1\t1\t1000\nfs\t/System/Volumes/Data\tapfs\t4\t2\t2\t0\t/dev/disk4\t512\t1\t1\t900\nfs\t/Volumes/NoUsage\tapfs\t4\t2\t2\t0\t/dev/disk5\t512\t0\t-1\t0\nfs\t/Volumes/Remote\tsmbfs\t4\t2\t1\t0\t//remote/fixture\t512\t0\t0\t0\nip\t127.0.0.1\t1\t1\nip\t192.0.2.1\t1\t0\nip\t192.0.2.2\t0\t0\n")
     assert s.network[0].speed == 10000000000 && s.network[0].input == 5000000000
+    assert s.network.len() == 1 && s.network[0].up
     assert s.disks[0].read_ns == 41000000 && s.disks[0].writes == 10
+    assert s.disks[1].name == "Fallback-21"
     assert s.filesystems[0].path == "/Volumes/My Files" && s.filesystems[0].first
     assert !s.filesystems[1].first && s.filesystems[1].read_only
+    assert s.filesystems.len() == 4 && s.filesystems[0].used == 1000 && s.filesystems[0].total == 2048
+    assert s.filesystems[2].path == "/System/Volumes/Data" && s.filesystems[3].used == 1024 && s.filesystems[3].available == 512
+    assert s.kernel.machine.addresses == ["192.0.2.1"]
+    mac_rows(mut s, "load\t${1.125f64.to_bits()}\t${0.5f64.to_bits()}\t${2.0f64.to_bits()}\nuptime\t120400000000\n")
+    assert s.load == "1.12 0.50 2.00" && s.uptime == 120
+}
+
+test "Darwin process policy binds authorization to PID, start, both owners and process kind" {
+    let target = [42u64, 123456789, 501, 501, 0, 0, 20]
+    assert mac_target_rule(42, 123456789, 51, 501, target) == 0
+    assert mac_target_rule(42, 123456790, 51, 501, target) == 3
+    assert mac_target_rule(43, 123456789, 51, 501, target) == 3
+    assert mac_target_rule(42, 123456789, 42, 501, target) == 1
+    assert mac_target_rule(1, 123456789, 51, 501, target) == 1
+    assert mac_target_rule(42, 0, 51, 501, target) == 1
+    assert mac_target_rule(42, 123456789, 51, 0, target) == 1
+    assert mac_target_rule(42, 123456789, 51, 502, target) == 1
+    target[3] = 502
+    assert mac_target_rule(42, 123456789, 51, 501, target) == 1
+    target[3] = 501
+    target[4] = 1
+    assert mac_target_rule(42, 123456789, 51, 501, target) == 1
+    target[4] = 0
+    target[5] = 1
+    assert mac_target_rule(42, 123456789, 51, 501, target) == 3
+}
+
+test "Darwin PROCARGS2 includes only bounded argv, not executable metadata or environment" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes([2u8, 0, 0, 0])
+    raw.push_str("/private/path"); raw.push_bytes([0u8, 0, 0])
+    raw.push_str("tool"); raw.push_byte(0); raw.push_str("argument"); raw.push_byte(0)
+    raw.push_str("PRIVATE_ENV=secret"); raw.push_byte(0)
+    assert mac_command(raw.view_of(), 4096) == "tool argument"
+    assert mac_command(raw.view_of(), 6) == "tool a"
+    assert mac_command(raw.view_of()[0..5], 4096).is_empty()
+    assert mac_command(raw.view_of()[0..22], 4096).is_empty()
 }
 
 test "Darwin reader: a disabled source never reaches the native reader" {

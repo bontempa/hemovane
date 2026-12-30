@@ -1,0 +1,172 @@
+namespace hemovane_chart
+
+// The host supplies wire scalars and keeps the opaque rows for rendering. NaN
+// means missing. Cache calls are insertion-ordered storage primitives only.
+extern service HistoryHost {
+    fn read(group: i32, row: i32, field: i32) -> f64 = "history_read";
+    fn emit(group: i32, row: i32, value: f64) = "history_emit";
+    fn cache(op: i32, key: f64, value: f64) -> f64 = "history_cache";
+}
+
+const POINT: i32 = 0
+const MINUTE: i32 = 1
+const FILESYSTEM: i32 = 2
+const PROJECTED: i32 = 3
+const ACTIVITY: i32 = 4
+const WINDOW: i32 = 5
+
+priv fn missing_value() -> f64 { std.f64.sqrt(-1.0) }
+
+@export("history_span")
+pub fn history_span(span: i32, alert: f64) -> i32 { if known(alert) { 2 } else { span } }
+
+@export("history_bounds")
+pub fn history_bounds(span: i32, now: f64, alert: f64, adjusted: i32, start: f64, end: f64, edge: i32) -> f64 {
+    if known(alert) { return if edge == 0 { alert } else { alert + 60.0 } }
+    if adjusted != 0 { return if edge == 0 { start } else { end } }
+    let clock = if known(now) { now } else { 0.0 }
+    if edge == 0 { clock - duration(span) } else { clock }
+}
+
+@export("history_step")
+pub fn history_step(step: f64) -> f64 { if known(step) && step != 0.0 { step } else { 5.0 } }
+
+@export("history_project")
+pub fn history_project(points: i32, minutes: i32, mounts: i32, span: i32, now: f64, alert: f64) needs { HistoryHost } {
+    let exact = known(alert)
+    if exact && alert_state(alert, now, 1, 0, 1, 1) != 6 { return }
+    if !known(now) { return }
+    let start = now - duration(span)
+    let last = points - 1
+    while last >= 0 && !known(HistoryHost.read(POINT, last, 0)) { last -= 1 }
+    // Detect the old format on the last valid point, not on a null reading or
+    // on the last point visible in a brushed window. Explicit null is modern.
+    let legacy = last >= 0 && span != 2 && HistoryHost.read(POINT, last, 1) == 0.0
+    let missing = missing_value()
+    if legacy {
+        let high = missing
+        for i in 0i32..mounts {
+            if HistoryHost.read(FILESYSTEM, i, 0) != 0.0 { continue }
+            let used = HistoryHost.read(FILESYSTEM, i, 1)
+            let available = HistoryHost.read(FILESYSTEM, i, 2)
+            if used + available <= 0.0 || !known(used) || !known(available) { continue }
+            let full = 100.0 * used / (used + available)
+            if !known(high) || full > high { high = full }
+        }
+        if known(high) { HistoryHost.cache(1, HistoryHost.read(POINT, last, 0), high) }
+        while HistoryHost.cache(2, 0.0, 0.0) > 3600.0 { HistoryHost.cache(3, 0.0, 0.0) }
+    }
+    for i in 0i32..points {
+        let at = HistoryHost.read(POINT, i, 0)
+        if !in_window(at, start, now, false) { continue }
+        if exact {
+            if at != alert { continue }
+            let any = false
+            for s in 2i32..13i32 {
+                if known(HistoryHost.read(POINT, i, s)) { any = true; break }
+            }
+            if !any { continue }
+        }
+        // Emit untouched modern rows; legacy rows carry the cached overlay,
+        // including a cache miss that must mask a preexisting storage value.
+        if legacy { HistoryHost.emit(POINT, i, HistoryHost.cache(0, at, 0.0)) }
+        else { HistoryHost.emit(PROJECTED, i, 0.0) }
+    }
+    for i in 0i32..minutes {
+        let at = HistoryHost.read(MINUTE, i, 0)
+        if in_window(at, start, now, true) && (!exact || at == alert) { HistoryHost.emit(MINUTE, i, 0.0) }
+    }
+}
+
+@export("history_window")
+pub fn history_window(n: i32, adjusted: i32, start: f64, end: f64) needs { HistoryHost } {
+    if adjusted == 0 { HistoryHost.emit(WINDOW, -1, 0.0); return }
+    for i in 0i32..n {
+        if in_window(HistoryHost.read(PROJECTED, i, 0), start, end, false) {
+            HistoryHost.emit(WINDOW, i, 0.0)
+        }
+    }
+}
+
+@export("history_enabled")
+pub fn history_enabled(capability: i32) -> i32 { if capability == 0 { 0 } else { 1 } }
+
+@export("history_toolbar")
+pub fn history_toolbar(enabled: i32, plots: i32, alert: f64, adjusted: i32, now: f64, paused: i32) -> i32 {
+    if enabled == 0 || plots == 0 || known(alert) { 0 }
+    else if adjusted != 0 { 1 }
+    else if !known(now) { 2 }
+    else if paused != 0 { 3 }
+    else { 4 }
+}
+
+@export("history_activity_mode")
+pub fn history_activity_mode(enabled: i32, n: i32, tab: i32, alert: f64) -> i32 {
+    // Page tab order: overview, processes, containers, storage, network, hardware, alerts.
+    if enabled == 0 || n == 0 || !(tab == 0 || tab == 1 || tab == 3 || tab == 5) { 0 }
+    else if known(alert) { 2 }
+    else { 1 }
+}
+
+@export("history_activity")
+pub fn history_activity(n: i32, chosen: f64, mode: i32) -> i32 needs { HistoryHost } {
+    if mode == 0 || n <= 0 { return -1 }
+    if mode == 2 { return 0 }
+    let selected = -1i32
+    let with_jobs = missing_value()
+    let without_jobs = missing_value()
+    for i in 0i32..n {
+        if selected < 0 && chosen == HistoryHost.read(ACTIVITY, i, 0) { selected = i }
+        let with = HistoryHost.read(ACTIVITY, i, 1)
+        let without = HistoryHost.read(ACTIVITY, i, 2)
+        if known(with) && (!known(with_jobs) || with > with_jobs) { with_jobs = with }
+        if known(without) && (!known(without_jobs) || without > without_jobs) { without_jobs = without }
+    }
+    HistoryHost.emit(ACTIVITY, 0, with_jobs)
+    HistoryHost.emit(ACTIVITY, 1, without_jobs)
+    if selected < 0 {
+        HistoryHost.emit(ACTIVITY, 2, missing_value())
+        n - 1
+    } else { selected }
+}
+
+@export("history_choose")
+pub fn history_choose(n: i32, i: i32) -> f64 needs { HistoryHost } {
+    if i >= 0 && i < n { HistoryHost.read(ACTIVITY, i, 0) } else { missing_value() }
+}
+
+@export("history_alert")
+pub fn history_alert(alert: f64, now: f64, enabled: i32, paused: i32, rows: i32, minutes: i32) -> i32 needs { HistoryHost } {
+    let peaks = 0i32
+    for i in 0i32..minutes {
+        if HistoryHost.read(ACTIVITY, i, 3) != 0.0 || HistoryHost.read(ACTIVITY, i, 4) != 0.0 { peaks = 1; break }
+    }
+    alert_state(alert, now, enabled, paused, rows, peaks)
+}
+
+// -1 means no rows; negative indices below -1 announce the reading but
+// hide the visual cursor. Exact mode always selects and shows the first row.
+@export("history_inspect")
+pub fn history_inspect(n: i32, i: i32, action: i32, clear: i32, alert: f64) -> i32 {
+    if n <= 0 { return -1 }
+    if known(alert) { return 0 }
+    if clear != 0 { return -1 - n }
+    reading_index(n, i, action)
+}
+
+@export("history_tick_format")
+pub fn history_tick_format(span: i32, width: f64) -> i32 {
+    if span == 2 { 0 } else if width < 600.0 { 1 } else { 2 }
+}
+
+// Event provenance and pointer capture belong to the browser. This policy
+// chooses which eligible gestures inspect, clear, or brush a chart.
+@export("history_pointer")
+pub fn history_pointer(event: i32, slider: i32, alert: f64, primary: i32, left: i32, mouse: i32, owns: i32, brushing: i32, focus_visible: i32) -> i32 {
+    if slider == 0 { return 0 }
+    match event {
+        0 => if !known(alert) && primary != 0 && left != 0 { 2 } else { 0 },
+        1 => if primary == 0 { 0 } else if owns != 0 { 2 } else if mouse != 0 { 1 } else { 0 },
+        _ => if mouse != 0 && brushing == 0 && focus_visible == 0 { 1 } else { 0 },
+    }
+}

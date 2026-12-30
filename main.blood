@@ -142,6 +142,10 @@ priv fn run() -> u8 needs { std.sys.Process, std.sys.Dns, std.sys.Random, std.sy
         if password_helper(std.os.args()) is .Some(status) { return status }
         if check_helper(std.os.args()) is .Some(status) { return status }
         let args = std.os.args()
+        if args.len() == 1 && args[0] == "--collect-smart" {
+            let dir = std.sys.Env.var_non_empty("RUNTIME_DIRECTORY") ?? "/run/hemovane/smart"
+            return smart_collect(dir)
+        }
         if args.len() == 2 && args[0] == "--terminal-login" { return terminal_login(args[1])? }
         let s = parse_args(args)?
         let core = core_sort(args)

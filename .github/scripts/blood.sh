@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Source on Ubuntu 24.04, on the native runner for each architecture.
 set -euo pipefail
-version=0.0.25
+version=0.0.28
 case $(uname -m) in
-  x86_64) arch=x86_64; digest=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;;
-  aarch64) arch=arm64; digest=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;;
+  x86_64) arch=x86_64; digest=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
+  aarch64) arch=arm64; digest=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;;
   *) exit 1 ;;
 esac
 sdk=$(mktemp -d)
@@ -26,5 +26,5 @@ export PATH="$sdk:/usr/lib/llvm-18/bin:$PATH" BLOOD_CPU=generic
 export BLOOD_CC=/usr/bin/clang-18 BLOOD_CACHE_DIR="$HOME/.cache/blood"
 mkdir -p -m 700 "$BLOOD_CACHE_DIR"
 chmod 700 "$BLOOD_CACHE_DIR"
-blood --version
+blood --version | awk -v version="$version" 'NR == 1 { print; match_version = ($2 == version) } END { exit !match_version }'
 blood pkg fetch

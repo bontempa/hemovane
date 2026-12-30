@@ -1,0 +1,7 @@
+{
+  "name": "hemovane-dashboard-build",
+  "private": true,
+  "devDependencies": {
+    "esbuild": "0.27.0"
+  }
+}

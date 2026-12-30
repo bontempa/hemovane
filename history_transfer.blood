@@ -1,0 +1,128 @@
+/// Offline graph-store transfer. Build this entry once with each KV version.
+namespace hemovane
+
+priv const GRAPH_TRANSFER_LIMIT: u64 = 1048576
+priv const GRAPH_TRANSFER_MAGIC: str = "VaneKV1\n"
+
+priv fn transfer_policy(value: [u8]) -> bool fails { std.json.Bad } {
+    let policy = std.text.from_utf8_lossy(value)
+    if !policy.starts_with("[") { return false }
+    let cursor = std.json.Cursor.new(policy)
+    let skip: Vec<str> = []
+    while cursor.next_elem()? is .Some(entry) { skip.push(entry.as_str()?) }
+    value.eq(std.bytes.of_str(std.json.encode(skip)))
+}
+
+priv fn transfer_row(key: [u8], value: [u8]) -> bool {
+    if key.eq(b"v1") {
+        if value.len() > 4096 { return false }
+        return transfer_policy(value) ?? false
+    }
+    if key.len() < 2 || key.len() > 5 { return false }
+    let daily = key[0] == 100
+    if !daily && key[0] != 104 { return false }
+    if value.len() != (if daily { 184 } else { 168 }) { return false }
+    let at = wire_be(value, 0, 8)
+    if (daily && at % 60 != 0) || !key.eq(std.bytes.of_str(graph_key(at, daily))) { return false }
+    let fields: u64 = if daily { 11 } else { 20 }
+    for i in 0..fields {
+        if !std.f64.from_bits(wire_be(value, 8 + 8 * i, 8)).is_finite() { return false }
+    }
+    if daily {
+        for i in 0..11 { if wire_be(value, 96 + 8 * i, 8) == std.u64.MAX { return false } }
+    }
+    true
+}
+
+priv fn transfer_snapshot(db: kv.KvDb) -> std.bytes.Bytes needs { std.sys.Fs } fails { kv.Error } {
+    db.fsck()?
+    let rows = db.scan(.None, .None)?
+    if rows.len() < 2 || rows.len() > 5041 { fail kv.Error.Corrupt }
+    let out = std.bytes.Bytes.with_capacity(128 + rows.len() * 196)
+    out.push_str(GRAPH_TRANSFER_MAGIC)
+    out.push_u32_be(rows.len().to_u32())
+    let policy = false
+    for row in rows {
+        if !transfer_row(row.key, row.value) { fail kv.Error.Corrupt }
+        if row.key[..].eq(b"v1") { policy = true }
+        out.push_u32_be(row.key.len().to_u32())
+        out.push_u32_be(row.value.len().to_u32())
+        out.push_bytes(row.key)
+        out.push_bytes(row.value)
+    }
+    if !policy || out.len() > GRAPH_TRANSFER_LIMIT { fail kv.Error.Corrupt }
+    out
+}
+
+priv fn transfer_read(dir: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { kv.Error } {
+    // Do not let KV bootstrap a missing source. Open only a quiesced COPY:
+    // recovery/locking in older readers can modify its files.
+    let _ = std.sys.Fs.stat("$dir/CURRENT") ?? fail kv.Error.Io
+    let db = kv.KvDb.open_with(dir, graph_config())?
+    let result = try transfer_snapshot(db)
+    db.close()?
+    result?
+}
+
+priv fn transfer_batch(src: [u8]) -> kv.WriteBatch fails { kv.Error } {
+    if src.len() < 12 || !src[..8].eq(std.bytes.of_str(GRAPH_TRANSFER_MAGIC)) { fail kv.Error.Corrupt }
+    let count = wire_be(src, 8, 4)
+    if count < 2 || count > 5041 { fail kv.Error.Corrupt }
+    let seen: Map<str, bool> = Map.new()
+    let batch = kv.WriteBatch.new()
+    let pos: u64 = 12
+    for _ in 0..count {
+        if src.len() - pos < 8 { fail kv.Error.Corrupt }
+        let n = wire_be(src, pos, 4)
+        let m = wire_be(src, pos + 4, 4)
+        pos += 8
+        if n > 5 || m > 4096 || n + m > src.len() - pos { fail kv.Error.Corrupt }
+        let key = src[pos..pos+n]
+        let value = src[pos+n..pos+n+m]
+        if !transfer_row(key, value) { fail kv.Error.Corrupt }
+        let id = std.text.from_utf8_lossy(key)
+        if seen.get(id) ?? false { fail kv.Error.Corrupt }
+        seen.insert(id, true)
+        batch.put(key, value)
+        pos += n + m
+    }
+    if pos != src.len() || !(seen.get("v1") ?? false) { fail kv.Error.Corrupt }
+    batch
+}
+
+priv fn transfer_import(dir: str, src: [u8]) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = transfer_batch(src)?
+    std.sys.Fs.create_dir_mode(dir, 448) ?? fail kv.Error.Io
+    let db = kv.KvDb.open_with(dir, graph_config())?
+    let written = try transfer_write(mut db, batch)
+    db.close()?
+    written?
+    let verified = transfer_read(dir)?
+    if !verified.view_of().eq(src) { fail kv.Error.Corrupt }
+}
+
+priv fn transfer_write(mut db: kv.KvDb, batch: kv.WriteBatch) needs { std.sys.Fs } fails { kv.Error } {
+    db.write_batch_with(batch, .Ordered)?
+    db.flush()?
+    db.compact()?
+}
+
+pub fn transfer_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() != 2 || args[1].is_empty() || (args[0] != "export" && args[0] != "import") {
+        std.sys.Stdio.eprintln("Usage: history-transfer export SOURCE_COPY | import NEW_DIRECTORY")
+        return 2
+    }
+    if args[0] == "export" {
+        if (try transfer_read(args[1])) is .Ok(data) {
+            if (try std.sys.Stdio.write_out_or_broken_pipe(data.view_of())) is .Ok(true) { return 0 }
+        }
+        std.sys.Stdio.eprintln("Cannot export graph history; do not use the output.")
+    } else {
+        if (try std.sys.Stdio.read_all_bytes(GRAPH_TRANSFER_LIMIT + 1)) is .Ok(data) {
+            if data.len() <= GRAPH_TRANSFER_LIMIT && (try transfer_import(args[1], data.view_of())).is_ok() { return 0 }
+        }
+        std.sys.Stdio.eprintln("Cannot import graph history; do not use the destination.")
+    }
+    1
+}

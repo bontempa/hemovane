@@ -1,5 +1,9 @@
 // Run the dashboard and history assertions with fictional responses in Chromium.
 const { execFileSync } = require('node:child_process');
+const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const origin = 'http://127.0.0.1';
@@ -15,6 +19,7 @@ async function smoke() {
     await page.route('**/*', route => route.request().url() === 'http://fixture.test/'
       ? route.fulfill({ contentType: 'text/html', body: html }) : route.abort());
     await page.goto('http://fixture.test/');
+    await page.locator('body > p').first().filter({ hasText: 'PASS' }).waitFor();
     assert.deepEqual(errors, []);
     assert.equal(await page.locator('body > p').first().textContent(), 'PASS');
     await page.locator('#pause').click();
@@ -23,12 +28,39 @@ async function smoke() {
     await page.locator('#state', { hasText: 'Live' }).waitFor();
     assert.deepEqual(errors, []);
     await page.close();
+    await offlineFile(browser, html);
     await inspection(browser);
     await liveRegressions(browser);
     await chartWindow(browser, false);
     await chartWindow(browser, true);
+    await alertMinute(browser, false);
+    await alertMinute(browser, true);
   } finally {
     await browser.close();
+  }
+}
+
+async function offlineFile(browser, html) {
+  const dir = mkdtempSync(join(tmpdir(), 'vane-browser-'));
+  const context = await browser.newContext({ offline: true });
+  try {
+    const file = join(dir, 'hemovane.html');
+    writeFileSync(file, html);
+    const page = await context.newPage();
+    const requests = [], errors = [];
+    page.on('request', request => { if (/^https?:/.test(request.url())) requests.push(request.url()); });
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(pathToFileURL(file).href);
+    await page.locator('body > p').first().filter({ hasText: 'PASS' }).waitFor();
+    const graph = page.getByRole('slider', { name: /^CPU history/ }).first();
+    await graph.press('Home');
+    assert.match(await graph.getAttribute('aria-valuetext'), /23\.0%$/);
+    assert.deepEqual(requests, []);
+    assert.deepEqual(errors, []);
+    console.log('PASS: compact standalone HTML boots and runs chart WASM from file:// in offline Chromium');
+  } finally {
+    await context.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -38,7 +70,9 @@ async function inspection(browser) {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const root = 'http://fixture.test/monitor/';
-  let reports = 0, histories = 0, hold, release;
+  let reports = 0, histories = 0, release, announceSecond;
+  const hold = new Promise(resolve => { release = resolve; });
+  const secondStarted = new Promise(resolve => { announceSecond = resolve; });
   await page.route('**/*', async route => {
     const request = route.request(), url = request.url();
     if (request.method() !== 'GET') return route.abort();
@@ -50,7 +84,7 @@ async function inspection(browser) {
     }
     if (url === root + 'api/history?span=hour') {
       const n = ++histories;
-      await hold;
+      if (n === 2) { announceSecond(); await hold; }
       return route.fulfill({ headers: serverDate(180), json: { points: [{ at: 120, cpu_percent: n }, { at: 180, cpu_percent: 50 + n }], activity: [{ at: 120 }, { at: 180 }] } });
     }
     return route.abort();
@@ -66,8 +100,10 @@ async function inspection(browser) {
     await page.locator('.graph[aria-valuetext$="51.0%"]:visible').first().waitFor();
 
     // Freeze with a history response already in flight, then cross two poll ticks.
-    hold = new Promise(resolve => { release = resolve; });
-    await page.waitForRequest(root + 'api/history?span=hour');
+    let startTimer;
+    await Promise.race([secondStarted, new Promise((_, reject) => {
+      startTimer = setTimeout(() => reject(new Error('second history poll never started')), 5000);
+    })]).finally(() => clearTimeout(startTimer));
     await chart.press('Home');
     const first = await chart.getAttribute('aria-valuetext');
     assert.match(first, /, 1\.0%$/);
@@ -78,7 +114,12 @@ async function inspection(browser) {
     assert.equal(histories, 2, 'focused chart should not fetch more history');
     assert.equal(await chart.getAttribute('aria-valuetext'), first, 'late response must not replace the reading');
 
-    await page.getByText('Minute peaks', { exact: false }).click();
+    // Open and focus in one browser task: a real poll may run between
+    // separately dispatched events while neither inspection target has focus.
+    await page.evaluate(() => {
+      document.querySelector('#activity summary').click();
+      document.querySelector('#minute').focus();
+    });
     await page.getByRole('slider', { name: 'Inspect minute peaks' }).press('Home');
     await waitForReports(reports + 2);
     assert.equal(histories, 2, 'minute slider should not fetch more history');
@@ -149,10 +190,13 @@ async function liveRegressions(browser) {
       await page.waitForResponse(res => res.url() === origin + '/api/report' && res.ok(), {timeout: 3000});
       assert.ok(reports > start);
     } finally { unblockDay(); }
-    await page.waitForFunction(() => historyRows.length === 359 || historyRows.length === 360);
-    const segments = await page.evaluate(() => plots.get('CPU').paths[1].getAttribute('d').match(/M/g).length);
+    // The slider's inclusive maximum is row count minus one. Use the rendered
+    // contract rather than reaching into the bundled app's private bindings.
+    const chart = page.getByRole('slider', {name: /^CPU history/});
+    await chart.and(page.locator('[aria-valuemax="358"], [aria-valuemax="359"]')).waitFor();
+    const segments = await chart.locator('g path').first().evaluate(path => path.getAttribute('d').match(/M/g).length);
     assert.equal(segments, 2, '120-second points stay joined except for the actual missing beat');
-    await page.waitForFunction(() => historyRows.at(-1)?.cpu_percent === 43);
+    await chart.and(page.locator('[aria-valuetext$=", 43.0%"]')).waitFor();
     assert.ok(historyReads >= 2);
     assert.equal(await page.locator('#state').textContent(), 'Live');
     assert.equal(await page.getByText('Writing…', {exact: true}).count(), 1);
@@ -301,6 +345,85 @@ async function chartWindow(browser, mobile) {
   } finally {
     await page.close();
   }
+}
+
+async function alertMinute(browser, mobile) {
+  const html = execFileSync(process.execPath, [require.resolve('./trends.js'), '--page']);
+  const page = await browser.newPage({locale:'en-US', timezoneId:'UTC', isMobile:mobile, hasTouch:mobile,
+    viewport:{width:mobile ? 320 : 1440, height:900}});
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const now = Date.UTC(2026, 11, 30, 1) / 1000, at = now - 7200;
+  let serverNow = now;
+  const alerts = [
+    {subject:'Exact CPU', level:'critical', began:at + 33},
+    {subject:'Missing chart', level:'warning', began:at - 32, ended:at + 100},
+    {subject:'Missing peaks', level:'warning', began:at + 61, ended:at + 101},
+    {subject:'Expired alert', level:'warning', began:now - 86401, ended:now - 310},
+  ];
+  const points = [{at:at-120,cpu_percent:12},{at,cpu_percent:41},{at:at+60,cpu_percent:90}];
+  const peak = (minute, name) => ({at:minute, cpu:{at:minute+17,name,pid:7,percent:81}});
+  const activity = [peak(at-120,'wrong-adjacent'), {...peak(at,'right-process'),
+    write:{at:at+21, name:'right-writer', pid:8, bytes_per_second:1888}}];
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin || route.request().method() !== 'GET') return route.abort();
+    if (url.pathname === '/') return route.fulfill({contentType:'text/html', body:html});
+    if (url.pathname === '/api/report') return route.fulfill({json:{cpu_percent:95, alerts, features:{history:true}, interval_seconds:1}});
+    if (url.pathname === '/api/history') return route.fulfill({headers:serverDate(serverNow),
+      json: url.searchParams.get('span') === 'day' ? {points,activity,step_seconds:60} : {points:[{at:now,cpu_percent:95}]}});
+    return route.abort();
+  });
+  const chart = page.locator('.graph[aria-label^="CPU history"]:visible');
+  const status = page.locator('#alertMinuteStatus');
+  const inspect = async subject => {
+    const link = page.locator('.hc-note').filter({hasText:subject}).getByRole('link',{name:'Inspect alert minute'});
+    if (mobile) {
+      await link.waitFor({timeout:5000});
+      assert.ok((await link.boundingBox()).height >= 44);
+      await link.tap({timeout:5000});
+    } else await link.press('Enter',{timeout:5000});
+  };
+  const openAlerts = () => page.goto(origin + '/#alerts');
+  try {
+    await openAlerts();
+    await inspect('Exact CPU');
+    await status.filter({hasText:'Dec 29, 23:00:00'}).waitFor({timeout:5000});
+    await page.locator('#cpuPeak').filter({hasText:'right-process'}).waitFor();
+    assert.match(await page.locator('#writePeak').textContent(), /right-writer/);
+    assert.equal(new URL(page.url()).hash, '#overview?minute=' + at);
+    assert.equal(await chart.first().getAttribute('aria-valuemax'), '0');
+    assert.match(await chart.first().getAttribute('aria-valuetext'), /Dec 29, 23:00:00, 41\.0%/);
+    assert.ok(await chart.first().locator('.cursor').isVisible());
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.reload();
+    await page.locator('#cpuPeak').filter({hasText:'right-process'}).waitFor();
+    await page.getByRole('link',{name:'Back to live charts'}).click();
+    await status.waitFor({state:'hidden'});
+    await page.locator('.graph[aria-valuetext$="95.0%"]:visible').first().waitFor();
+
+    for (const [subject, message] of [['Missing chart', 'No chart reading was retained'],
+      ['Expired alert', 'Alert minute expired'], ['Missing peaks', 'No process peaks were retained']]) {
+      await openAlerts();
+      await inspect(subject);
+      await status.filter({hasText:message}).waitFor({timeout:5000});
+      assert.equal(await page.locator('#activity').isVisible(), false);
+      if (subject !== 'Missing peaks') {
+        assert.equal(await chart.first().getAttribute('aria-valuetext'), null);
+        assert.equal(await chart.first().locator('.cursor').isVisible(), false);
+      } else assert.match(await chart.first().getAttribute('aria-valuetext'), /90\.0%/);
+    }
+    await openAlerts();
+    await inspect('Exact CPU');
+    await page.locator('#cpuPeak').filter({hasText:'right-process'}).waitFor();
+    serverNow = at + 86400;
+    await status.filter({hasText:'Alert minute expired'}).waitFor({timeout:5000});
+    assert.equal(await page.locator('#activity').isVisible(), false);
+    assert.equal(await chart.first().getAttribute('aria-valuetext'), null);
+    assert.equal(await chart.first().locator('.cursor').isVisible(), false);
+    assert.deepEqual(errors, []);
+    console.log(`PASS: ${mobile ? '320px touch' : 'desktop keyboard'} exact alert chart and peaks, missing data and expiry`);
+  } finally { await page.close(); }
 }
 
 smoke().catch(error => { console.error(error); process.exitCode = 1; });

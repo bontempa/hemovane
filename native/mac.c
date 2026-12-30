@@ -7,6 +7,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <libproc.h>
+#include <limits.h>
 #include <sys/sysctl.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
@@ -79,35 +80,29 @@ static void memory(Rows *r, int ram, int swap) {
     mach_port_deallocate(mach_task_self(), host);
     uint64_t total, page = (uint64_t)getpagesize();
     if (ram && ok && sysval("hw.memsize", &total, sizeof total)) {
-        // File-backed and purgeable pages are cache, not app memory. Count
-        // physical compressor pages, not their uncompressed equivalent.
-        uint64_t app = v.internal_page_count > v.purgeable_count ? v.internal_page_count - v.purgeable_count : 0;
-        row(r,"ram\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\n", total,
-            page * app, page * v.wire_count, page * v.compressor_page_count, page * v.free_count,
-            page * ((uint64_t)v.external_page_count + v.purgeable_count), page * v.active_count, page * v.inactive_count);
+        row(r,"ram\t%llu\t%llu\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\n", total,page,
+            v.internal_page_count,v.purgeable_count,v.wire_count,v.compressor_page_count,v.free_count,
+            v.external_page_count,v.active_count,v.inactive_count);
         int level;
-        if (sysval("kern.memorystatus_vm_pressure_level", &level, sizeof level)) {
-            if (level == 1 || level == 2 || level == 4)
-                row(r,"pressure\t%s\n", level == 1 ? "normal" : level == 2 ? "warning" : "critical");
-        }
+        if (sysval("kern.memorystatus_vm_pressure_level", &level, sizeof level)) row(r,"pressure\t%d\n",level);
     }
     if (swap) {
         struct xsw_usage x;
         if (sysval("vm.swapusage", &x, sizeof x)) row(r,"swap\t%llu\t%llu\n",x.xsu_total,x.xsu_avail);
-        if (ok) row(r,"paging\t%llu\t%llu\n",page*v.swapins,page*v.swapouts);
+        if (ok) row(r,"paging\t%llu\t%llu\t%llu\n",page,v.swapins,v.swapouts);
     }
 }
 static void addresses(Rows *r) {
     struct ifaddrs *head;
     if (getifaddrs(&head)) return;
     for (struct ifaddrs *p=head; p; p=p->ifa_next) {
-        if (!p->ifa_addr || (p->ifa_flags & IFF_LOOPBACK) || !(p->ifa_flags & IFF_UP)) continue;
+        if (!p->ifa_addr) continue;
         int af=p->ifa_addr->sa_family;
         if (af != AF_INET && af != AF_INET6) continue;
         void *a = af == AF_INET ? (void *)&((struct sockaddr_in *)p->ifa_addr)->sin_addr :
                                  (void *)&((struct sockaddr_in6 *)p->ifa_addr)->sin6_addr;
         char text[INET6_ADDRSTRLEN];
-        if (inet_ntop(af,a,text,sizeof text)) row(r,"ip\t%s\n",text);
+        if (inet_ntop(af,a,text,sizeof text)) row(r,"ip\t%s\t%d\t%d\n",text,!!(p->ifa_flags&IFF_UP),!!(p->ifa_flags&IFF_LOOPBACK));
     }
     freeifaddrs(head);
 }
@@ -123,12 +118,10 @@ static void network(Rows *r) {
         for (size_t i=0; i<n/sizeof(*links); i++) {
             unsigned flags=links[i].ifmd_flags;
             char *name=links[i].ifmd_name;
-            if (!*name || (flags & IFF_LOOPBACK)) continue;
             struct if_data64 d=links[i].ifmd_data;
-            unsigned index=if_nametoindex(name);
-            if (!index) continue;
-            row(r,"net\t%s\t%llu\t%llu\t%d\t%llu\t%llu\t%llu\t%u\n",clean(name),d.ifi_ibytes,d.ifi_obytes,
-                !!(flags & IFF_UP) && !!(flags & IFF_RUNNING),d.ifi_baudrate,d.ifi_ierrors,d.ifi_oerrors,index);
+            unsigned index=*name ? if_nametoindex(name) : 0;
+            row(r,"net\t%s\t%llu\t%llu\t%d\t%llu\t%llu\t%llu\t%u\t%d\t%d\n",clean(name),d.ifi_ibytes,d.ifi_obytes,
+                !!(flags & IFF_UP),d.ifi_baudrate,d.ifi_ierrors,d.ifi_oerrors,index,!!(flags & IFF_RUNNING),!!(flags & IFF_LOOPBACK));
         }
     }
     free(links);
@@ -140,24 +133,21 @@ static void mounts(Rows *r) {
     for (int i=0; i<count; i++) {
         struct statfs *m=&list[i];
         char *path=m->f_mntonname;
-        if (!m->f_blocks || !m->f_bsize || m->f_bfree > m->f_blocks || !strcmp(m->f_fstypename,"devfs") ||
-            !strcmp(m->f_fstypename,"autofs")) continue;
-        int data = !strcmp(path,"/System/Volumes/Data");
-        if (!data && ((m->f_flags & MNT_DONTBROWSE) || !strncmp(path,"/System/Volumes/",16) ||
-                      !strncmp(path,"/private/var/folders/",21))) continue;
-        uint64_t unit=m->f_bsize, used=(m->f_blocks-m->f_bfree)*unit;
+        uint64_t used=0;
+        int volume=0;
         // APFS siblings share free space. Subtracting it charges every volume
         // for the whole container. Ask only local filesystems for volume usage.
 #ifdef ATTR_VOL_SPACEUSED
         if ((m->f_flags & MNT_LOCAL) && !strcmp(m->f_fstypename,"apfs")) {
             struct attrlist attrs={.bitmapcount=ATTR_BIT_MAP_COUNT,.volattr=ATTR_VOL_INFO|ATTR_VOL_SPACEUSED};
             struct __attribute__((packed, aligned(4))) { uint32_t size; uint64_t bytes; } a={0};
-            if (getattrlist(path,&attrs,&a,sizeof a,0) || a.size!=sizeof a) continue;
-            used=a.bytes;
+            volume=-1;
+            if (!getattrlist(path,&attrs,&a,sizeof a,0) && a.size==sizeof a) { used=a.bytes; volume=1; }
         }
 #endif
-        row(r,"fs\t%s\t%s\t%llu\t%llu\t%llu\t%d\t%s\n",clean(path),clean(m->f_fstypename),
-            m->f_blocks*unit,used,m->f_bavail*unit,!!(m->f_flags&MNT_RDONLY),clean(m->f_mntfromname));
+        row(r,"fs\t%s\t%s\t%llu\t%llu\t%llu\t%d\t%s\t%u\t%d\t%d\t%llu\n",clean(path),clean(m->f_fstypename),
+            m->f_blocks,m->f_bfree,m->f_bavail,!!(m->f_flags&MNT_RDONLY),clean(m->f_mntfromname),
+            m->f_bsize,!!(m->f_flags&MNT_DONTBROWSE),volume,used);
     }
 }
 static int64_t number(CFDictionaryRef d, CFStringRef key) {
@@ -178,19 +168,19 @@ static void devices(Rows *r, int gpu) {
             if (gpu) {
                 int64_t busy=number(d,CFSTR("Device Utilization %"));
                 int64_t used=number(d,CFSTR("In use system memory"));
-                if (busy>=0 || used>=0) row(r,"gpu\t%s\t%lld\t%lld\n",clean(name),busy,used);
+                row(r,"gpu\t%s\t%lld\t%lld\n",clean(name),busy,used);
             } else {
                 int64_t in=number(d,CFSTR("Bytes (Read)")),out=number(d,CFSTR("Bytes (Write)"));
                 int64_t reads=number(d,CFSTR("Operations (Read)")),writes=number(d,CFSTR("Operations (Write)"));
                 int64_t rt=number(d,CFSTR("Total Time (Read)")),wt=number(d,CFSTR("Total Time (Write)"));
                 uint64_t id;
-                if (in>=0 && out>=0 && IORegistryEntryGetRegistryEntryID(obj,&id)==KERN_SUCCESS) {
+                if (IORegistryEntryGetRegistryEntryID(obj,&id)==KERN_SUCCESS) {
                     CFTypeRef bsd=IORegistryEntrySearchCFProperty(obj,kIOServicePlane,CFSTR("BSD Name"),NULL,kIORegistryIterateRecursively);
-                    char disk[128];
+                    char disk[128]="";
                     if (!bsd || CFGetTypeID(bsd)!=CFStringGetTypeID() || !CFStringGetCString(bsd,disk,sizeof disk,kCFStringEncodingUTF8))
-                        snprintf(disk,sizeof disk,"%.90s-%llu",name,id);
+                        disk[0]='\0';
                     if (bsd) CFRelease(bsd);
-                    row(r,"disk\t%s\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%llu\n",clean(disk),in,out,reads,writes,rt,wt,id);
+                    row(r,"disk\t%s\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%llu\t%.90s\n",clean(disk),in,out,reads,writes,rt,wt,id,clean(name));
                 }
             }
         }
@@ -209,11 +199,11 @@ static void battery(Rows *r) {
             if (!d) continue;
             int64_t now=number(d,CFSTR(kIOPSCurrentCapacityKey)),max=number(d,CFSTR(kIOPSMaxCapacityKey));
             CFTypeRef charging=CFDictionaryGetValue(d,CFSTR(kIOPSIsChargingKey));
-            if (now<0 || max<=0 || !charging || CFGetTypeID(charging)!=CFBooleanGetTypeID()) continue;
-            char name[256]="Battery";
+            int state = charging && CFGetTypeID(charging)==CFBooleanGetTypeID() ? CFBooleanGetValue(charging) : -1;
+            char name[256]="";
             CFTypeRef label=CFDictionaryGetValue(d,CFSTR(kIOPSNameKey));
-            if (label && CFGetTypeID(label)==CFStringGetTypeID() && !CFStringGetCString(label,name,sizeof name,kCFStringEncodingUTF8)) strcpy(name,"Battery");
-            row(r,"battery\t%s\t%lld\t%lld\t%d\n",clean(name),now,max,CFBooleanGetValue(charging));
+            if (label && CFGetTypeID(label)==CFStringGetTypeID() && !CFStringGetCString(label,name,sizeof name,kCFStringEncodingUTF8)) name[0]='\0';
+            row(r,"battery\t%s\t%lld\t%lld\t%d\n",clean(name),now,max,state);
         }
         CFRelease(list);
     }
@@ -226,8 +216,7 @@ static void thermal(Rows *r) {
     id info=send((id)objc_getClass("NSProcessInfo"),sel_registerName("processInfo"));
     if (info) {
         long level=((long (*)(id,SEL))objc_msgSend)(info,sel_registerName("thermalState"));
-        const char *states[]={"nominal","fair","serious","critical"};
-        if (level>=0 && level<4) row(r,"thermal\t%s\n",states[level]);
+        row(r,"thermal\t%ld\n",level);
     }
     ((void (*)(id,SEL))objc_msgSend)(pool,sel_registerName("drain"));
 }
@@ -245,9 +234,13 @@ uint64_t hemovane_platform_read(uint64_t mask, uint8_t *buf, size_t cap) {
     if (mask & 12) memory(&r,mask & 4,mask & 8);
     if (mask & 16) {
         double load[3];
-        if (getloadavg(load,3)==3) row(&r,"load\t%.2f %.2f %.2f\n",load[0],load[1],load[2]);
+        uint64_t bits[3];
+        if (getloadavg(load,3)==3) {
+            memcpy(bits,load,sizeof bits);
+            row(&r,"load\t%llu\t%llu\t%llu\n",bits[0],bits[1],bits[2]);
+        }
     }
-    if (mask & 32) row(&r,"uptime\t%llu\n",clock_gettime_nsec_np(CLOCK_MONOTONIC)/1000000000ULL);
+    if (mask & 32) row(&r,"uptime\t%llu\n",clock_gettime_nsec_np(CLOCK_MONOTONIC));
     if (mask & 64) {
         fact(&r,"kern.hostname","host"); fact(&r,"kern.osproductversion","os");
         fact(&r,"kern.osrelease","kernel"); fact(&r,"hw.machine","arch");
@@ -262,28 +255,24 @@ uint64_t hemovane_platform_read(uint64_t mask, uint8_t *buf, size_t cap) {
     return r.used;
 }
 
-// argv follows the executable and padding. Never copy the environment after argc.
-static size_t command(pid_t pid, uint8_t *out, size_t capacity) {
-    int mib[]={CTL_KERN,KERN_PROCARGS2,pid}, argc;
-    static char args[262144];
-    size_t n=sizeof args;
-    if (sysctl(mib,3,args,&n,NULL,0) || n<=sizeof argc) return 0;
-    memcpy(&argc,args,sizeof argc);
-    if (argc<=0) return 0;
-    char *p=args+sizeof argc, *end=args+n;
-    while (p<end && *p) p++;
-    while (p<end && !*p) p++;
-    char *start=p;
-    while (p<end && argc>0 && (size_t)(p-start)<capacity) if (!*p++) argc--;
-    size_t length=(size_t)(p-start);
-    memcpy(out,start,length);
-    return length;
-}
 static uint64_t start_time(const struct proc_bsdinfo *b) {
     return b->pbi_start_tvsec*1000000ULL+b->pbi_start_tvusec;
 }
-uint64_t hemovane_mac_process(uint64_t pid, uint64_t *o, size_t count, uint8_t *text, size_t cap) {
-    if (!pid || pid>INT_MAX || count<12 || cap<64) return 0;
+static int process_match(pid_t pid, uint64_t started, uint64_t uid) {
+    struct proc_bsdinfo b;
+    return proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&b,sizeof b)==sizeof b && b.pbi_pid==(uint64_t)pid &&
+        started && start_time(&b)==started && b.pbi_uid==uid && b.pbi_uid==geteuid();
+}
+uint64_t hemovane_mac_argv_v2(uint64_t pid, uint64_t started, uint64_t uid, uint8_t *bytes, size_t cap) {
+    if (!pid || pid>INT_MAX || !process_match((pid_t)pid,started,uid)) return 0;
+    int mib[]={CTL_KERN,KERN_PROCARGS2,(int)pid};
+    size_t n=cap;
+    if (sysctl(mib,3,bytes,&n,NULL,0) || n>cap) return 0;
+    if (!process_match((pid_t)pid,started,uid)) return 0;
+    return n;
+}
+uint64_t hemovane_mac_process_v2(uint64_t pid, uint64_t *o, size_t count, uint8_t *text, size_t cap) {
+    if (!pid || pid>INT_MAX || count<13 || cap<64) return 0;
     struct proc_taskallinfo all;
     if (proc_pidinfo((pid_t)pid,PROC_PIDTASKALLINFO,0,&all,sizeof all)!=sizeof all) return 0;
     struct proc_bsdinfo *b=&all.pbsd;
@@ -301,84 +290,66 @@ uint64_t hemovane_mac_process(uint64_t pid, uint64_t *o, size_t count, uint8_t *
     o[5]=t->pti_resident_size;
     o[6]=t->pti_virtual_size;
     o[7]=b->pbi_nice+20;
-    o[8]=b->pbi_status==SZOMB ? 'Z' : b->pbi_status==SSTOP ? 'T' : t->pti_numrunning>0 ? 'R' : 'S';
+    o[8]=(b->pbi_status==SZOMB) | ((b->pbi_status==SSTOP)<<1);
     struct rusage_info_v2 usage;
     o[9]=proc_pid_rusage((pid_t)pid,RUSAGE_INFO_V2,(rusage_info_t *)&usage)==0;
     if (o[9]) { o[10]=usage.ri_diskio_bytesread; o[11]=usage.ri_diskio_byteswritten; }
-    if (b->pbi_uid==geteuid()) len+=command((pid_t)pid,text+len,cap-len);
+    o[12]=t->pti_numrunning;
     return len;
 }
 
-// Darwin has no pidfd. Do not authorize an action using a cached identity.
-int32_t hemovane_mac_action(uint64_t pid, uint64_t started, int32_t op, int64_t *result, size_t count) {
-    if (pid<=1 || pid>INT_MAX || pid==(uint64_t)getpid() || !started || !count) return EPERM;
-    uid_t uid=geteuid();
+// BSD identity/ownership snapshot. Blood decides whether an action is permitted.
+int32_t hemovane_mac_target(uint64_t pid, uint64_t *facts, size_t count) {
+    if (pid==0 || pid>INT_MAX || count!=7) return EINVAL;
     struct proc_bsdinfo b;
-    if (proc_pidinfo((pid_t)pid,PROC_PIDTBSDINFO,0,&b,sizeof b)!=sizeof b || b.pbi_pid!=pid ||
-        start_time(&b)!=started || b.pbi_status==SZOMB) return ESRCH;
-    if (uid<501 || b.pbi_uid!=uid || b.pbi_ruid!=uid || (b.pbi_flags & PROC_FLAG_SYSTEM)) return EPERM;
-    if (!op) return 0;
-    if (op==SIGTERM || op==SIGKILL) return kill((pid_t)pid,op) ? errno : 0;
-    if (op!=1 && op!=-1) return EINVAL;
-    *result=b.pbi_nice+op;
-    if (*result < -20 || *result > 19) return ERANGE;
-    return setpriority(PRIO_PROCESS,(id_t)pid,(int)*result) ? errno : 0;
+    if (proc_pidinfo((pid_t)pid,PROC_PIDTBSDINFO,0,&b,sizeof b)!=sizeof b || b.pbi_pid!=pid) return ESRCH;
+    facts[0]=pid;
+    facts[1]=start_time(&b);
+    facts[2]=b.pbi_uid;
+    facts[3]=b.pbi_ruid;
+    facts[4]=!!(b.pbi_flags&PROC_FLAG_SYSTEM);
+    facts[5]=b.pbi_status==SZOMB;
+    facts[6]=b.pbi_nice+20;
+    return 0;
 }
 
-// Helper only. openat pins each ancestor; do not follow links or cross mounts.
-typedef struct { dev_t dev; int remaining; int64_t blocks; ino_t links[32768]; int used; } Walk;
-static int walk_dir(Walk *w, int fd, int depth) {
-    struct stat st;
-    if (depth>256 || fstat(fd,&st) || st.st_dev!=w->dev || st.st_blocks<0 ||
-        st.st_blocks>INT64_MAX/512-w->blocks) { close(fd); return -1; }
-    w->blocks+=st.st_blocks;
-    DIR *dir=fdopendir(fd);
-    if (!dir) { close(fd); return -1; }
-    int rc=-1;
-    for (;;) {
-        errno=0;
-        struct dirent *e=readdir(dir);
-        if (!e) { if (!errno) rc=0; break; }
-        const char *name=e->d_name;
-        if (!strcmp(name,".") || !strcmp(name,"..")) continue;
-        if (--w->remaining<0) break;
-        if (fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW)) { if (errno==ENOENT) continue; break; }
-        if (st.st_dev!=w->dev) continue;
-        if (S_ISDIR(st.st_mode)) {
-            int next=openat(fd,name,O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
-            if (next<0) { if (errno==ENOENT) continue; break; }
-            if (walk_dir(w,next,depth+1)) break;
-        } else {
-            if (st.st_nlink>1) {
-                if (!st.st_ino) break;
-                unsigned i=st.st_ino%32768;
-                while (w->links[i] && w->links[i]!=st.st_ino) i=(i+1)%32768;
-                if (w->links[i]) continue;
-                if (++w->used>20000) break;
-                w->links[i]=st.st_ino;
-            }
-            if (st.st_blocks<0 || st.st_blocks>INT64_MAX/512-w->blocks) break;
-            w->blocks+=st.st_blocks;
-        }
-    }
-    closedir(dir);
-    return rc;
+// Darwin has no pidfd. Re-read at the syscall boundary; a PID can still
+// recycle in the final window between this comparison and kill/setpriority.
+int32_t hemovane_mac_effect_v2(uint64_t pid, const uint64_t *observed, size_t count, int32_t sig, int64_t nice) {
+    uint64_t now[7];
+    if (count!=7) return EINVAL;
+    if (hemovane_mac_target(pid,now,7) || memcmp(now,observed,sizeof now)) return ESRCH;
+    if (sig) return kill((pid_t)pid,sig) ? errno : 0;
+    return setpriority(PRIO_PROCESS,(id_t)pid,(int)nice) ? errno : 0;
 }
-int64_t hemovane_mac_folder(const uint8_t *path, size_t len) {
-    char buf[PATH_MAX];
-    if (!len || len>=sizeof buf || path[0]!='/' || memchr(path,0,len)) return -1;
-    memcpy(buf,path,len); buf[len]=0;
+
+// The directory adapter opens/pins one component, and returns raw entry bytes.
+int32_t hemovane_mac_dir_open(int32_t parent, const uint8_t *name, size_t len) {
     int flags=O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK;
-    int fd=open("/",flags);
-    char *p=buf,*name;
-    while (fd>=0 && (name=strsep(&p,"/"))) {
-        if (!*name) continue;
-        int next=openat(fd,name,flags);
-        close(fd); fd=next;
+    int fd;
+    if (parent==-1 && !len) fd=open("/",flags);
+    else {
+        char part[NAME_MAX+1];
+        if (parent<0 || !len || len>=sizeof part || memchr(name,0,len) || memchr(name,'/',len)) return -EINVAL;
+        memcpy(part,name,len); part[len]=0;
+        fd=openat(parent,part,flags);
     }
-    if (fd<0) return -1;
-    struct stat st;
-    if (fstat(fd,&st)) { close(fd); return -1; }
-    Walk w={.dev=st.st_dev,.remaining=200000};
-    return walk_dir(&w,fd,0) ? -1 : 512*w.blocks;
+    return fd<0 ? -errno : fd;
 }
+void hemovane_mac_dir_close(int32_t fd) { close(fd); }
+uint64_t hemovane_mac_dir_begin(int32_t fd) {
+    int copy=fcntl(fd,F_DUPFD_CLOEXEC,0);
+    if (copy<0) return 0;
+    DIR *dir=fdopendir(copy);
+    if (!dir) close(copy);
+    return (uintptr_t)dir;
+}
+int64_t hemovane_mac_dir_next(uint64_t handle, uint8_t *name, size_t cap) {
+    errno=0;
+    struct dirent *entry=readdir((DIR *)(uintptr_t)handle);
+    if (!entry) return errno ? -1 : 0;
+    if (!entry->d_namlen || entry->d_namlen>cap) return -1;
+    memcpy(name,entry->d_name,entry->d_namlen);
+    return entry->d_namlen;
+}
+void hemovane_mac_dir_end(uint64_t handle) { closedir((DIR *)(uintptr_t)handle); }

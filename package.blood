@@ -1,7 +1,7 @@
 Package {
     name: "hemovane"
     version: "0.3.0"
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
     entry: "hemovane.main"
     ffi: Ffi {
         symbols: ["hemovane_*"]
@@ -13,5 +13,5 @@ Package {
         windows: Link { c_sources: ["native/host.c", "native/tls.c"] }
         linux: Link { c_sources: ["native/host.c", "native/tls.c"] }
     }
-    deps: [Dep { name: "kv", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/kv" }, caps: [.Fs] }, Dep { name: "metrics", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/metrics" } }]
+    deps: [Dep { name: "kv", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/kv" }, caps: [.Fs] }, Dep { name: "metrics", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/metrics" } }]
 }

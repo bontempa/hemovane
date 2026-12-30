@@ -1,0 +1,20 @@
+namespace hemovane
+
+// Fixture entry only: production routes and response bytes with no sampler,
+// sockets, user settings, authentication state, or runtime file reads.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let target = std.sys.Env.var("FIXTURE_URL") ?? return 2
+    let r = wire_fixture()
+    r.cpu = 2450
+    r.memory.total = 4096
+    r.memory.available = 1024
+    let s = Served { report: r, host: "fixture", cpu_name: "Fictional", interval: 5, now: 1800000000, prefix: "" }
+    let empty = -1.0
+    remember(mut s.history, HistoryPoint { at: s.now - 60, values: [34.0, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty] })
+    remember(mut s.history, HistoryPoint { at: s.now, values: [52.0, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty] })
+    let .Ok(q) = parse_head("GET $target HTTP/1.1\r\nHost: localhost\r\n\r\n", s.host, s.policy) else { return 3 }
+    let response = reply_bytes(route(s, q), q, s.policy)
+    let text = std.text.from_utf8_slice(response.view_of()) ?? return 4
+    std.sys.Stdio.write_out(text) ?? return 5
+    0
+}

@@ -45,6 +45,21 @@ test "graph directory is server-only and optional" {
     assert (try parse_args(["--history-dir", "graphs"])).is_err()
 }
 
+test "configured unreadable history blocks startup without replacing the store" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let (pid, seed) = std.sys.Fs.temp_seed("graph")
+        let dir = "${std.sys.temp_dir()}/test-graph-$pid-$seed"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer remove_export_test(dir)
+        let current = "$dir/CURRENT"
+        std.sys.Fs.write(current, b"broken")?
+        let s = api_sample()
+        if (try graph_start(dir, mut s)) is .Ok(db) { graph_close(move db); assert false }
+        assert (std.sys.Fs.read_text(current)?) == "broken"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("\"status\":503")
+    }
+}
+
 test "Prometheus snapshots preserve integer totals, ignore duplicates and never accumulate scrapes" {
     let s = api_sample()
     s.report.network[0].input_total = 9007199254740993

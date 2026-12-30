@@ -1,0 +1,5 @@
+namespace hemovane_history_transfer
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    hemovane.transfer_cli()
+}

@@ -1,0 +1,161 @@
+/// Browser decisions. The host retains clocks, URL/DOM handles and abortable I/O.
+namespace hemovane_chart
+
+enum PollMode { Active, Paused, Locked }
+
+priv fn poll_mode(mode: i32) -> PollMode {
+    match mode { 1 => PollMode.Paused, 2 => PollMode.Locked, _ => PollMode.Active }
+}
+
+@export("vs_pause")
+pub fn vs_pause(mode: i32) -> i32 {
+    match poll_mode(mode) { PollMode.Active => 1, _ => 0 }
+}
+
+@export("vs_poll")
+pub fn vs_poll(mode: i32, hidden: i32) -> bool {
+    mode == 0 && hidden == 0
+}
+
+@export("vs_live")
+pub fn vs_live(mode: i32, hidden: i32, current: i32) -> bool {
+    current != 0 && vs_poll(mode, hidden)
+}
+
+@export("vs_lock")
+pub fn vs_lock(status: i32) -> i32 {
+    match status { 401 => 1, 429 => 2, _ => 0 }
+}
+
+@export("vs_report_effect")
+pub fn vs_report_effect(have: i32, frozen: i32, writing: i32, was_busy: i32, busy: i32, collapsed: i32) -> i32 {
+    if writing != 0 { return 0 }
+    if have == 0 || frozen == 0 { return 1 }
+    if was_busy != 0 && busy == 0 && collapsed != 0 { return 2 }
+    0
+}
+
+@export("vs_frozen")
+pub fn vs_frozen(panel: i32, menu: i32, collapsed: i32, pick: i32) -> bool {
+    panel != 0 || menu != 0 || collapsed == 0 || pick != 0
+}
+
+@export("vs_history_frozen")
+pub fn vs_history_frozen(frozen: i32, window: i32, brush: i32, exact: i32, focus: i32) -> bool {
+    frozen != 0 || window != 0 || brush != 0 || (exact == 0 && focus != 0)
+}
+
+@export("vs_history_action")
+pub fn vs_history_action(enabled: i32, scheduled: i32) -> i32 {
+    if enabled == 0 { return 0 }
+    if scheduled == 0 { return 1 }
+    2
+}
+
+@export("vs_history_fallback")
+pub fn vs_history_fallback(exact: i32, count: i32, span: i32) -> bool {
+    exact == 0 && count == 0 && span == 2
+}
+
+@export("vs_delay")
+pub fn vs_delay(interval: f64, busy: i32) -> f64 {
+    if busy != 0 { return 900.0 }
+    if interval == 0.0 || interval != interval { return 5000.0 }
+    if interval < 1.0 { return 1000.0 }
+    interval * 1000.0
+}
+
+@export("vs_retry_in")
+pub fn vs_retry_in(delay: f64, elapsed: f64) -> f64 {
+    let remaining = delay - elapsed
+    if remaining < 250.0 { 250.0 } else { remaining }
+}
+
+@export("vs_clock")
+pub fn vs_clock(server: f64, browser: f64) -> f64 {
+    if server == server { server } else { browser }
+}
+
+@export("vs_drawer_fetch")
+pub fn vs_drawer_fetch(container: i32, pid: i32, enabled: i32) -> bool {
+    container == 0 && pid != 0 && enabled != 0
+}
+
+@export("vs_drawer_exited")
+pub fn vs_drawer_exited(inspected: i32, open: i32, listed: i32, identity: i32) -> bool {
+    inspected != 0 && open != 0 && listed != 0 && identity == 0
+}
+
+/// Return the effective response status; zero means the drawer no longer owns it.
+@export("vs_drawer_reply")
+pub fn vs_drawer_reply(current: i32, open: i32, status: i32, same_pid: i32, same_name: i32) -> i32 {
+    if current == 0 || open == 0 { return 0 }
+    if status == 200 && (same_pid == 0 || same_name == 0) { return 404 }
+    status
+}
+
+@export("vs_span")
+pub fn vs_span(saved: i32) -> i32 {
+    if saved >= 0 && saved <= 2 { saved } else { 0 }
+}
+
+@export("vs_tab")
+pub fn vs_tab(wanted: i32, available: i32, exact: i32) -> i32 {
+    if wanted < 0 || wanted > 6 || available == 0 || exact != 0 { 0 } else { wanted }
+}
+
+@export("vs_shortcut")
+pub fn vs_shortcut(key: i32, menu: i32, modal: i32, editing: i32, modified: i32) -> i32 {
+    if key == 1 && menu != 0 { return 1 }
+    if key == 2 && modal == 0 && editing == 0 && modified == 0 { return 2 }
+    0
+}
+
+@export("vs_peer")
+pub fn vs_peer(protocol: i32, credentials: i32) -> bool {
+    protocol != 0 && credentials == 0
+}
+
+/// Returns a bit mask: busy, waiting, show placeholder, can schedule cooldown.
+@export("vs_insight")
+pub fn vs_insight(writing: i32, remote: i32, next: f64, now: f64, has_text: i32) -> i32 {
+    let busy = writing != 0 || remote == 1
+    let wait = next > now
+    let flags = if busy { 1 } else { 0 }
+    flags + (if wait { 2 } else { 0 }) + (if !busy && remote != 2 && has_text == 0 { 4 } else { 0 }) + (if wait && !busy { 8 } else { 0 })
+}
+
+@export("vs_insight_reply")
+pub fn vs_insight_reply(status: i32) -> i32 {
+    match status { 202 => 1, 429 => 2, _ => 0 }
+}
+
+@export("vs_bytes_unit")
+pub fn vs_bytes_unit(value: f64) -> i32 {
+    let n = value
+    let unit = 0
+    while n >= 1024.0 && unit < 6 { n = n / 1024.0; unit = unit + 1 }
+    unit
+}
+
+@export("vs_wait_unit")
+pub fn vs_wait_unit(value: f64) -> bool { value >= 1000.0 }
+
+@export("vs_speed_unit")
+pub fn vs_speed_unit(value: f64) -> i32 {
+    if value == 0.0 || value != value { return 0 }
+    if value >= 1000000000.0 { 2 } else { 1 }
+}
+
+@export("vs_age_unit")
+pub fn vs_age_unit(value: f64) -> i32 {
+    if value < 0.0 || value >= 86400.0 { return 3 }
+    if value >= 3600.0 { return 2 }
+    if value >= 60.0 { return 1 }
+    0
+}
+
+@export("vs_state_name")
+pub fn vs_state_name(code: i32) -> i32 {
+    match code { 82 => 1, 83 => 2, 90 => 3, 73 => 4, 68 => 5, 84 => 6, 116 => 7, 88 => 8, _ => 0 }
+}

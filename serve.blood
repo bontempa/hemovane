@@ -125,7 +125,12 @@ priv fn reply_bytes(r: Reply, q: Request, p: WebPolicy) -> std.bytes.Bytes {
     }
     b.push_str("Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n")
     if p.frames.is_empty() { b.push_str("X-Frame-Options: DENY\r\n") }
-    b.push_str("Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'")
+    b.push_str("Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'")
+    // Both the dashboard and the API guide mount the shared theme adapter.
+    if (q.path == "/" || q.path == "/docs") && r.status == "200 OK" && r.kind == "text/html; charset=utf-8" {
+        b.push_str(" 'wasm-unsafe-eval'")
+    }
+    b.push_str("; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'")
     if !p.frames.is_empty() { b.push_str("; frame-ancestors${p.frames}") }
     b.push_str("\r\n\r\n")
     if with_body {
@@ -193,9 +198,9 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
         dashboard: if s.no_page { "" } else { web_page(PAGE) }
         mcp: s.mcp
     }
-    observe(mut watcher_state, mut state.report, state.now)
-    let graphs = graph_open(s.history_dir, mut state)
+    let graphs = graph_start(s.history_dir, mut state)?
     defer graph_close(move graphs)
+    observe(mut watcher_state, mut state.report, state.now)
     graph_sample(mut graphs, mut state, watcher_state.cache)
     export_report(s.export, state.report, state.now, mut warned)
     before = move after_first

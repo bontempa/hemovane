@@ -3,7 +3,8 @@ namespace hemovane
 test "dashboard is one small self-contained document" {
     let page = web_page(PAGE)
     assert page.contains(hemocore.ui.STYLE)
-    assert page.contains(hemocore.ui.SCRIPT)
+    assert page.contains(SHARED_DASHBOARD_SCRIPT)
+    assert SHARED_DASHBOARD_SCRIPT.len() < hemocore.ui.SCRIPT.len()
     assert page.contains("Hemo.nav(")
     assert !page.contains("innerHTML")
     assert !page.contains("fetch('/")
@@ -15,6 +16,8 @@ test "dashboard is one small self-contained document" {
     assert !page.contains("http://")
     assert !page.contains("src=\"//")
     assert !page.contains("href=\"//")
+    assert page.contains("<script id=\"chartModule\" type=\"application/octet-stream\">AGFzbQ")
+    assert !page.contains("@chart-wasm@")
     assert page.len() < 120000
 }
 
@@ -25,4 +28,12 @@ test "the API guide uses local navigation and text responses" {
     assert page.contains("api/openapi.json")
     assert page.contains("output.textContent")
     assert !page.contains("innerHTML")
+}
+
+test "API guide materializes GET examples and noninteractive POST entries" {
+    let page = doc_cards()
+    assert page.contains("data-example=\"/api/5/cpu/history?nb=5&amp;field=total\"")
+    assert page.contains("<code>/api/insight</code>")
+    assert !page.contains("data-example=\"/api/insight\"")
+    assert doc_escape("<a x=\"&\">") == "&lt;a x=&quot;&amp;&quot;&gt;"
 }

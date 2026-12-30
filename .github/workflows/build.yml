@@ -36,7 +36,7 @@ jobs:
       run:
         shell: bash
     env:
-      VERSION: 0.0.25
+      VERSION: 0.0.28
       TARGET: ${{ matrix.target }}
       PROGRAM: ${{ matrix.file }}
       BLOOD_CPU: generic
@@ -57,6 +57,17 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends "${missing[@]}"
           fi
+      - name: Provide the WebAssembly linker on macOS
+        if: runner.os == 'macOS'
+        run: |
+          if ! command -v wasm-ld >/dev/null; then
+            if [[ ! -x "$(brew --prefix lld)/bin/wasm-ld" ]]; then
+              brew install lld
+            fi
+            linker="$(brew --prefix lld)/bin/wasm-ld"
+            "$linker" --version
+            printf 'BLOOD_WASM_LD=%s\n' "$linker" >> "$GITHUB_ENV"
+          fi
       - name: Verify and unpack Blood on macOS
         if: runner.os == 'macOS'
         run: |
@@ -64,13 +75,11 @@ jobs:
           cd "$RUNNER_TEMP"
           url="https://github.com/anomalyco/blood/releases/download/v$VERSION"
           file="blood-$VERSION-$TARGET.tar.gz"
-          curl -fsSL --retry 3 "$url/SHA256SUMS.txt" -o SHA256SUMS.txt
           curl -fsSL --retry 3 "$url/$file" -o "$file"
           python3 - "$file" <<'PY'
           import hashlib, os, pathlib, shutil, sys
           file = pathlib.Path(sys.argv[1])
-          sums = pathlib.Path('SHA256SUMS.txt').read_text().splitlines()
-          expected, = [line.split()[0] for line in sums if line.split()[-1] == file.name]
+          expected = '67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1'
           if hashlib.sha256(file.read_bytes()).hexdigest() != expected:
               sys.exit('Blood checksum mismatch')
           shutil.unpack_archive(file, 'sdk')
@@ -93,13 +102,17 @@ jobs:
             printf 'BLOOD_CC=%s\nBLOOD_CACHE_DIR=%s\n' "$BLOOD_CC" "$BLOOD_CACHE_DIR" >> "$GITHUB_ENV"
             printf '/usr/lib/llvm-18/bin\n%s\n' "$sdk" >> "$GITHUB_PATH"
           else
-            blood --version
+            blood --version | awk -v version="$VERSION" 'NR == 1 { print; match_version = ($2 == version) } END { exit !match_version }'
             blood pkg fetch
           fi
           git diff --exit-code -- package.lock
+          blood pkg fetch --offline --frozen
+          npm ci --prefix chart --include=dev --ignore-scripts --no-audit --no-fund
+          python3 chart/prepare.py "$RUNNER_TEMP/chart.wasm" --embed
           blood check
           blood lint
           blood build hemovane.main --release -o "$PROGRAM"
+          blood build hemovane_history_transfer.main --release -o "$RUNNER_TEMP/history-transfer"
       - name: Test
         run: blood test
       - name: Run once, read JSON and query the loopback server
@@ -136,6 +149,13 @@ jobs:
                           with urllib.request.urlopen('http://127.0.0.1:61380/api/report',timeout=2) as response:
                               body = json.load(response)
                           check(body)
+                          with urllib.request.urlopen('http://127.0.0.1:61380/',timeout=2) as response:
+                              assert not response.headers.get('Content-Encoding')
+                              dashboard = response.read()
+                              assert len(dashboard) == int(response.headers['Content-Length'])
+                              assert b'id="chartModule"' in dashboard
+                              assert len(dashboard) < 120000, len(dashboard)
+                              print(f'Dashboard: {len(dashboard)} uncompressed bytes')
                           if sys.platform == 'darwin':
                               assert int(read(exe,'--helper','tcp','127.0.0.1:61380','3')) >= 0
                           break
@@ -164,7 +184,13 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/browser" --no-save --ignore-scripts playwright@1.66.1
           "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
+          node tests/chart.cjs "$RUNNER_TEMP/chart.wasm"
           NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/browser.cjs
+          python3 tests/build_browser_fixture.py "$RUNNER_TEMP/vane-browser-fixture"
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/browser_native.cjs "$RUNNER_TEMP/vane-browser-fixture" "$RUNNER_TEMP/chart.wasm"
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/browser_state.cjs "$RUNNER_TEMP/vane-browser-fixture"
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/browser_history_view.cjs "$RUNNER_TEMP/vane-browser-fixture"
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/reports_browser.cjs "$RUNNER_TEMP/vane-browser-fixture"
       - name: Package and run the extracted executable
         run: |
           version="ci-$GITHUB_SHA"
@@ -172,12 +198,20 @@ jobs:
             version=$GITHUB_REF_NAME
           fi
           archive="hemovane-$version-$TARGET.tar.gz"
-          tar -czf "$archive" "$PROGRAM" LICENSE hemovane.example.conf
+          files=("$PROGRAM" LICENSE hemovane.example.conf)
+          if [[ $RUNNER_OS == Linux ]]; then
+            files+=(contrib/hemovane-smart.service contrib/hemovane-smart.timer)
+          fi
+          tar -czf "$archive" "${files[@]}"
           unpack=$(mktemp -d)
           tar -xzf "$archive" -C "$unpack"
           cmp LICENSE "$unpack/LICENSE"
           cmp hemovane.example.conf "$unpack/hemovane.example.conf"
           (cd "$unpack" && ./hemovane --help)
+          if [[ $RUNNER_OS == Linux ]]; then
+            python3 tests/smart_collector.py "$unpack"
+            python3 tests/mac_identity.py
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-${{ matrix.target }}

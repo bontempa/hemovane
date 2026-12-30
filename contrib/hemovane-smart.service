@@ -6,7 +6,8 @@ Type=oneshot
 RuntimeDirectory=hemovane/smart
 RuntimeDirectoryPreserve=yes
 UMask=0022
-ExecStart=/usr/local/bin/hemovane-smart
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/bin/hemovane --collect-smart
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=strict

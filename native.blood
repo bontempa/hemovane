@@ -4,9 +4,15 @@ namespace hemovane
 /// Facts only libc can answer; see `native/host.c`.
 pub extern service Native {
     fn platform_read(group: u64, mut buf: [u8]) -> u64 = "hemovane_platform_read";
-    fn mac_process(pid: u64, mut info: [u64], mut text: [u8]) -> u64 = "hemovane_mac_process";
-    fn mac_action(pid: u64, start: u64, op: i32, mut result: [i64]) -> i32 = "hemovane_mac_action";
-    fn mac_folder(path: [u8]) -> i64 = "hemovane_mac_folder";
+    fn mac_process(pid: u64, mut info: [u64], mut text: [u8]) -> u64 = "hemovane_mac_process_v2";
+    fn mac_argv(pid: u64, started: u64, uid: u64, mut bytes: [u8]) -> u64 = "hemovane_mac_argv_v2";
+    fn mac_target(pid: u64, mut facts: [u64]) -> i32 = "hemovane_mac_target";
+    fn mac_effect_v2(pid: u64, observed: [u64], signal: i32, nice: i64) -> i32 = "hemovane_mac_effect_v2";
+    fn mac_dir_open(parent: i32, name: [u8]) -> i32 = "hemovane_mac_dir_open";
+    fn mac_dir_close(fd: i32) = "hemovane_mac_dir_close";
+    fn mac_dir_begin(fd: i32) -> u64 = "hemovane_mac_dir_begin";
+    fn mac_dir_next(handle: u64, mut name: [u8]) -> i64 = "hemovane_mac_dir_next";
+    fn mac_dir_end(handle: u64) = "hemovane_mac_dir_end";
     fn page_size() -> u64 = "hemovane_page_size";
     fn clock_ticks() -> u64 = "hemovane_clock_ticks";
     fn fs_usage(path: [u8], mut out: [u64]) -> i32 = "hemovane_fs_usage";

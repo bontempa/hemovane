@@ -65,13 +65,67 @@ priv fn walk_checked(fd: std.os.Fd, dev: u64, depth: u64, mut walk: FolderWalk) 
     false
 }
 
+priv fn mac_walk(fd: i32, dev: u64, depth: u64, mut walk: FolderWalk) -> bool needs { Native } {
+    if depth > 256 { return false }
+    let info = [0u64, 0, 0, 0, 0, 0]
+    if Native.check_stat(fd, std.bytes.of_str(""), mut info) != 0 || info[5] == 0 || info[2] != dev || !add_blocks(mut walk, info[0]) { return false }
+    let entries = Native.mac_dir_begin(fd)
+    if entries == 0 { return false }
+    defer Native.mac_dir_end(entries)
+    let bytes = std.buf.filled(256, 0u8)
+    while true {
+        let n = Native.mac_dir_next(entries, mut bytes.view_of_mut())
+        if n < 0 || n > 256 { return false }
+        if n == 0 { return true }
+        let name = bytes.slice(0, n.to_u64())
+        if name[0] == 46 && (n == 1 || (n == 2 && name[1] == 46)) { continue }
+        if walk.remaining == 0 { return false }
+        walk.remaining -= 1
+        let code = Native.check_stat(fd, name, mut info)
+        if code == 2 { continue }
+        if code != 0 { return false }
+        if info[2] != dev { continue }
+        if info[5] != 0 {
+            let child = Native.mac_dir_open(fd, name)
+            if child == -2 { continue }
+            if child < 0 { return false }
+            defer Native.mac_dir_close(child)
+            if !mac_walk(child, dev, depth + 1, mut walk) { return false }
+        } else {
+            if info[4] > 1 {
+                if info[3] == 0 { return false }
+                if walk.links.contains(info[3]) { continue }
+                if walk.links.len() >= 20000 { return false }
+                let _ = walk.links.insert(info[3])
+            }
+            if !add_blocks(mut walk, info[0]) { return false }
+        }
+    }
+    false
+}
+
+priv fn mac_folder_allocated(path: str) -> Option<u64> needs { Native } {
+    if path.len() >= 1024 { return .None }
+    let fd = Native.mac_dir_open(-1, std.bytes.of_str(""))
+    if fd < 0 { return .None }
+    defer Native.mac_dir_close(fd)
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        let next = Native.mac_dir_open(fd, std.bytes.of_str(part))
+        if next < 0 { return .None }
+        Native.mac_dir_close(fd)
+        fd = next
+    }
+    let info = [0u64, 0, 0, 0, 0, 0]
+    if Native.check_stat(fd, std.bytes.of_str(""), mut info) != 0 { return .None }
+    let walk = FolderWalk {}
+    if !mac_walk(fd, info[2], 0, mut walk) || walk.blocks > 18014398509481983 { return .None }
+    .Some(walk.blocks * 512)
+}
+
 priv fn folder_allocated(path: str) -> Option<u64> needs { std.sys.Fs, Native } {
     if !path.starts_with("/") { return .None }
-    if std.os.target() is .MacOs {
-        let bytes = Native.mac_folder(std.bytes.of_str(path))
-        if bytes < 0 { return .None }
-        return .Some(bytes.to_u64())
-    }
+    if std.os.target() is .MacOs { return mac_folder_allocated(path) }
     let fd = std.sys.Fs.open("/", .ReadNonBlockNoFollow) ?? return .None
     defer std.sys.Fs.close_quiet(move fd)
     for part in path.split("/") {
