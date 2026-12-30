@@ -1,0 +1,114 @@
+namespace hemovane_chart
+
+// NUL-terminated schema records: field:label[:format], separated by pipes.
+// The renderer supplies locale number/date/case services and applies text nodes.
+// This vocabulary contains no HTML, selectors, URLs, or user data.
+@export("report_schema")
+pub fn report_schema(table: i32) -> std.ffi.CStr {
+    match table {
+        0 => c"name:Program|cpu_percent:CPU:pct|memory:Memory:size|pid:PID|user:User|state:State:state|threads:Threads:num|cpu_seconds:CPU time:age|read:Read:rate|write:Write:rate|nice:Nice|core:Core|virtual_memory:Virtual:size",
+        1 => c"name:Container|cpu_percent:CPU:pct|memory:Memory:size|status:State|age_seconds:Age:age|received:Received:rate|sent:Sent:rate|read:Read:rate|written:Written:rate",
+        2 => c"cpu_percent|memory|threads|cpu_seconds|read|write|virtual_memory",
+        3 => c"engine:Engine|image:Image|id:ID|ports:Ports|cpu_limit_percent:CPU limit:limitPct|memory_limit:Memory limit:limitSize",
+        4 => c"name:Name|read:Read:rate|write:Write:rate|read_wait:Read wait:wait|write_wait:Write wait:wait|reads:Reads/s:num|writes:Writes/s:num|read_total:Total read:size|write_total:Total written:size",
+        5 => c"name:Name|healthy:Health:Healthy/Failing/Unknown|model:Model|celsius:Temperature:°C|hours:Hours on:num|reallocated:Reallocated sectors:num|pending:Pending sectors:num",
+        6 => c"path:Folder|size:Size:folder|level:State:capital",
+        7 => c"name:Name|level:Level|running:State:Running/Stopped/—|present:Present:num|expected:Expected:num|rebuilt_percent:Rebuilt:pct",
+        8 => c"name:Name|in:In:rate|out:Out:rate|up:Link:Up/Down/—|speed:Speed:speed|in_total:Received:size|out_total:Sent:size|errors_in:In errors:num|errors_out:Out errors:num",
+        9 => c"listening:Listening:num|opening:Opening:num|established:Established:num|closing:Closing:num|udp:UDP:num|tracked:Tracked:num|tracked_max:Tracking limit:num",
+        10 => c"name:Name|dbm:Signal:dBm",
+        11 => c"provider:Provider|kind:Type|zone:Zone|id:ID|name:Name",
+        12 => c"cpu_percent:CPU:pct|memory_percent:Memory:pct|io_percent:I/O:pct",
+        13 => c"name:Name|celsius:Temperature:°C|high:High:°C|critical:Critical:°C",
+        14 => c"name:Name|rpm:Speed:rpm",
+        15 => c"name:Name|charge_percent:Charge:pct|charging:Status:Charging/Not charging/—",
+        16 => c"name:Name|rate:Interrupts/s:num",
+        17 => c"name:Name|driver:Driver|busy_percent:Busy:pct|memory_used:Used:size|memory_total:Memory:size|mhz:Clock:MHz|mhz_max:Maximum:MHz|celsius:Temperature:°C",
+        18 => c"name:Name|kind:Type|busy_percent:Busy:pct|used_percent:Used:pct|sessions:Sessions",
+        19 => c"name:Name|engine:Engine|status:State|cpu_percent:CPU:pct|cores:Cores|memory:Memory:size|memory_total:Total:size|load:Load|release:Release",
+        20 => c"name:Reading|careful:Careful|warning:Warning|critical:Critical",
+        21 => c"name:Name|kind:Type|state:State|sent:Sent:num|at:Last sent:sent|error:Error",
+        22 => c"running:Running:num|sleeping:Sleeping:num|other:Other:num|threads:Threads:num",
+        23 => c"resident:Resident:size|shared:Shared:size|private:Private:size|swap:Swap:size",
+        24 => c"read:Total read:size|written:Total written:size",
+        25 => c"app_memory:App memory:size|wired_memory:Wired memory:size|compressed_memory:Compressed memory:size",
+        26 => c"total:Total:size|available:Available:size|free:Free:size|buffers:Buffers:size|cached:Cached:size|active:Active:size|inactive:Inactive:size|shared:Shared:size|slab:Slab:size|swap_total:Total swap:size|swap_free:Swap free:size",
+        27 => c"name|user|pid|image|id|status",
+        28 => c"name:Program|count:Count:num|cpu_percent:CPU:pct|memory:Memory:size|threads:Threads:num|cpu_seconds:CPU time:age|read:Read:rate|write:Write:rate|virtual_memory:Virtual:size",
+        29 => c"user_percent:User:pct|system_percent:System:pct|iowait_percent:I/O wait:pct|nice_percent:Nice:pct|irq_percent:Interrupts:pct|steal_percent:Steal:pct",
+        30 => c"guest_percent:Guest:pct|switches:Switches:/s|interrupts:Interrupts:/s|soft_interrupts:Soft interrupts:/s",
+        31 => c"status:Running|cpu_percent:CPU:pct|memory:Memory:size|received:Received:rate|sent:Sent:rate",
+        32 => c"parent:Parent|started:Started:date|open_files:Open files|container:Container|io_class:I/O class|cores_allowed:Allowed cores",
+        33 => c"tcp:TCP sockets|udp:UDP sockets",
+        34 => c"voluntary:Voluntary switches|forced:Forced switches",
+        _ => c"",
+    }
+}
+
+@export("report_status")
+pub fn report_status(open: i32, observed: i32, anomalies: i32, level: i32) -> i32 {
+    if open == 0 {
+        return if observed == 0 { 0 } else if anomalies == 0 { 1 } else { 2 }
+    }
+    if open > 1 { 3 } else if level >= 0 && level <= 2 { 4 + level } else { 7 }
+}
+
+@export("report_available")
+pub fn report_available() -> i32 needs { ReportHost } {
+    // Borrow presence facts in tab order: processes, containers, storage,
+    // network, hardware, alerts. Overview is always available.
+    let enabled = 1
+    let bit = 2i32
+    let i = 0i32
+    for end in [3i32, 4, 9, 15, 34, 37] {
+        while i < end {
+            if ReportHost.present(i, -1) != 0 { enabled = enabled | bit }
+            i += 1
+        }
+        bit = bit << 1
+    }
+    enabled
+}
+
+// Ordered overview cards: CPU, memory, filesystem, temperature, then swap
+// when a primary reading is absent. Zero is observed.
+@export("report_vitals")
+pub fn report_vitals() -> i32 needs { ReportHost } {
+    let mask = 0i32
+    let i = 0i32
+    while i < 5 {
+        if (i != 4 || mask != 15) && ReportHost.present(i, -1) != 0 { mask = mask | (1i32 << i) }
+        i += 1
+    }
+    mask
+}
+
+// Return the scaled number separately from locale rounding and unit labels.
+// Age parts preserve the old signed remainder and fractional seconds.
+@export("report_value")
+pub fn report_value(kind: i32, value: f64, part: i32) -> f64 {
+    if kind == 0 {
+        let scaled = value
+        let i = 0i32
+        while i < part && i < 6 { scaled /= 1024.0; i += 1 }
+        return scaled
+    }
+    if kind == 1 { return if part == 0 { value } else { value / 1000.0 } }
+    if kind == 2 { return value / (if part == 2 { 1000000000.0 } else { 1000000.0 }) }
+    if kind == 4 { return if part == 0 { 2.0 } else if value == 0.0 { 1.0 } else { 0.0 } }
+    let unit = match part { 0 => 86400.0, 1 => 3600.0, _ => 60.0 }
+    let whole = std.f64.trunc(value / unit)
+    let rem = value - whole * unit
+    match part {
+        0 => std.f64.floor(value / unit),
+        1 => std.f64.floor((value - std.f64.trunc(value / 86400.0) * 86400.0) / unit),
+        2 => std.f64.floor((value - std.f64.trunc(value / 3600.0) * 3600.0) / unit),
+        _ => rem,
+    }
+}
+
+@export("report_sort")
+pub fn report_sort(current: f64, same: i32) -> f64 needs { ReportHost } {
+    if same != 0 { return -current }
+    if ReportHost.string(0, c"name|pid|user|state|status", 5) != 0 { 1.0 } else { -1.0 }
+}
