@@ -65,11 +65,18 @@ async function exercise(browser,http,candidate,width){
  await p.goto(root);
  await p.locator('#state',{hasText:'Live'}).waitFor();
  const shots={};
- const snap=async name=>{shots[name]=await p.locator('#main').evaluate(el=>({
-  text:el.innerText, buttons:[...el.querySelectorAll('button:enabled')].filter(n=>n.getClientRects().length).map(x=>x.innerText),
-  tables:[...el.querySelectorAll('table')].filter(n=>n.getClientRects().length).map(t=>[...t.rows].filter(n=>n.getClientRects().length).map(r=>[...r.cells].map(x=>x.innerText))),
-  tones:[...el.querySelectorAll('[style*="--tone"]')].filter(n=>n.getClientRects().length).map(n=>n.style.getPropertyValue('--tone'))
- }));};
+ const snap=async name=>{shots[name]=await p.locator('#main').evaluate(el=>{
+  // Chromium can omit unpainted content-visibility:auto rows from innerText.
+  // Sample all report rows, not just those near the viewport on this frame.
+  const style=new CSSStyleSheet();
+  style.replaceSync('.readings tbody tr{content-visibility:visible}');
+  document.adoptedStyleSheets.push(style);
+  try{return {
+   text:el.innerText, buttons:[...el.querySelectorAll('button:enabled')].filter(n=>n.getClientRects().length).map(x=>x.innerText),
+   tables:[...el.querySelectorAll('table')].filter(n=>n.getClientRects().length).map(t=>[...t.rows].filter(n=>n.getClientRects().length).map(r=>[...r.cells].map(x=>x.innerText))),
+   tones:[...el.querySelectorAll('[style*="--tone"]')].filter(n=>n.getClientRects().length).map(n=>n.style.getPropertyValue('--tone'))
+  };}finally{document.adoptedStyleSheets.pop()}
+ });};
  const view=async name=>{await p.evaluate(name=>location.hash=name,name);await p.locator('#heading').getByText(new RegExp(`^${name}$`,'i')).waitFor();};
  const refresh=async at=>{
   const response=p.waitForResponse(root+'api/report');
@@ -101,7 +108,23 @@ async function exercise(browser,http,candidate,width){
  assert.match(shots.containerImage.text,/api-2/);
  await view('storage');await snap('storage');assert.match(shots.storage.text,/Under a day left/);
  await view('hardware');await snap('hardware');
- await view('alerts');await snap('alerts');assert.match(shots.alerts.text,/Off/);
+ await view('alerts');
+ const limitsSelector='table[aria-label^="Limits in force"]';
+ const limits=p.locator(limitsSelector);
+ if(width===390){
+  // On mobile, put the settings beyond Chromium's offscreen rendering margin.
+  await limits.evaluate(table=>{table.closest('.alert-settings').style.marginTop='4000px'});
+  await p.waitForFunction(selector=>{
+   const row=document.querySelector(selector)?.tBodies[0]?.rows[0];
+   return row&&(getComputedStyle(row).contentVisibility!=='auto'||!row.cells[0].checkVisibility({contentVisibilityAuto:true}));
+  },limitsSelector);
+ }
+ await snap('alerts');assert.match(shots.alerts.text,/Off/);
+ if(width===390){
+  // With normal rendering restored, scrolling to the limits must show Off.
+  await limits.locator('td').first().scrollIntoViewIfNeeded();
+  await p.waitForFunction(()=>/\bOff\b/.test(document.querySelector('#main').innerText));
+ }
  await view('network');
  const quiet=p.locator('summary').filter({hasText:/quiet links?/});
  await quiet.click();await snap('initialQuiet');
