@@ -85,7 +85,8 @@ td :focus-visible,th :focus-visible{outline-offset:-2px}
 .barcell{display:grid;gap:4px;min-width:58px}
 .barcell .hc-meter{height:3px}
 .plot{background:var(--sink);border:1px solid var(--divider);border-radius:9px;padding:8px;position:relative}
-.graph{position:relative;height:104px;touch-action:pan-y;cursor:crosshair;background:linear-gradient(var(--divider) 1px,transparent 1px) 0 0/100% 50%}
+.graph{position:relative;height:104px;touch-action:pan-y pinch-zoom;user-select:none;cursor:crosshair;background:linear-gradient(var(--divider) 1px,transparent 1px) 0 0/100% 50%}
+.brush{position:absolute;inset-block:0;border:1px dashed var(--blue);background:var(--tint);pointer-events:none}
 .graph svg{width:100%;height:100%;overflow:visible}
 .metric .graph{height:44px}
 .metric .plot{margin-top:5px}
@@ -177,7 +178,7 @@ footer{padding:20px 1px;flex-wrap:wrap}@media(pointer:fine){html{overscroll-beha
 .scroll table:not(.compact) td:has(.barcell){min-width:92px}
 .scroll table:not(.compact) th{min-width:60px}
 .sorter{display:none}
-.graph[aria-disabled=true]{cursor:default}
+.graph[role=img]{cursor:default}
 .corelist+.sub{display:block;margin-top:8px}
 .metric .arrow{font-size:16px}
 .graph:focus-visible{outline-offset:4px}
@@ -312,7 +313,19 @@ td:has(.pick){padding-block:0}
 .program{display:flex;align-items:center;gap:6px}
 .program small{flex:none}
 @media(max-width:980px){.number{flex-wrap:wrap;gap:3px}.number small{flex-basis:100%;min-height:14px}}
-#noHistory,#activity,#unusual{margin:0 0 var(--gap)}
+#noHistory,#activity,#unusual,#chartWindow{margin:0 0 var(--gap)}
+#chartWindow:not([hidden]){display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:10px 12px}
+.chart-summary{min-width:0}
+.chart-summary strong{display:block;font-size:13px}
+#chartWindowReadout{font-variant-numeric:tabular-nums}
+.chart-tools{display:grid;grid-template-columns:repeat(5,auto)}
+.chart-tools button{padding-inline:9px;white-space:nowrap}
+.chart-tools button[aria-disabled=true]{opacity:.55;background:none;color:var(--muted);cursor:default}
+@media(max-width:560px){
+ #chartWindow:not([hidden]){display:grid;grid-template-columns:minmax(0,1fr);padding-inline:8px}
+ .chart-tools{grid-template-columns:repeat(5,minmax(0,1fr))}
+ .chart-tools button{padding-inline:2px;min-height:44px}
+}
 #activity summary{font-weight:600}
 #activity input{width:100%;accent-color:var(--blue);height:26px;margin:4px 0}
 #activity .peaks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:8px}
@@ -339,6 +352,11 @@ td:has(.pick){padding-block:0}
 <div id="range" class="hc-seg hc-push" role="group" aria-label="Chart history"><button id="ten">10 min</button><button id="hour">1 hour</button><button id="day">1 day</button></div>
 <div id="actions" hidden class="actions hc-push"><label class="hc-find"><input type="search" id="filter" name="filter" aria-label="Search" autocomplete="off" spellcheck="false"><kbd>/</kbd></label><label class="check" id="groupLabel"><input type="checkbox" id="group" name="group">Group by program</label></div></div>
 <p class="hc-note hc-info" id="noHistory" hidden>History is off on this server. Only current readings are shown.</p>
+<section class="hc-card" id="chartWindow" aria-labelledby="chartWindowTitle" hidden>
+<div class="chart-summary"><strong id="chartWindowTitle">Chart window</strong><div id="chartWindowReadout" class="sub" role="status"></div><div id="chartWindowBounds" class="sub"></div><div id="chartWindowHint" class="sub">Drag across a chart to zoom, or use the controls.</div></div>
+<div class="hc-seg chart-tools" role="group" aria-label="Chart window controls" aria-describedby="chartWindowHint">
+<button id="chartEarlier" type="button">Earlier</button><button id="chartLater" type="button">Later</button><button id="chartZoomIn" type="button">Zoom in</button><button id="chartZoomOut" type="button">Zoom out</button><button id="chartReset" type="button" aria-label="Reset chart window">Reset</button>
+</div></section>
 <div id="unusual" class="hc-note hc-warn" role="status" hidden></div>
 <section class="hc-card" id="activity" hidden><details><summary>Minute peaks · processes &amp; heat</summary>
 <div id="comparison" class="sub"></div>
@@ -459,20 +477,49 @@ const plots=new Map(),series={
  Network:['green',rate,'network_in','network_out','In','Out','blue'],
  'Disk activity':['cyan',rate,'disk_read','disk_write','Read','Write','purple']
 };
-let historyRows=[],step=5,pin=null,index=-1;
+// Only the full range follows the polling clock. An adjusted window keeps
+// its timestamps and source rows until reset.
+let historyRows=[],chartRows=[],historyNow=null,chartRange=null,step=5,pin=null,index=-1,activeBrush=null;
 function nearest(t){
- let l=0,r=historyRows.length-1;
- while(l<r){const m=(l+r)>>1;if(historyRows[m].at<t)l=m+1;else r=m}
- return l&&t-historyRows[l-1].at<historyRows[l].at-t?l-1:l;
+ let l=0,r=chartRows.length-1;
+ while(l<r){const m=(l+r)>>1;if(chartRows[m].at<t)l=m+1;else r=m}
+ return l&&t-chartRows[l-1].at<chartRows[l].at-t?l-1:l;
 }
 function duration(){return span==='ten'?600:span==='hour'?3600:86400}
-function position(t){return 1-(historyRows.at(-1).at-t)/duration()}
+const chartBounds=()=>chartRange??[historyNow-duration(),historyNow];
+const minChartSpan=()=>Math.min(duration(),Math.max(2,2*step));
+const clampChart=(n,min,max)=>Math.max(min,Math.min(max,n));
+function position(t){const [from,to]=chartBounds();return (t-from)/(to-from)}
+function setChartRange(start,width){
+ width=clampChart(Math.round(width),minChartSpan(),duration());
+ const from=clampChart(Math.round(start),historyNow-duration(),historyNow-width);
+ chartRange=width===duration()?null:[from,from+width];pin=null;draw();
+}
+const chartButtons={chartEarlier:(a,w)=>setChartRange(a-w/2,w),chartLater:(a,w)=>setChartRange(a+w/2,w),
+ chartZoomIn:(a,w)=>setChartRange(chartRange?a+w/4:a+w/2,w/2),chartZoomOut:(a,w)=>setChartRange(a-w/2,w*2),
+ chartReset:()=>{chartRange=null;pin=null;draw()}};
+for(const [id,action] of Object.entries(chartButtons))$(id).onclick=()=>{
+ if($(id).getAttribute('aria-disabled')==='true')return;
+ const [from,to]=chartBounds();action(from,to-from);
+};
+function chartToolbar(){
+ $('chartWindow').hidden=!canChart()||!plots.size;
+ if($('chartWindow').hidden)return;
+ const [from,to]=chartBounds(),width=to-from;
+ const dates=historyNow==null?'':when(from)+' → '+when(to);
+ text($('chartWindowReadout'),chartRange?'Inspecting · '+dates:historyNow==null?'Waiting for history…':paused?'Paused at last history update':'Following latest');
+ text($('chartWindowBounds'),chartRange?'':dates);
+ for(const [id,disabled] of Object.entries({chartEarlier:!chartRange||from<=historyNow-duration(),
+  chartLater:!chartRange||to>=historyNow,chartZoomIn:![...plots.values()].some(p=>p.graph.tabIndex===0)||width<=minChartSpan(),chartZoomOut:!chartRange,chartReset:!chartRange}))
+  $(id).setAttribute('aria-disabled',disabled);
+}
 function inspect(i){
- if(!historyRows.length)return;
- index=i==null?historyRows.length-1:Math.max(0,Math.min(i,historyRows.length-1));
- const row=historyRows[index];pin=i==null?null:row.at;
- const x=position(row.at),time=stampSeconds.format(row.at*1000);
+ if(!chartRows.length)return;
+ index=i==null?chartRows.length-1:clampChart(i,0,chartRows.length-1);
+ const row=chartRows[index];pin=i==null?null:row.at;
+ const x=position(row.at),time=span==='day'?when(row.at):stampSeconds.format(row.at*1000);
  for(const [name,{cursor,tip,graph}] of plots){
+  if(graph.tabIndex<0)continue;
   const [,fmt,a,b,k,l]=series[name],values=b?k+' '+fmt(row[a])+' · '+l+' '+fmt(row[b]):fmt(row[a]);
   cursor.hidden=tip.hidden=pin==null;
   if(pin!=null){cursor.style.left=x*100+'%';tip.style[x>.5?'right':'left']='0';tip.style[x>.5?'left':'right']='auto';text(tip,time+' · '+values)}
@@ -487,20 +534,42 @@ function plot(p,name,mini=false){
  const [tone,,,,,,alt]=series[name],outer=color(box(p,'plot','plot'),tone),graph=box(outer,'graph','graph');
  if(alt)graph.style.setProperty('--alt','var(--'+alt+')');
  graph.append($('canvas').content.cloneNode(true));
- const cursor=box(graph,'cursor','cursor'),tip=box(outer,'tip','tip'),empty=box(graph,'empty','empty');
- cursor.hidden=tip.hidden=true;
- graph.tabIndex=0;graph.setAttribute('role','slider');graph.setAttribute('aria-label',name+' history, use arrow keys for readings');graph.setAttribute('aria-valuemin',0);
- const move=e=>{
-  if(!historyRows.length)return;
-  const rect=graph.getBoundingClientRect(),end=historyRows.at(-1).at;
-  const t=end+((e.clientX-rect.left)/rect.width-1)*duration();
-  inspect(t<historyRows[0].at-step/2?null:nearest(t));
+ const cursor=box(graph,'cursor','cursor'),tip=box(outer,'tip','tip'),empty=box(graph,'empty','empty'),brush=box(graph,'brush','brush');
+ cursor.hidden=tip.hidden=brush.hidden=true;graph.tabIndex=-1;
+ const fraction=(e,rect)=>clampChart((e.clientX-rect.left)/rect.width,0,1);
+ const read=f=>{
+  if(graph.tabIndex<0)return;
+  const [from,to]=chartBounds(),t=from+f*(to-from),i=nearest(t);
+  inspect(Math.abs(t-chartRows[i].at)>gapLimit()/2?null:i);
  };
- graph.onpointerdown=graph.onpointermove=move;
- graph.onpointerleave=e=>{if(e.pointerType==='mouse'&&!graph.matches(':focus-visible'))inspect(null)};
- graph.onfocus=()=>{if(pin==null)inspect(index)};graph.onblur=()=>inspect(null);
+ const cancel=()=>{if(activeBrush?.graph===graph){activeBrush=null;brush.hidden=true}};
+ graph.onpointerdown=e=>{
+  if(graph.tabIndex<0||!e.isPrimary||e.button!==0)return;
+  const rect=graph.getBoundingClientRect();if(!rect.width)return;
+  const start=fraction(e,rect);
+  activeBrush={graph,id:e.pointerId,start,rect,cancel};graph.setPointerCapture(e.pointerId);read(start);
+ };
+ graph.onpointermove=e=>{
+  if(graph.tabIndex<0||!e.isPrimary)return;
+  if(activeBrush?.graph!==graph){if(e.pointerType==='mouse')read(fraction(e,graph.getBoundingClientRect()));return}
+  const {start,rect}=activeBrush,end=fraction(e,rect),size=Math.abs(end-start);
+  brush.hidden=size*rect.width<8;if(brush.hidden)return;
+  inspect(null);brush.style.left=100*Math.min(start,end)+'%';brush.style.width=100*size+'%';
+ };
+ graph.onpointerup=e=>{
+  if(activeBrush?.graph!==graph||activeBrush.id!==e.pointerId)return;
+  const {start,rect}=activeBrush,end=fraction(e,rect),size=Math.abs(end-start),[from,to]=chartBounds();cancel();
+  if(size*rect.width<8){read(end);return}
+  const width=to-from,target=Math.max(minChartSpan(),size*width);
+  setChartRange(from+(start+end)/2*width-target/2,target);
+ };
+ graph.onpointercancel=graph.onlostpointercapture=cancel;
+ graph.onpointerleave=e=>{if(graph.tabIndex>=0&&e.pointerType==='mouse'&&!activeBrush&&!graph.matches(':focus-visible'))inspect(null)};
+ graph.onfocus=()=>{if(graph.tabIndex>=0&&pin==null)inspect(index)};graph.onblur=()=>{if(graph.tabIndex>=0)inspect(null)};
  graph.onkeydown=e=>{
-  const i={ArrowLeft:index-1,ArrowDown:index-1,ArrowRight:index+1,ArrowUp:index+1,Home:0,End:historyRows.length-1,PageDown:index-10,PageUp:index+10}[e.key];
+  if(e.key==='Escape'&&activeBrush?.graph===graph){cancel();return}
+  if(graph.tabIndex<0)return;
+  const i={ArrowLeft:index-1,ArrowDown:index-1,ArrowRight:index+1,ArrowUp:index+1,Home:0,End:chartRows.length-1,PageDown:index-10,PageUp:index+10}[e.key];
   if(typeof i==='number'){e.preventDefault();inspect(i)}
  };
  outer.chart={graph,cursor,tip,empty,paths:graph.querySelectorAll('path'),ticks:mini?null:box(p,'ticks','between ticks')};
@@ -531,19 +600,25 @@ function trace(rows,key,buckets){
  return out;
 }
 function draw(){
- if(!plots.size)return;
- const rows=historyRows,last=rows.at(-1),gap=gapLimit();
- const xs=rows.map(r=>Math.round(10000*position(r.at))/10);
- for(const [name,{graph,paths,ticks,empty}] of plots){
+ const [from,to]=chartBounds(),gap=gapLimit();
+ const rows=chartRows=chartRange?historyRows.filter(r=>r.at>=from&&r.at<=to):historyRows;
+ const xs=rows.map(r=>Math.round(10000*(r.at-from)/(to-from))/10);
+ for(const [name,{graph,paths,ticks,empty,cursor,tip}] of plots){
   const [,fmt,a,b]=series[name];let max=fmt===pct?100:1,min=0,any=false;
   const keys=b?[a,b]:[a];
   for(const r of rows)for(const k of keys)if(known(r[k])){max=Math.max(max,r[k]);min=Math.min(min,r[k]);any=true}
-  const msg=any?'':rows.length?'No readings':'Waiting for data…';text(empty,msg);empty.hidden=any;
-  graph.setAttribute('aria-valuemax',Math.max(0,rows.length-1));graph.setAttribute('aria-disabled',!any);
-  if(!rows.length){graph.setAttribute('aria-valuenow',0);graph.setAttribute('aria-valuetext',msg);graph.querySelector('.cursor').hidden=graph.parentNode.querySelector('.tip').hidden=true}
+  const msg=any?'':historyNow==null?'Waiting for data…':'No readings in this window';text(empty,msg);empty.hidden=any;
+  graph.tabIndex=any?0:-1;graph.setAttribute('role',any?'slider':'img');
+  graph.setAttribute('aria-label',name+' history'+(any?', use arrow keys for readings':': '+msg));
+  if(any){graph.setAttribute('aria-valuemin',0);graph.setAttribute('aria-valuemax',rows.length-1)}
+  else{
+   for(const attr of ['aria-valuemin','aria-valuemax','aria-valuenow','aria-valuetext'])graph.removeAttribute(attr);
+   cursor.hidden=tip.hidden=true;
+   if(document.activeElement===graph)$('chartReset').focus({preventScroll:true});
+  }
   if(ticks){
-   const format=clock;
-   label(ticks,'from',last?format.format((last.at-duration())*1000):dash);label(ticks,'max',any?'Scale '+fmt(max):dash);label(ticks,'to',last?format.format(last.at*1000):dash);
+   const format=span==='day'?when:to-from<600?t=>stampSeconds.format(t*1000):t=>clock.format(t*1000);
+   label(ticks,'from',historyNow==null?dash:format(from));label(ticks,'max',any?'Scale '+fmt(max):dash);label(ticks,'to',historyNow==null?dash:format(to));
   }
   for(let j=0;j<(b?2:1);j++){
    const key=j?b:a;let line='',fill='',prev=null,start,end;
@@ -562,7 +637,8 @@ function draw(){
    }
   }
  }
- inspect(pin!=null&&last&&pin>=rows[0].at?nearest(pin):null);
+ inspect(pin!=null&&rows.length&&pin>=rows[0].at&&pin<=rows.at(-1).at?nearest(pin):null);
+ chartToolbar();
 }
 // Older reports do not have a storage series. Only add observations we actually saw.
 const diskReadings=new Map();
@@ -589,7 +665,7 @@ function activityView(){
 }
 $('minute').oninput=e=>{const i=Number(e.target.value);chosen=minutes[i]?.at;minuteAt(i)};
 $('latest').onclick=()=>{chosen=null;activityView()};
-function historyData(h){
+function historyData(h,now){
  const points=arr(h.points).filter(r=>known(r.at));step=h.step_seconds||5;
  if(points.length&&!Object.hasOwn(points.at(-1),'storage_percent')&&span!=='day'){
   const values=arr(report?.filesystems).filter(f=>!f.repeat&&!f.read_only).map(fullness).filter(known);
@@ -597,8 +673,9 @@ function historyData(h){
   while(diskReadings.size>3600)diskReadings.delete(diskReadings.keys().next().value);
   for(const pt of points)pt.storage_percent=diskReadings.get(pt.at);
  }
- historyRows=points.filter(r=>r.at>=points.at(-1).at-duration());
- minutes=arr(h.activity).filter(x=>x.at>=Math.floor((points.at(-1)?.at-duration())/60)*60);
+ historyNow=now??null;
+ historyRows=points.filter(r=>r.at>=historyNow-duration()&&r.at<=historyNow);
+ minutes=arr(h.activity).filter(x=>x.at>=Math.floor((historyNow-duration())/60)*60&&x.at<=historyNow);
  activityView();draw();text($('historyError'),'');
 }
 function sum(list,key){const vs=list.map(r=>r[key]).filter(known);return vs.length?vs.reduce((s,v)=>s+v,0):null}
@@ -1004,6 +1081,9 @@ function render(){
  revision++;const root=$('view');views[tab](root);
  for(const s of root.querySelectorAll('section'))if(s.rev!==revision)s.hidden=true;
  for(const [k,plot] of plots)if(plot.graph.closest('section').hidden)plots.delete(k);
+ if(!plots.size)chartRange=null;
+ if(activeBrush&&![...plots.values()].some(p=>p.graph===activeBrush.graph))activeBrush.cancel();
+ chartToolbar();
  activityView();
  $('range').hidden=!canChart()||(!plots.size&&$('activity').hidden);
  const unusual=arr(report.anomalies).join(' · ');
@@ -1016,7 +1096,11 @@ function navigate(){
  if(location.hash==='#main')history.replaceState(null,'','#'+(tab||'overview'));
  const wanted=location.hash.slice(1)||config.tab,next=tabs.includes(wanted)&&available[wanted]?wanted:'overview';
  if(location.hash!=='#'+next)history.replaceState(null,'','#'+next);
- if(tab===next){render();return}
+ if(tab===next){
+  const before=[...plots.values()];render();
+  if(plots.size!==before.length||[...plots.values()].some(p=>!before.includes(p)))draw();
+  return;
+ }
  tab=next;page=0;widths.disconnect();plots.clear();pin=null;
  const root=$('view');root.replaceChildren();root.slots=null;
  text($('heading'),capital(tab));text($('total'),'');nav.select(tab);
@@ -1030,7 +1114,7 @@ const platformFacts=r=>[r.memory_pressure,r.thermal_state,r.app_memory,r.wired_m
 function show(r){
  absent=new Set(arr(r.missing));
  const change=report&&report.features?.history!==r.features?.history;
- if(change){tab='';historyRows=[];minutes=[];chosen=null}
+ if(change){tab='';historyRows=[];historyNow=chartRange=null;minutes=[];chosen=null}
  if(r.features?.history===false)text($('historyError'),'');
  report=r;trackLinks(r.network,performance.now());openAlerts=arr(r.alerts).filter(a=>!known(a.ended));
  const levels=['critical','warning','careful'];openAlerts.sort((a,b)=>levels.indexOf(a.level)-levels.indexOf(b.level));
@@ -1059,9 +1143,16 @@ document.addEventListener('keydown',e=>{
 });
 let paused=false,timer,controller,lastGood='',auth=false;
 let historyTimer,historyController,historyDelay=5000;
-async function request(path,signal){
+async function request(path,signal,historyClock=false){
  const response=await fetch(path,{signal,cache:'no-store'});
  if(!response.ok)throw response.status;
+ if(historyClock){
+  // The native server does not send Date; use it when present, otherwise
+  // capture the browser clock at receipt. Never substitute a sample time.
+  const serverTime=Date.parse(response.headers?.get('Date'));
+  const now=Math.floor((Number.isFinite(serverTime)?serverTime:Date.now())/1000);
+  return {data:await response.json(),now};
+ }
  return response.json();
 }
 const polling=()=>!document.hidden&&!paused&&!auth;
@@ -1115,16 +1206,16 @@ async function tickHistory(){
  const timeout=setTimeout(()=>current.abort(),4500);
  try{
   if(historyFrozen())return;
-  const h=await request('api/history?span='+(span==='day'?'day':'hour'),current.signal);if(stale()||historyFrozen())return;
+  const {data:h,now}=await request('api/history?span='+(span==='day'?'day':'hour'),current.signal,true);if(stale()||historyFrozen())return;
   // A new server may not have completed its first longer history bucket yet.
   if(!h.points?.length&&span==='day'){
-   const recent=await request('api/history?span=hour',current.signal);if(stale()||historyFrozen())return;
+   const {data:recent,now:recentNow}=await request('api/history?span=hour',current.signal,true);if(stale()||historyFrozen())return;
    if(recent.points?.length){
     $('day').setAttribute('aria-pressed','false');span='hour';$('hour').setAttribute('aria-pressed','true');
-    historyData(recent);return;
+    historyData(recent,recentNow);return;
    }
   }
-  historyData(h);
+  historyData(h,now);
 
  }catch(e){
   if(stale())return;
@@ -1140,20 +1231,20 @@ async function tickHistory(){
 }
 $('pause').onclick=()=>{
  paused=!auth&&!paused;auth=false;
- Hemo.tool($('pause'),paused?'start':'pause',paused?'Resume':'Pause');Hemo.status($('state'),paused?'paused':'connecting');restart();
+ Hemo.tool($('pause'),paused?'start':'pause',paused?'Resume':'Pause');Hemo.status($('state'),paused?'paused':'connecting');chartToolbar();restart();
 };
 
 function frozen(){
  return $('panel').open||!$('peers').hidden||!getSelection()?.isCollapsed||document.activeElement.matches('.pick');
 }
 // Skip history work while inspecting a snapshot, but keep checking reports for process exits.
-function historyFrozen(){return frozen()||historyRows.length>0&&document.activeElement.matches('.graph, #minute')}
+function historyFrozen(){return frozen()||chartRange!=null||activeBrush!=null||document.activeElement.matches('.graph[role=slider], #minute')}
 Hemo.tool($('pause'),'pause','Pause');Hemo.status($('state'),'connecting');
 for(const id of ['ten','hour','day']){
  $(id).setAttribute('aria-pressed',span===id);
  $(id).onclick=()=>{
   if(span===id)return;
-  $(span).setAttribute('aria-pressed','false');span=id;$(id).setAttribute('aria-pressed','true');pin=null;save();historyData({});
+  $(span).setAttribute('aria-pressed','false');span=id;$(id).setAttribute('aria-pressed','true');pin=chartRange=null;save();historyData({});
   text($('historyError'),paused?'Resume to load history.':'Loading…');restart();
  };
 }

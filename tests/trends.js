@@ -10,7 +10,7 @@ if (typeof window === 'undefined') {
  const fixture=script.slice(script.indexOf('const sample='+'{'),script.lastIndexOf('}'));
  const run=`window.addEventListener('load',async()=>{
   const result=document.createElement('p');document.body.prepend(result);
-  try{show(sample);historyData(samples);testTrends();result.textContent='PASS'}
+  try{show(sample);historyData(samples,180);testTrends();result.textContent='PASS'}
   catch(error){result.textContent='FAIL: '+error.message;throw error}
  });`;
  process.stdout.write(html.replace('<script>',()=>'<script>'+fixture+run+'</script><script>'));
@@ -23,7 +23,7 @@ const sample={cpu_percent:20,alerts:[],host:'Demo',memory:{total:2048,available:
 const samples={points:[{at:120,cpu_percent:23},{at:180,cpu_percent:38}],activity:[
  {at:120,cpu:{at:120,pid:2,name:'<img onerror=x>',percent:120},checks:1,watches:0,with_jobs_c:62},
  {at:180,write:{at:181,pid:1,name:'Writer',bytes_per_second:512},checks:0,watches:0,without_jobs_c:51}]};
-window.fetch=async path=>({ok:true,json:async()=>path.includes('report')?sample:samples});
+window.fetch=async path=>({ok:true,headers:{get:()=>new Date(180000).toUTCString()},json:async()=>path.includes('report')?sample:samples});
 window.testTrends=()=>{
  const assert=(ok,msg)=>{if(!ok)throw Error(msg)};
  const el=id=>document.getElementById(id);

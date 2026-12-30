@@ -3,6 +3,7 @@ const { execFileSync } = require('node:child_process');
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const origin = 'http://127.0.0.1';
+const serverDate = at => ({date: new Date(at * 1000).toUTCString()});
 
 async function smoke() {
   const html = execFileSync(process.execPath, [require.resolve('./trends.js')]);
@@ -24,6 +25,8 @@ async function smoke() {
     await page.close();
     await inspection(browser);
     await liveRegressions(browser);
+    await chartWindow(browser, false);
+    await chartWindow(browser, true);
   } finally {
     await browser.close();
   }
@@ -48,7 +51,7 @@ async function inspection(browser) {
     if (url === root + 'api/history?span=hour') {
       const n = ++histories;
       await hold;
-      return route.fulfill({ json: { points: [{ at: 120, cpu_percent: n }, { at: 180, cpu_percent: 50 + n }], activity: [{ at: 120 }, { at: 180 }] } });
+      return route.fulfill({ headers: serverDate(180), json: { points: [{ at: 120, cpu_percent: n }, { at: 180, cpu_percent: 50 + n }], activity: [{ at: 120 }, { at: 180 }] } });
     }
     return route.abort();
   });
@@ -120,11 +123,11 @@ async function liveRegressions(browser) {
     if (url.pathname === '/') return route.fulfill({contentType: 'text/html', body: html});
     if (url.pathname === '/api/report') { reports++; return route.fulfill({json: fixture}); }
     if (url.pathname === '/api/history') {
-      if (url.search !== '?span=day') return route.fulfill({json: {step_seconds: 1, points: points.slice(-1)}});
+      if (url.search !== '?span=day') return route.fulfill({headers: serverDate(points.at(-1).at), json: {step_seconds: 1, points: points.slice(-1)}});
       const read = ++historyReads;
       if (read === 1) { startedDay(reports); await dayGate; }
       const rows = read === 1 ? points : points.concat({at: points.at(-1).at + 120, cpu_percent: 43});
-      return route.fulfill({json: {step_seconds: 120, points: rows}});
+      return route.fulfill({headers: serverDate(rows.at(-1).at), json: {step_seconds: 120, points: rows}});
     }
     if (url.pathname === '/api/process/41') {
       detailReads++;
@@ -172,6 +175,130 @@ async function liveRegressions(browser) {
     console.log('PASS: 120-second day chart and missing beat; independent Insight/history polls; PID focus and Escape');
   } finally {
     unblockDay();
+    await page.close();
+  }
+}
+
+async function chartWindow(browser, mobile) {
+  const html = execFileSync(process.execPath, [require.resolve('./trends.js'), '--page']);
+  const page = await browser.newPage({locale: 'en-US', timezoneId: 'UTC', isMobile: mobile, hasTouch: mobile,
+    colorScheme: mobile ? 'light' : 'dark', viewport: {width: mobile ? 320 : 1440, height: 900}});
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const end = Date.UTC(2026, 11, 30, 1) / 1000;
+  let serverNow = end, historyReads = 0, sendDate = true;
+  const points = [end - 72000, end - 71880, end - 71760].map(at => ({at, cpu_percent: 7}));
+  for (let offset = 7200; offset >= 3600; offset -= 120) {
+    if (offset !== 5400) points.push({at: end - offset, cpu_percent: offset === 4800 ? null : offset === 3600 ? 78 : 20});
+  }
+  await page.clock.setFixedTime(new Date((end + 3600) * 1000)); // Browser clock is an hour ahead of the server.
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin || route.request().method() !== 'GET') return route.abort();
+    if (url.pathname === '/') return route.fulfill({contentType: 'text/html', body: html});
+    if (url.pathname === '/api/report') return route.fulfill({json: {host: 'Fixture', cpu_percent: 78,
+      memory: {total: 4096, available: 1024}, interval_seconds: 1, features: {history: true}}});
+    if (url.pathname === '/api/history') {
+      historyReads++;
+      return route.fulfill({headers: sendDate ? serverDate(serverNow) : {}, json: {step_seconds: 120, points}});
+    }
+    return route.abort();
+  });
+  const control = id => page.locator('#chart' + id);
+  const activate = id => mobile ? control(id).tap() : control(id).press('Enter');
+  const chart = page.locator('.graph[aria-label^="CPU history"]:visible');
+  const memory = page.getByRole('img', {name: /Memory history: No readings/});
+  const segments = () => chart.locator('g path').first().evaluate(path => (path.getAttribute('d')?.match(/M/g) ?? []).length);
+  const mode = s => control('WindowReadout').filter({hasText: s}).waitFor({timeout: 5000});
+  const bounds = s => control('WindowBounds').filter({hasText: s}).waitFor({timeout: 5000});
+  try {
+    await page.goto(origin + '/#hardware');
+    await page.locator('#day').click();
+    await bounds(/Dec 29, 01:00:00.*Dec 30, 01:00:00/);
+    const ticks = chart.locator('xpath=../..').locator('.ticks');
+    assert.match(await ticks.textContent(), /Dec 29, 01:00:00.*Dec 30, 01:00:00/);
+    assert.equal(await segments(), 4, 'full day preserves absent buckets and null values');
+    const path = await chart.locator('g path').first().getAttribute('d');
+    assert.match(path, /L958\.3 [\d.]+$/, 'recent stale sample must leave room before the right edge');
+    assert.equal(await memory.getAttribute('tabindex'), '-1');
+    assert.equal(await memory.getAttribute('aria-valuenow'), null);
+    if (!mobile) {
+      await chart.press('End');
+      assert.match(await chart.getAttribute('aria-valuetext'), /Dec 30, 00:00:00, 78\.0%/);
+      await page.locator('#heading').focus();
+    }
+
+    serverNow += 120;
+    await bounds(/Dec 30, 01:02:00/); // Same rows, later HTTP Date.
+    await page.locator('#pause').click();
+    await mode('Paused at last history update');
+    const stopped = historyReads;
+    serverNow += 120;
+    await activate('ZoomIn');
+    await mode(/Inspecting.*Dec 29, 13:02:00.*Dec 30, 01:02:00/);
+    assert.equal(await segments(), 3);
+    assert.equal(await control('Later').getAttribute('aria-disabled'), 'true');
+    await activate('Earlier');
+    await mode(/Dec 29, 07:02:00.*Dec 29, 19:02:00/);
+    assert.equal(await segments(), 0);
+    assert.equal(await chart.getAttribute('role'), 'img');
+    assert.equal(await chart.getAttribute('tabindex'), '-1');
+    assert.match(await chart.getAttribute('aria-label'), /No readings in this window/);
+    if (mobile) await chart.tap(); else await chart.click();
+    assert.equal(await chart.locator('.cursor').isVisible(), false);
+    assert.equal(await chart.locator('.brush').isVisible(), false);
+    await activate('Later');
+    assert.equal(await segments(), 3);
+    await activate('ZoomOut');
+    await mode('Paused at last history update');
+    assert.equal(historyReads, stopped, 'local inspection does not resume paused reads');
+    await page.locator('#pause').click();
+    await bounds(/Dec 30, 01:04:00/);
+
+    // Use the actual visible controls on touch, and a backwards pointer brush on desktop.
+    if (mobile) await activate('ZoomIn');
+    else {
+      await chart.scrollIntoViewIfNeeded();
+      const {x,y,width,height} = await chart.boundingBox();
+      await page.mouse.move(x + width * .965, y + height / 2);
+      await page.mouse.down();
+      await page.mouse.move(x + width * .90, y + height / 2, {steps: 5});
+      assert.equal(await chart.locator('.brush').isVisible(), true);
+      await page.mouse.up();
+      await chart.press('Home');
+      assert.match(await chart.getAttribute('aria-valuetext'), /Dec 29, 23:00:00, 20\.0%/);
+    }
+    await mode('Inspecting');
+    assert.equal(await segments(), 3);
+    assert.equal(await chart.locator('.brush').isVisible(), false);
+    const frozen = await control('WindowReadout').textContent();
+    sendDate = false;
+    const reads = historyReads;
+    await page.waitForResponse(res => res.url() === origin + '/api/report' && res.ok());
+    assert.equal(historyReads, reads, 'adjusted window holds even when live reports poll');
+    assert.equal(await control('WindowReadout').textContent(), frozen);
+    await activate('Reset');
+    await mode('Following latest');
+    await bounds(/Dec 30, 02:00:00/); // No Date header: use browser receipt time, not the stale sample.
+    assert.equal(await segments(), 4);
+    assert.equal(await control('Reset').getAttribute('aria-disabled'), 'true');
+    if (!mobile) assert.equal(await control('Reset').evaluate(el => el === document.activeElement && el.matches(':focus-visible')), true);
+
+    for (const width of mobile ? [320, 390] : [559, 560, 561, 800, 801, 1000, 1440]) {
+      await page.setViewportSize({width,height:900});
+      await page.waitForFunction(() => innerWidth === document.documentElement.clientWidth && document.documentElement.scrollWidth <= innerWidth);
+      const geometry = await page.locator('#chartWindow').evaluate(bar => {
+        const box = bar.getBoundingClientRect(), buttons = [...bar.querySelectorAll('button')].map(el => el.getBoundingClientRect());
+        const summary = bar.querySelector('.chart-summary').getBoundingClientRect();
+        return {fits: buttons.every((b, i) => b.left >= box.left && b.right <= box.right && b.width > 0 &&
+          (!i || buttons[i-1].right <= b.left) && (summary.right <= b.left || summary.bottom <= b.top)), height: buttons[0].height};
+      });
+      assert.ok(geometry.fits, `toolbar overlaps at ${width}px`);
+      if (mobile) assert.ok(geometry.height >= 44, `touch target at ${width}px`);
+    }
+    assert.deepEqual(errors, []);
+    console.log(`PASS: ${mobile ? 'light 320px touch' : 'dark desktop keyboard/brush'} chart zoom, pan, reset, clock, empty plots and gaps`);
+  } finally {
     await page.close();
   }
 }
