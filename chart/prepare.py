@@ -96,7 +96,7 @@ def minify(esbuild, script):
 
 
 def compact_dashboard(esbuild):
-    """Minify the app script without touching its HTML markup."""
+    """Compact only the dashboard's own script and stylesheet."""
     source = (root / 'page.blood').read_text(encoding='utf-8')
     start = 'const DASHBOARD_SOURCE: str = r##"'
     if source.count(start) != 1:
@@ -107,6 +107,17 @@ def compact_dashboard(esbuild):
     if not (delimiter and opening and closing and rest == '</body></html>\n'
             and head.count('@chart-wasm@') == 1):
         raise SystemExit('unexpected dashboard script boundaries')
+    before, style_open, tail = head.partition('\n<style>\n')
+    style, style_close, after = tail.partition('</style>')
+    if not (style_open and style_close and style.strip() and after.startswith('</head>')
+            and head.count('<style>') == head.count('</style>') == 1):
+        raise SystemExit('unexpected dashboard stylesheet boundaries')
+    compact_style = subprocess.check_output([
+        esbuild, '--loader=css', '--charset=utf8', '--minify-whitespace',
+    ], input=style.encode('utf-8')).decode('utf-8').strip()
+    if not compact_style or '"##' in compact_style or '</style' in compact_style.lower():
+        raise SystemExit('minified stylesheet is not safe to embed in the dashboard literal')
+    head = before + style_open + compact_style + style_close + after
     return head + opening + minify(esbuild, script) + closing + rest
 
 
