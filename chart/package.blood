@@ -7,7 +7,7 @@ Package {
     ffi: Ffi {
         symbols: ["chart_at", "chart_value", "chart_command", "chart_change", "chart_duration", "chart_window", "chart_controls", "chart_hit", "chart_brush", "chart_cursor", "chart_index", "chart_position", "chart_in_window", "chart_plot", "chart_alert_bucket", "chart_alert_state",
                   "history_read", "history_emit", "history_cache", "history_span", "history_bounds", "history_step", "history_project", "history_window", "history_enabled", "history_toolbar", "history_activity_mode", "history_activity", "history_choose", "history_alert", "history_inspect", "history_tick_format", "history_pointer",
-                  "vs_*", "chart_rp_*", "report_schema", "report_status", "report_available", "report_value", "report_sort", "report_vitals"]
+                  "vs_*", "chart_rp_*", "report_*"]
         common: Link { ld_flags: ["--allow-undefined"] }
     }
 }

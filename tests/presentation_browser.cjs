@@ -74,7 +74,7 @@ async function inspect(browser,http,width,locale){
    const before=await inspect(browser,baseline,width,locale),after=await inspect(browser,candidate,width,locale);
    assert.deepEqual(after.view,before.view);
    assert.deepEqual(before.calls,{});
-   assert.deepEqual(Object.keys(after.calls).sort(),['report_available','report_schema','report_sort','report_status','report_value','report_vitals']);
+   assert.deepEqual(Object.keys(after.calls).sort(),['report_available','report_config','report_rule','report_schema','report_sort','report_status','report_value','report_vitals']);
    assert.ok(Object.values(after.calls).every(n=>n>0));
    console.log(`PASS ${width}px ${locale}: empty nav, report schemas, grouped/sorted processes, scaled readings, literal names and Darwin-shaped hardware`);
   }
