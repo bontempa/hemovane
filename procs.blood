@@ -115,7 +115,7 @@ priv fn read_command(path: str) -> str needs { std.sys.Fs } {
     command_text(buf.view_of())
 }
 
-priv fn read_processes() -> Vec<ProcStat> needs { std.sys.Fs } {
+priv fn collect_processes(with_commands: bool) -> Vec<ProcStat> needs { std.sys.Fs } {
     let out: Vec<ProcStat> = []
     let users = passwd_names(slurp("/etc/passwd"))
     for name in names_in("/proc") {
@@ -126,11 +126,20 @@ priv fn read_processes() -> Vec<ProcStat> needs { std.sys.Fs } {
         let uid = effective_uid(status)
         p.resident = resident_bytes(status)
         p.user = users.lookup(uid) ?? uid
-        if !p.kernel_thread { p.command = read_command("$path/cmdline") }
+        if !p.kernel_thread && with_commands { p.command = read_command("$path/cmdline") }
         p.io = process_io(slurp("$path/io"))
         out.push(p)
     }
     out
+}
+
+priv fn read_processes() -> Vec<ProcStat> needs { std.sys.Fs } {
+    collect_processes(true)
+}
+
+/// Host snapshot export never reads `/proc/PID/cmdline`; commands can contain secrets.
+priv fn read_processes_sanitized() -> Vec<ProcStat> needs { std.sys.Fs } {
+    collect_processes(false)
 }
 
 priv fn proc_rate(before: Option<u64>, after: Option<u64>, elapsed: u64) -> Option<u64> {

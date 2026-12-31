@@ -14,8 +14,10 @@ pub struct Snapshot {
     pub sensors: Vec<Sensor>
     pub processes: Vec<ProcStat>
     /// Nothing when no engine has a recent valid list.
-    pub containers: Option<Vec<Container>>
+    pub containers: Option<Vec<Container>> = .None
     pub count_processes: bool = true
+    /// Set when opt-in snapshot input is missing, expired, malformed or oversized.
+    pub snapshot_missing: Vec<str> = []
     pub kernel: KernelRaw = KernelRaw {}
     pub hardware: HardwareRaw = HardwareRaw {}
 }
@@ -143,17 +145,25 @@ priv fn read_filesystems() -> Vec<Filesystem> needs { std.sys.Fs, Native } {
 
 /// All platform readers return the same cumulative counters. Skip at the source,
 /// before opening files, contacting an engine or enumerating processes.
-priv fn take_snapshot(mut engines: Engines, skip: Vec<str>) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Env, Native } {
-    let containers: Option<Vec<Container>> = if skip.contains("containers") { .None } else { read_containers(mut engines, Native.clock_ticks()) }
+priv fn take_snapshot(mut engines: Engines, skip: Vec<str>, snapshot_in: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Env, Native } {
+    // Opt-in snapshot input suppresses local engine/mount/process collection
+    // so a missing file can never silently fall back to container-only rows.
+    let containers: Option<Vec<Container>> = if !snapshot_in.is_empty() || skip.contains("containers") { .None } else { read_containers(mut engines, Native.clock_ticks()) }
     let snapshot = empty_sample(std.sys.Clock.now())
     snapshot.containers = move containers
     snapshot.count_processes = !skip.contains("processcount")
+    let local_skip = skip.clone()
+    if !snapshot_in.is_empty() {
+        if !skip.contains("fs") && !local_skip.contains("fs") { local_skip.push("fs") }
+        if !skip.contains("processlist") && !local_skip.contains("processlist") { local_skip.push("processlist") }
+    }
     match std.os.target() {
-        .Linux => linux_sample(mut snapshot, skip)
-        .MacOs => mac_sample(mut snapshot, skip)
-        .Windows => windows_sample(mut snapshot, skip)
+        .Linux => linux_sample(mut snapshot, local_skip)
+        .MacOs => mac_sample(mut snapshot, local_skip)
+        .Windows => windows_sample(mut snapshot, local_skip)
         .Wasm => {}
     }
+    if !snapshot_in.is_empty() { apply_host_snapshot(mut snapshot, snapshot_in, skip) }
     snapshot
 }
 

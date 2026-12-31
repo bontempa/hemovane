@@ -1,0 +1,81 @@
+namespace hemovane
+
+test "host snapshot round trip keeps summaries and omits commands" {
+    let id = std.text.repeat("ab", 32)
+    let fs: Vec<Filesystem> = [Filesystem {
+        path: "/host/data"
+        kind: "ext4"
+        first: true
+        total: 1000
+        used: 400
+        available: 600
+        read_only: false
+    }]
+    let procs: Vec<ProcStat> = [ProcStat {
+        pid: 101
+        name: "worker"
+        state: "S"
+        ticks: 20
+        threads: 1
+        started: 5
+        rss_pages: 3
+        user: "service"
+        command: "secret-token --password=hunter2"
+        nice: -5
+        core: 0
+        virtual_memory: 4096
+        io: ProcIo { read: .Some(10), write: .Some(20) }
+        resident: .Some(3072)
+    }]
+    let cs: Vec<Container> = [Container {
+        id: id
+        name: "web"
+        image: "synthetic:1"
+        status: "running"
+        cpu_usec: 11
+        memory: 22
+        started: 33
+        engine: "docker"
+        command: "secret-token --env=***"
+        ports: "8080->80/tcp"
+        host_network: false
+        memory_limit: 44
+        cpu_limit: 50
+        disk: ContainerBytes { input: 55, output: 66 }
+        network: ContainerBytes { input: 77, output: 88 }
+    }]
+    let text = snapshot_json(fs, procs, .Some(cs), 100)
+    assert !text.contains("secret-token")
+    assert !text.contains("hunter2")
+    assert !text.contains("\"command\"")
+    assert !text.contains("socket")
+    let parsed = parse_host_snapshot(text, 101)?
+    assert parsed.filesystems.len() == 1 && parsed.filesystems[0].path == "/host/data"
+    assert parsed.processes.len() == 1 && parsed.processes[0].pid == 101
+    assert parsed.processes[0].command.is_empty()
+    assert parsed.processes[0].io.read is .Some(10)
+    let .Some(rows) = parsed.containers else {
+        assert false
+        return
+    }
+    assert rows.len() == 1 && rows[0].name == "web" && rows[0].command.is_empty()
+    assert rows[0].disk.output == 66 && rows[0].network.input == 77
+}
+
+test "host snapshot input expires and rejects forbidden keys or oversize" {
+    let text = snapshot_json([], [], .None, 100)
+    let ok = parse_host_snapshot(text, 100)?
+    assert ok.filesystems.is_empty() && ok.processes.is_empty()
+    let fresh: Option<HostSnapshot> = try parse_host_snapshot(text, 100 + SNAPSHOT_TTL_SECONDS)
+    assert fresh is .Some(_)
+    let stale: Option<HostSnapshot> = try parse_host_snapshot(text, 100 + SNAPSHOT_TTL_SECONDS + 1)
+    assert stale is .None
+    let future: Option<HostSnapshot> = try parse_host_snapshot(text, 99)
+    assert future is .None
+    let extra = "{\"kind\":\"hemovane-host-snapshot\",\"version\":1,\"created_at\":100,\"filesystems\":[],\"processes\":[],\"containers\":null,\"command\":\"secret\"}"
+    let bad: Option<HostSnapshot> = try parse_host_snapshot(extra, 100)
+    assert bad is .None
+    let huge = std.text.repeat(" ", SNAPSHOT_MAX + 1)
+    let over: Option<HostSnapshot> = try parse_host_snapshot(huge, 100)
+    assert over is .None
+}

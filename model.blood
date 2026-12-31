@@ -97,6 +97,10 @@ pub struct Settings {
     pub arrow_sort: bool = false
     /// Measure how much hemovane's own memory grows, then exit.
     pub memory_test: bool = false
+    /// One-shot host snapshot output file; empty means normal modes.
+    pub snapshot_out: str = ""
+    /// Opt-in host snapshot input file; empty means local sampling (default).
+    pub snapshot_in: str = ""
 }
 
 /// Memory figures in bytes.

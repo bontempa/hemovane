@@ -79,7 +79,7 @@ priv fn run_live(s: Settings, login: str, core: bool) needs { std.sys.Process, s
     let height: u64 = 0
     let dirty = false
     if local {
-        previous = .Some(take_snapshot(mut engines, s.skip))
+        previous = .Some(take_snapshot(mut engines, s.skip, s.snapshot_in))
         due = std.sys.Clock.now() + 300000000
     }
     while !ui.quit {
@@ -147,7 +147,7 @@ priv fn run_live(s: Settings, login: str, core: bool) needs { std.sys.Process, s
                     .None => { ui.stale = true; beats += 1; dirty = true }
                 }
             } else if previous is .Some(before) {
-                let after = take_snapshot(mut engines, s.skip)
+                let after = take_snapshot(mut engines, s.skip, s.snapshot_in)
                 let r = compare(before, after, page, hz, ui.order)
                 ui.now = wall_seconds()
                 observe(mut watchers[0], mut r, ui.now)

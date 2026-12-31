@@ -3,14 +3,14 @@
 # hemovane
 
 [![CI](https://github.com/bontempa/hemovane/actions/workflows/build.yml/badge.svg)](https://github.com/bontempa/hemovane/actions/workflows/build.yml)
-[![Version](https://img.shields.io/badge/version-0.3.0-blue)](package.blood)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](package.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 Monitor processors, memory, temperatures, network, disks, storage, containers and processes on Linux and macOS. View readings in a browser, live in the terminal, or as plain text and JSON. hemovane keeps a day of history, raises alerts and can send readings to 22 other systems. One [Blood](https://github.com/anomalyco/blood) executable, with no separate database or metrics service.
 
 [Hemo Suite](https://github.com/bontempa/hemo-suite) · [Hemodock](https://github.com/bontempa/hemodock) · [Hemofiles](https://github.com/bontempa/hemofiles) · [HemoGate](https://github.com/bontempa/hemogate) · [Hemoscout](https://github.com/bontempa/hemoscout) · [Hemovane](https://github.com/bontempa/hemovane)
 
-[Run hemovane](#use) · [Run with Docker](#run-with-docker) · [Web page and API](#web-page-and-api)
+[Run hemovane](#use) · [Run with Docker](#run-with-docker) · [Web page and API](#web-page-and-api) · [Host snapshots](#host-snapshots-in-a-container) · [Release notes](docs/release-notes.md)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/web-light.png">
@@ -52,7 +52,7 @@ Tagged releases publish `ghcr.io/bontempa/hemovane:VERSION` for Linux `amd64` an
 Set `version` to a published release number without the leading `v`. Start the container and check its health from the host:
 
 ```sh
-version=0.3.0
+version=0.4.0
 docker run -d --name hemovane --read-only --cap-drop ALL \
   --security-opt no-new-privileges \
   -p 127.0.0.1:61209:61209 "ghcr.io/bontempa/hemovane:$version"
@@ -62,6 +62,29 @@ curl -fsS http://127.0.0.1:61209/healthz
 Open `http://127.0.0.1:61209` in your browser. The image runs as `10001:10001`, mounts no host data or Docker socket, and keeps history in memory by default. Readings reflect what the container can see. Keep the published port on loopback and keep untrusted containers off its network: the default server does not require a password.
 
 To keep graphs, mount a dedicated volume writable by `10001:10001` at `/state`. Pass the full command after the image name: `--serve --bind 0.0.0.0 --port 61209 --history-dir /state/graphs`.
+
+### Host snapshots in a container
+
+The container still mounts no host data or Docker socket by default. To show host mounts, processes and container summaries inside it, opt in with a snapshot file produced on the host:
+
+```sh
+# On the host, as a user allowed to read the container engine if wanted.
+umask 077
+./hemovane --snapshot-out /run/hemovane/host-snapshot.json
+```
+
+Mount that file read-only and point the container at it:
+
+```sh
+docker run -d --name hemovane --read-only --cap-drop ALL \
+  --security-opt no-new-privileges \
+  -p 127.0.0.1:61209:61209 \
+  -v /run/hemovane/host-snapshot.json:/snapshots/host-snapshot.json:ro \
+  "ghcr.io/bontempa/hemovane:$version" \
+  --serve --bind 0.0.0.0 --port 61209 --snapshot-in /snapshots/host-snapshot.json
+```
+
+`HEMOVANE_SNAPSHOT_IN` sets the same input for local sampling; an explicitly empty variable does nothing, and the flag wins. Only host mounts, processes and containers come from the snapshot; CPU, memory, network and other readings still come from the container. The file is valid for 30 seconds, so regenerate it on your own schedule; hemovane installs no timer. It is written `0600`, so arrange read access for the container's UID `10001` without making it world-readable. If the snapshot is missing, expired, malformed or oversized, those readings are shown unavailable—never replaced by container-local data. Snapshot files exclude command lines, environment variables, sockets and credentials, but still contain host names, paths, users and ports: treat them as private. See [docs/snapshot.md](docs/snapshot.md) for the format, limits and safety rules.
 
 To build the image yourself, use a tested Linux executable for your image architecture, built on Ubuntu 24.04 as in CI. Extract its archive into a clean directory and set `context` to that directory. From the checkout matching the archive's source, record the commit and use only those files as the Docker build context:
 
@@ -83,6 +106,8 @@ docker build --build-arg SOURCE_REVISION="$revision" -f Dockerfile \
 | `hemovane --connect ADDRESS` | watch another machine, read only |
 | `hemovane --browse` | choose from the machines in your settings |
 | `hemovane --quiet` | run alerts and exports without a screen |
+| `hemovane --snapshot-out FILE` | write one sanitized host snapshot and exit |
+| `hemovane --snapshot-in FILE` | read opt-in host mount, process and container summaries |
 
 `--help` shows the common options and `--help all` shows every one. `--list` names the readings, which `--disable` and `--enable` switch off and on. `--completion` prints a script for bash, zsh, fish, tcsh or PowerShell.
 

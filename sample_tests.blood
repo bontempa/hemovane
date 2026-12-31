@@ -4,7 +4,7 @@ test "a disabled source is not sampled and container discovery is lazy" {
     provide { Native, std.sys.SystemFs, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Net.Live, std.os.Libc } {
         let engines = open_engines()
         defer close_engines(move engines)
-        let s = take_snapshot(mut engines, ["containers", "network", "diskio", "fs", "sensors", "gpu", "raid", "smart", "wifi", "irq", "connections", "processlist", "processcount", "mem", "memswap", "cpu", "load", "uptime", "system", "ip"])
+        let s = take_snapshot(mut engines, ["containers", "network", "diskio", "fs", "sensors", "gpu", "raid", "smart", "wifi", "irq", "connections", "processlist", "processcount", "mem", "memswap", "cpu", "load", "uptime", "system", "ip"], "")
         assert engines.first && engines.docker.path.is_empty() && engines.uid.is_empty()
         assert s.containers is .None && s.hardware.now.drives is .None
         assert s.network.is_empty() && s.filesystems.is_empty() && s.disks.is_empty()

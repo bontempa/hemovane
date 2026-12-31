@@ -65,6 +65,8 @@ priv fn full_help() -> str {
                            export just those programs.
       --export-overwrite   replace the export file at startup
       --quiet              run checks and exports without a screen
+      --snapshot-out FILE  write one sanitized host snapshot and exit
+      --snapshot-in FILE   read opt-in host mount/process/container summaries
       --memory-test        measure resident memory after warming up
                            use --stop-after for seconds per phase (default 60)
 
@@ -162,10 +164,13 @@ priv fn streaming(s: Settings) -> bool {
 
 priv fn check_options(mut s: Settings) fails { Usage } {
     let modes: u64 = 0
-    for mode in [s.quiet, s.memory_test, s.once || s.json, s.fetch, !s.lines.is_empty(), !s.lines_csv.is_empty(), !s.lines_json.is_empty(), s.browse, s.serve, s.self_test, s.hash_password, s.list, !s.completion.is_empty()] {
+    for mode in [s.quiet, s.memory_test, s.once || s.json, s.fetch, !s.lines.is_empty(), !s.lines_csv.is_empty(), !s.lines_json.is_empty(), s.browse, s.serve, s.self_test, s.hash_password, s.list, !s.completion.is_empty(), !s.snapshot_out.is_empty()] {
         if mode { modes += 1 }
     }
     if modes > 1 { fail Usage { message: "choose one output mode at a time" } }
+    if !s.snapshot_out.is_empty() && !s.snapshot_in.is_empty() { fail Usage { message: "--snapshot-out and --snapshot-in cannot be combined" } }
+    if !s.snapshot_out.is_empty() && !s.connect.is_empty() { fail Usage { message: "--snapshot-out cannot be combined with --connect" } }
+    if s.snapshot_out.len() > 1024 || s.snapshot_in.len() > 1024 { fail Usage { message: "snapshot paths are limited to 1024 bytes" } }
     if !s.template.is_empty() && !s.fetch { fail Usage { message: "--template needs --fetch" } }
     if !s.mcp_path.is_empty() {
         if !s.mcp { fail Usage { message: "--mcp-path needs --mcp" } }
@@ -383,6 +388,12 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
             s.arrow_sort = true
         } else if a == "--memory-test" {
             s.memory_test = true
+        } else if a == "--snapshot-out" {
+            i += 1
+            s.snapshot_out = text_arg(args, i)?
+        } else if a == "--snapshot-in" {
+            i += 1
+            s.snapshot_in = text_arg(args, i)?
         } else if a.starts_with("--password") {
             fail Usage { message: "use --password-file FILE" }
         } else {

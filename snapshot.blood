@@ -1,0 +1,365 @@
+/// File-only, opt-in host telemetry snapshot for mount, process and container summaries.
+///
+/// The producer is the same Vane binary run once on the host as the service uid.
+/// The consumer is the same Vane binary in a container with --snapshot-in FILE
+/// (or HEMOVANE_SNAPSHOT_IN). The snapshot contains only bounded sanitized
+/// summaries: no commands, environment, secrets, sockets or arbitrary file
+/// reads. The consumer never opens paths named by the snapshot; mount paths are
+/// row identities only. Stale, missing, malformed or oversized input marks the
+/// three supplied readings explicitly unavailable and never falls back to
+/// container-local mount/process/container data.
+namespace hemovane
+
+const SNAPSHOT_KIND: str = "hemovane-host-snapshot"
+const SNAPSHOT_VERSION: u64 = 1
+const SNAPSHOT_MAX: u64 = 4194304
+const SNAPSHOT_TTL_SECONDS: u64 = 30
+const SNAPSHOT_MAX_FILESYSTEMS: u64 = 4096
+const SNAPSHOT_MAX_PROCESSES: u64 = 8192
+const SNAPSHOT_MAX_CONTAINERS: u64 = 4096
+
+pub struct HostSnapshot {
+    pub filesystems: Vec<Filesystem>
+    pub processes: Vec<ProcStat>
+    pub containers: Option<Vec<Container>>
+}
+
+priv fn snapshot_bad() -> std.json.Bad {
+    std.json.Bad { at: 0, expected: "host snapshot value", found: .Other }
+}
+
+priv fn snapshot_now() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000000).to_u64()
+}
+
+/// Replace control bytes with spaces and cap by UTF-8 boundary, so a snapshot
+/// row can never smuggle a newline or unbounded free text into the wire file.
+priv fn snapshot_text(value: str, max: u64) -> str {
+    let out = ""
+    if max == 0 { return out }
+    for c in value.chars() {
+        if out.len() >= max { break }
+        let ch = std.text.from_scalar(c)
+        if ch.is_empty() { continue }
+        let b = ch.byte(0)
+        if b < 32 || b == 127 {
+            if out.len() + 1 <= max { out.push(" ") }
+            continue
+        }
+        if out.len() + ch.len() > max { break }
+        out.push(ch)
+    }
+    out
+}
+
+priv fn snapshot_text_ok(value: str, max: u64, allow_empty: bool) -> bool {
+    if value.len() > max || (!allow_empty && value.is_empty()) { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn snapshot_keys(obj: std.json.Cursor, allowed: str) fails { std.json.Bad } {
+    let names = words(allowed)
+    let scan = obj
+    while scan.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !names.contains(key) { fail snapshot_bad() }
+    }
+}
+
+priv fn snapshot_nullable_u64(obj: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    if obj.field(key)?.kind()? is .Null { return .None }
+    .Some(obj.field(key)?.as_u64()?)
+}
+
+priv fn snapshot_filesystems(root: std.json.Cursor) -> Vec<Filesystem> fails { std.json.Bad } {
+    let rows: Vec<Filesystem> = []
+    let list = root.field("filesystems")?
+    if list.kind()? != .Array { fail snapshot_bad() }
+    let cursor = list
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= SNAPSHOT_MAX_FILESYSTEMS { fail snapshot_bad() }
+        if x.kind()? != .Object { fail snapshot_bad() }
+        snapshot_keys(x, "path type first read_only total used available")?
+        let path = x.field("path")?.as_str()?
+        let kind = x.field("type")?.as_str()?
+        if !snapshot_text_ok(path, 1024, false) || !path.starts_with("/") { fail snapshot_bad() }
+        if !snapshot_text_ok(kind, 64, true) { fail snapshot_bad() }
+        rows.push(Filesystem {
+            path: path
+            kind: kind
+            first: x.field("first")?.as_bool()?
+            read_only: x.field("read_only")?.as_bool()?
+            total: x.field("total")?.as_u64()?
+            used: x.field("used")?.as_u64()?
+            available: x.field("available")?.as_u64()?
+        })
+    }
+    rows
+}
+
+priv fn snapshot_processes(root: std.json.Cursor) -> Vec<ProcStat> fails { std.json.Bad } {
+    let rows: Vec<ProcStat> = []
+    let list = root.field("processes")?
+    if list.kind()? != .Array { fail snapshot_bad() }
+    let cursor = list
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= SNAPSHOT_MAX_PROCESSES { fail snapshot_bad() }
+        if x.kind()? != .Object { fail snapshot_bad() }
+        snapshot_keys(x, "pid name state ticks threads started rss_pages resident user nice core virtual_memory read_bytes write_bytes kernel_thread")?
+        let pid = x.field("pid")?.as_u64()?
+        if pid == 0 { fail snapshot_bad() }
+        let name = x.field("name")?.as_str()?
+        let state = x.field("state")?.as_str()?
+        let user = x.field("user")?.as_str()?
+        if !snapshot_text_ok(name, 255, false) { fail snapshot_bad() }
+        if !snapshot_text_ok(state, 16, false) { fail snapshot_bad() }
+        if !snapshot_text_ok(user, 128, true) { fail snapshot_bad() }
+        rows.push(ProcStat {
+            pid: pid
+            name: name
+            state: state
+            ticks: x.field("ticks")?.as_u64()?
+            threads: x.field("threads")?.as_u64()?
+            started: x.field("started")?.as_u64()?
+            rss_pages: x.field("rss_pages")?.as_u64()?
+            user: user
+            // Commands are deliberately absent from the snapshot wire format.
+            command: ""
+            nice: x.field("nice")?.as_i64()?
+            core: x.field("core")?.as_u64()?
+            virtual_memory: x.field("virtual_memory")?.as_u64()?
+            io: ProcIo {
+                read: snapshot_nullable_u64(x, "read_bytes")?
+                write: snapshot_nullable_u64(x, "write_bytes")?
+            }
+            resident: snapshot_nullable_u64(x, "resident")?
+            kernel_thread: x.field("kernel_thread")?.as_bool()?
+        })
+    }
+    rows
+}
+
+priv fn snapshot_containers(root: std.json.Cursor) -> Option<Vec<Container>> fails { std.json.Bad } {
+    let list = root.field("containers")?
+    if list.kind()? is .Null { return .None }
+    if list.kind()? != .Array { fail snapshot_bad() }
+    let rows: Vec<Container> = []
+    let cursor = list
+    while cursor.next_elem()? is .Some(x) {
+        if rows.len() >= SNAPSHOT_MAX_CONTAINERS { fail snapshot_bad() }
+        if x.kind()? != .Object { fail snapshot_bad() }
+        snapshot_keys(x, "id name image status engine ports host_network cpu_usec memory started memory_limit cpu_limit disk_in disk_out net_in net_out")?
+        let id = x.field("id")?.as_str()?
+        if !is_container_id(id) { fail snapshot_bad() }
+        let name = x.field("name")?.as_str()?
+        let image = x.field("image")?.as_str()?
+        let status = x.field("status")?.as_str()?
+        let engine = x.field("engine")?.as_str()?
+        let ports = x.field("ports")?.as_str()?
+        if !snapshot_text_ok(name, 255, false) { fail snapshot_bad() }
+        if !snapshot_text_ok(image, 512, true) { fail snapshot_bad() }
+        if !snapshot_text_ok(status, 64, true) { fail snapshot_bad() }
+        if engine != "docker" && engine != "podman" { fail snapshot_bad() }
+        if !snapshot_text_ok(ports, 1024, true) { fail snapshot_bad() }
+        rows.push(Container {
+            id: id
+            name: name
+            image: image
+            status: status
+            engine: engine
+            // Engine command lines are deliberately absent from the snapshot.
+            command: ""
+            ports: ports
+            host_network: x.field("host_network")?.as_bool()?
+            cpu_usec: x.field("cpu_usec")?.as_u64()?
+            memory: x.field("memory")?.as_u64()?
+            started: x.field("started")?.as_u64()?
+            memory_limit: x.field("memory_limit")?.as_u64()?
+            cpu_limit: x.field("cpu_limit")?.as_u64()?
+            disk: ContainerBytes {
+                input: x.field("disk_in")?.as_u64()?
+                output: x.field("disk_out")?.as_u64()?
+            }
+            network: ContainerBytes {
+                input: x.field("net_in")?.as_u64()?
+                output: x.field("net_out")?.as_u64()?
+            }
+        })
+    }
+    .Some(rows)
+}
+
+priv fn parse_host_snapshot(text: str, now: u64) -> HostSnapshot fails { std.json.Bad } {
+    if text.len() > SNAPSHOT_MAX { fail snapshot_bad() }
+    let stream = std.json.Cursor.new(text)
+    stream.skip_value()?
+    if !stream.at_end() { fail snapshot_bad() }
+    let root = std.json.Cursor.new(text)
+    if root.kind()? != .Object { fail snapshot_bad() }
+    snapshot_keys(root, "kind version created_at filesystems processes containers")?
+    if root.field("kind")?.as_str()? != SNAPSHOT_KIND { fail snapshot_bad() }
+    if root.field("version")?.as_u64()? != SNAPSHOT_VERSION { fail snapshot_bad() }
+    let created = root.field("created_at")?.as_u64()?
+    if created > now || growth(created, now) > SNAPSHOT_TTL_SECONDS { fail snapshot_bad() }
+    HostSnapshot {
+        filesystems: snapshot_filesystems(root)?
+        processes: snapshot_processes(root)?
+        containers: snapshot_containers(root)?
+    }
+}
+
+priv fn load_host_snapshot(path: str, now: u64) -> Option<HostSnapshot> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, SNAPSHOT_MAX) ?? return .None
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    let parsed: Option<HostSnapshot> = try parse_host_snapshot(text, now)
+    parsed
+}
+
+/// Apply the opt-in snapshot or mark all three supplied readings unavailable.
+/// No local mount/process/container result survives an invalid or missing file.
+priv fn apply_host_snapshot(mut s: Snapshot, path: str, skip: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    if path.is_empty() { return }
+    let loaded = load_host_snapshot(path, snapshot_now())
+    let .Some(snap) = loaded else {
+        s.filesystems = []
+        s.processes = []
+        s.containers = .None
+        if !skip.contains("fs") { s.snapshot_missing.push("fs") }
+        if !skip.contains("processlist") {
+            s.snapshot_missing.push("processlist")
+            if !skip.contains("programlist") { s.snapshot_missing.push("programlist") }
+        }
+        if !skip.contains("processcount") { s.snapshot_missing.push("processcount") }
+        if !skip.contains("containers") { s.snapshot_missing.push("containers") }
+        return
+    }
+    if !skip.contains("fs") { s.filesystems = snap.filesystems }
+    if !skip.contains("processlist") { s.processes = snap.processes }
+    if !skip.contains("containers") { s.containers = snap.containers }
+}
+
+priv fn snapshot_json(filesystems: Vec<Filesystem>, processes: Vec<ProcStat>, containers: Option<Vec<Container>>, created_at: u64) -> str {
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_str("kind", SNAPSHOT_KIND)
+    j.field_u64("version", SNAPSHOT_VERSION)
+    j.field_u64("created_at", created_at)
+    j.key("filesystems")
+    j.begin_array()
+    for x in filesystems {
+        let path = snapshot_text(x.path, 1024)
+        if !path.starts_with("/") || path.is_empty() { continue }
+        j.begin_object()
+        j.field_str("path", path)
+        j.field_str("type", snapshot_text(x.kind, 64))
+        j.field_bool("first", x.first)
+        j.field_bool("read_only", x.read_only)
+        j.field_u64("total", x.total)
+        j.field_u64("used", x.used)
+        j.field_u64("available", x.available)
+        j.end_object()
+    }
+    j.end_array()
+    j.key("processes")
+    j.begin_array()
+    for x in processes {
+        let name = snapshot_text(x.name, 255)
+        let state = snapshot_text(x.state, 16)
+        j.begin_object()
+        j.field_u64("pid", x.pid)
+        j.field_str("name", if name.is_empty() { "-" } else { name })
+        j.field_str("state", if state.is_empty() { "?" } else { state })
+        j.field_u64("ticks", x.ticks)
+        j.field_u64("threads", x.threads)
+        j.field_u64("started", x.started)
+        j.field_u64("rss_pages", x.rss_pages)
+        if x.resident is .Some(value) { j.field_u64("resident", value) } else { j.field_null("resident") }
+        j.field_str("user", snapshot_text(x.user, 128))
+        j.field_i64("nice", x.nice)
+        j.field_u64("core", x.core)
+        j.field_u64("virtual_memory", x.virtual_memory)
+        if x.io.read is .Some(value) { j.field_u64("read_bytes", value) } else { j.field_null("read_bytes") }
+        if x.io.write is .Some(value) { j.field_u64("write_bytes", value) } else { j.field_null("write_bytes") }
+        j.field_bool("kernel_thread", x.kernel_thread)
+        j.end_object()
+    }
+    j.end_array()
+    j.key("containers")
+    match containers {
+        .None => j.null()
+        .Some(rows) => {
+            j.begin_array()
+            for x in rows {
+                if !is_container_id(x.id) { continue }
+                if x.engine != "docker" && x.engine != "podman" { continue }
+                let name = snapshot_text(x.name, 255)
+                j.begin_object()
+                j.field_str("id", x.id)
+                j.field_str("name", if name.is_empty() { "-" } else { name })
+                j.field_str("image", snapshot_text(x.image, 512))
+                j.field_str("status", snapshot_text(x.status, 64))
+                j.field_str("engine", x.engine)
+                j.field_str("ports", snapshot_text(x.ports, 1024))
+                j.field_bool("host_network", x.host_network)
+                j.field_u64("cpu_usec", x.cpu_usec)
+                j.field_u64("memory", x.memory)
+                j.field_u64("started", x.started)
+                j.field_u64("memory_limit", x.memory_limit)
+                j.field_u64("cpu_limit", x.cpu_limit)
+                j.field_u64("disk_in", x.disk.input)
+                j.field_u64("disk_out", x.disk.output)
+                j.field_u64("net_in", x.network.input)
+                j.field_u64("net_out", x.network.output)
+                j.end_object()
+            }
+            j.end_array()
+        }
+    }
+    j.end_object()
+    j.finish()
+}
+
+priv fn snapshot_publish(path: str, text: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let file = std.sys.AtomicFile.create(path, 384) ?? return false
+    if (try file.write_all(std.bytes.of_str(text))).is_err() || (try std.os.fchmod(file.borrow_fd().raw_fd(), 384)).is_err() {
+        std.sys.AtomicFile.abort(move file)
+        return false
+    }
+    (try std.sys.AtomicFile.commit_durable(move file, .Ordered)).is_ok()
+}
+
+/// Host-side one-shot export using the same collectors as native Vane.
+priv fn snapshot_export(path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.os.Libc, Native } {
+    if path.is_empty() || path.len() > 1024 {
+        std.sys.Stdio.eprintln("hemovane: snapshot output path is empty or too long")
+        return 1
+    }
+    let filesystems = read_filesystems()
+    let processes = read_processes_sanitized()
+    let engines = open_engines()
+    let containers = read_containers(mut engines, Native.clock_ticks())
+    close_engines(move engines)
+    if filesystems.len() > SNAPSHOT_MAX_FILESYSTEMS || processes.len() > SNAPSHOT_MAX_PROCESSES {
+        std.sys.Stdio.eprintln("hemovane: too many rows for a bounded host snapshot")
+        return 1
+    }
+    if containers is .Some(rows) && rows.len() > SNAPSHOT_MAX_CONTAINERS {
+        std.sys.Stdio.eprintln("hemovane: too many containers for a bounded host snapshot")
+        return 1
+    }
+    let text = snapshot_json(filesystems, processes, containers, snapshot_now())
+    if text.len() > SNAPSHOT_MAX {
+        std.sys.Stdio.eprintln("hemovane: host snapshot exceeds 4 MiB")
+        return 1
+    }
+    if !snapshot_publish(path, text) {
+        std.sys.Stdio.eprintln("hemovane: cannot write host snapshot to $path")
+        return 1
+    }
+    0
+}

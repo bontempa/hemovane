@@ -86,6 +86,7 @@ priv fn compare(before: Snapshot, after: Snapshot, page: u64, hz: u64, order: Or
     if !after.memory.available_known || after.memory.total == 0 {
         for key in ["mem.used", "mem.percent", "quicklook.mem"] { missing.push(key.clone()) }
     }
+    for key in after.snapshot_missing { if !missing.contains(key) { missing.push(key.clone()) } }
     let rows = tasks(before.processes, after.processes, elapsed, page, hz)
     sort_tasks(mut rows, order)
     let was: Vec<Container> = match before.containers {
