@@ -69,13 +69,16 @@ test "host snapshot sanitation keeps clean labels and bounds escaped ones" {
     assert snapshot_text("abc", 2) == "ab"
     assert snapshot_text("ééé", 5) == "éé"
     assert snapshot_text("a\nb", 2) == "a "
-    let ok = std.json.Cursor.new("{\"pid\":1,\"name\":\"worker\",\"state\":\"S\"}")
-    snapshot_process_keys(ok)?
-    let bad = std.json.Cursor.new("{\"command\":\"secret\"}")
-    assert (try snapshot_process_keys(bad)).is_err()
-    let root = std.json.Cursor.new("{\"kind\":\"hemovane-host-snapshot\",\"version\":1,\"created_at\":100,\"filesystems\":[],\"processes\":[],\"containers\":null}")
-    snapshot_root_keys(root)?
-    assert (try snapshot_root_keys(std.json.Cursor.new("{\"command\":\"secret\"}"))).is_err()
+    let proc = "{\"pid\":1,\"name\":\"worker\",\"state\":\"S\",\"ticks\":2,\"threads\":1,\"started\":1,\"rss_pages\":1,\"resident\":null,\"user\":\"\",\"nice\":0,\"core\":0,\"virtual_memory\":0,\"read_bytes\":null,\"write_bytes\":null,\"kernel_thread\":false}"
+    let ok_text = "{\"kind\":\"hemovane-host-snapshot\",\"version\":1,\"created_at\":100,\"filesystems\":[],\"processes\":[$proc],\"containers\":null}"
+    let ok = parse_host_snapshot(ok_text, 100)?
+    assert ok.processes.len() == 1 && ok.processes[0].pid == 1
+    let bad_proc = "{\"pid\":1,\"name\":\"worker\",\"state\":\"S\",\"ticks\":2,\"threads\":1,\"started\":1,\"rss_pages\":1,\"resident\":null,\"user\":\"\",\"nice\":0,\"core\":0,\"virtual_memory\":0,\"read_bytes\":null,\"write_bytes\":null,\"kernel_thread\":false,\"command\":\"secret\"}"
+    let bad_text = "{\"kind\":\"hemovane-host-snapshot\",\"version\":1,\"created_at\":100,\"filesystems\":[],\"processes\":[$bad_proc],\"containers\":null}"
+    let bad: Option<HostSnapshot> = try parse_host_snapshot(bad_text, 100)
+    assert bad is .None
+    let bad_root: Option<HostSnapshot> = try parse_host_snapshot("{\"kind\":\"hemovane-host-snapshot\",\"version\":1,\"created_at\":100,\"filesystems\":[],\"processes\":[],\"containers\":null,\"command\":\"secret\"}", 100)
+    assert bad_root is .None
 }
 
 test "host snapshot input expires and rejects forbidden keys or oversize" {
@@ -94,4 +97,135 @@ test "host snapshot input expires and rejects forbidden keys or oversize" {
     let huge = std.text.repeat(" ", SNAPSHOT_MAX + 1)
     let over: Option<HostSnapshot> = try parse_host_snapshot(huge, 100)
     assert over is .None
+}
+
+test "host snapshot parser keeps first duplicate and rejects missing trailing or malformed fields" {
+    let text = snapshot_json([], [], .None, 100)
+    let trailing: Option<HostSnapshot> = try parse_host_snapshot("$text x", 101)
+    assert trailing is .None
+    let missing_root: Option<HostSnapshot> = try parse_host_snapshot("{\"kind\":\"hemovane-host-snapshot\",\"version\":1,\"created_at\":100,\"filesystems\":[],\"processes\":[]}", 100)
+    assert missing_root is .None
+    let duplicate_root: Option<HostSnapshot> = try parse_host_snapshot("{\"kind\":\"hemovane-host-snapshot\",\"kind\":\"bad\",\"version\":1,\"created_at\":100,\"filesystems\":[],\"processes\":[],\"containers\":null}", 100)
+    assert duplicate_root is .Some(_)
+    let proc = "{\"pid\":101,\"pid\":202,\"name\":\"worker\",\"state\":\"S\",\"ticks\":20,\"threads\":1,\"started\":5,\"rss_pages\":3,\"resident\":null,\"user\":\"service\",\"nice\":-5,\"core\":0,\"virtual_memory\":4096,\"read_bytes\":null,\"write_bytes\":20,\"kernel_thread\":false}"
+    let text2 = "{\"kind\":\"hemovane-host-snapshot\",\"version\":1,\"created_at\":100,\"filesystems\":[],\"processes\":[$proc],\"containers\":null}"
+    let parsed = parse_host_snapshot(text2, 100)?
+    assert parsed.processes.len() == 1 && parsed.processes[0].pid == 101
+    assert parsed.processes[0].resident is .None && parsed.processes[0].io.read is .None
+    assert (parsed.processes[0].io.write ?? 0) == 20
+    let missing_field = "{\"kind\":\"hemovane-host-snapshot\",\"version\":1,\"created_at\":100,\"filesystems\":[],\"processes\":[{\"pid\":101,\"name\":\"worker\",\"state\":\"S\",\"threads\":1,\"started\":5,\"rss_pages\":3,\"resident\":null,\"user\":\"service\",\"nice\":0,\"core\":0,\"virtual_memory\":4096,\"read_bytes\":null,\"write_bytes\":null,\"kernel_thread\":false}],\"containers\":null}"
+    let missing_proc: Option<HostSnapshot> = try parse_host_snapshot(missing_field, 100)
+    assert missing_proc is .None
+    let bad_null = "{\"kind\":\"hemovane-host-snapshot\",\"version\":1,\"created_at\":100,\"filesystems\":[],\"processes\":[{\"pid\":null,\"name\":\"worker\",\"state\":\"S\",\"ticks\":20,\"threads\":1,\"started\":5,\"rss_pages\":3,\"resident\":null,\"user\":\"service\",\"nice\":0,\"core\":0,\"virtual_memory\":4096,\"read_bytes\":null,\"write_bytes\":null,\"kernel_thread\":false}],\"containers\":null}"
+    let null_pid: Option<HostSnapshot> = try parse_host_snapshot(bad_null, 100)
+    assert null_pid is .None
+    let bad_shape = "{\"kind\":\"hemovane-host-snapshot\",\"version\":1,\"created_at\":100,\"filesystems\":{},\"processes\":[],\"containers\":null}"
+    let shape: Option<HostSnapshot> = try parse_host_snapshot(bad_shape, 100)
+    assert shape is .None
+}
+
+test "host snapshot consumer applies synthetic rows and fails closed on missing or stale" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        let id = std.text.repeat("ab", 32)
+        let fs: Vec<Filesystem> = [Filesystem {
+            path: "/host/data"
+            kind: "ext4"
+            first: true
+            total: 1000
+            used: 400
+            available: 600
+            read_only: false
+        }]
+        let procs: Vec<ProcStat> = [ProcStat {
+            pid: 101
+            name: "worker"
+            state: "S"
+            ticks: 20
+            threads: 1
+            started: 5
+            rss_pages: 3
+            user: "service"
+            command: "must-not-be-exported"
+            nice: -5
+            core: 0
+            virtual_memory: 4096
+            io: ProcIo { read: .Some(10), write: .Some(20) }
+            resident: .Some(3072)
+        }]
+        let cs: Vec<Container> = [Container {
+            id: id
+            name: "web"
+            image: "synthetic:1"
+            status: "running"
+            cpu_usec: 11
+            memory: 22
+            started: 33
+            engine: "docker"
+            command: "must-not-be-exported"
+            ports: "8080->80/tcp"
+            host_network: false
+            memory_limit: 44
+            cpu_limit: 50
+            disk: ContainerBytes { input: 55, output: 66 }
+            network: ContainerBytes { input: 77, output: 88 }
+        }]
+        let now = snapshot_now()
+        std.sys.write_text("/snap.json", snapshot_json(fs, procs, .Some(cs), now))?
+        let applied = empty_sample(0)
+        apply_host_snapshot(mut applied, "/snap.json", [])
+        assert applied.filesystems.len() == 1 && applied.filesystems[0].path == "/host/data"
+        assert applied.processes.len() == 1 && applied.processes[0].pid == 101
+        assert applied.processes[0].command.is_empty()
+        let .Some(rows) = applied.containers else {
+            assert false
+            return
+        }
+        assert rows.len() == 1 && rows[0].name == "web" && rows[0].disk.output == 66
+        assert applied.snapshot_missing.is_empty()
+        let skipped = empty_sample(0)
+        apply_host_snapshot(mut skipped, "/snap.json", ["fs", "containers"])
+        assert skipped.filesystems.is_empty() && skipped.processes.len() == 1
+        assert skipped.containers is .None && skipped.snapshot_missing.is_empty()
+        let next_fs: Vec<Filesystem> = [Filesystem {
+            path: "/host/next"
+            kind: "xfs"
+            first: false
+            total: 2000
+            used: 100
+            available: 1900
+            read_only: true
+        }]
+        std.sys.write_text("/snap.json", snapshot_json(next_fs, [], .None, snapshot_now()))?
+        let refreshed = empty_sample(0)
+        apply_host_snapshot(mut refreshed, "/snap.json", [])
+        assert refreshed.filesystems.len() == 1 && refreshed.filesystems[0].path == "/host/next"
+        assert refreshed.processes.is_empty() && refreshed.containers is .None
+        assert refreshed.snapshot_missing.is_empty()
+        let missing = empty_sample(0)
+        apply_host_snapshot(mut missing, "/absent.json", ["fs", "processcount"])
+        assert missing.filesystems.is_empty() && missing.processes.is_empty() && missing.containers is .None
+        assert missing.snapshot_missing.contains("processlist") && missing.snapshot_missing.contains("programlist")
+        assert missing.snapshot_missing.contains("containers")
+        assert !missing.snapshot_missing.contains("fs") && !missing.snapshot_missing.contains("processcount")
+        std.sys.write_text("/stale.json", snapshot_json([], [], .None, now - SNAPSHOT_TTL_SECONDS - 1))?
+        let stale = empty_sample(0)
+        apply_host_snapshot(mut stale, "/stale.json", [])
+        assert stale.filesystems.is_empty() && stale.processes.is_empty() && stale.containers is .None
+        assert stale.snapshot_missing.contains("fs") && stale.snapshot_missing.contains("processlist")
+        assert stale.snapshot_missing.contains("programlist") && stale.snapshot_missing.contains("processcount")
+        assert stale.snapshot_missing.contains("containers")
+        let local_fs: Vec<Filesystem> = [Filesystem {
+            path: "/local/cache"
+            kind: "tmpfs"
+            first: true
+            total: 10
+            used: 4
+            available: 6
+            read_only: false
+        }]
+        let empty_var = empty_sample(0)
+        empty_var.filesystems = local_fs
+        apply_host_snapshot(mut empty_var, "", [])
+        assert empty_var.filesystems.len() == 1 && empty_var.snapshot_missing.is_empty()
+    }
 }

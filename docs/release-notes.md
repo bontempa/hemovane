@@ -1,5 +1,9 @@
 # Release notes
 
+## v0.4.2
+
+The host snapshot reader now parses each field once. Snapshot expiry, collection frequency and validation rules are unchanged.
+
 ## v0.4.1
 
 ### Performance

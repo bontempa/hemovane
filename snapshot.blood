@@ -56,120 +56,253 @@ priv fn snapshot_text(value: str, max: u64) -> str {
 
 priv fn snapshot_text_ok(value: str, max: u64, allow_empty: bool) -> bool {
     if value.len() > max || (!allow_empty && value.is_empty()) { return false }
-    for i in 0..value.len() {
-        let b = value.byte(i)
+    let bytes: [u8] = value
+    for i in 0..bytes.len() {
+        let b = bytes[i]
         if b < 32 || b == 127 { return false }
     }
     true
 }
 
-priv fn snapshot_root_keys(obj: std.json.Cursor) fails { std.json.Bad } {
-    let scan = obj
+priv fn snapshot_nullable_value(c: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    if c.kind()? is .Null { return .None }
+    .Some(c.as_u64()?)
+}
+
+/// Read every field once. Unknown keys fail, duplicate keys keep the first value
+/// (matching `Cursor.field`), and every expected key must be present.
+priv fn snapshot_filesystem_row(x: std.json.Cursor) -> Filesystem fails { std.json.Bad } {
+    let path = ""
+    let kind = ""
+    let first = false
+    let read_only = false
+    let total: u64 = 0
+    let used: u64 = 0
+    let available: u64 = 0
+    let seen: u64 = 0
+    let scan = x
     while scan.next_field()? is .Some(f) {
-        let key = f.key_str()?
-        if !(key == "kind" || key == "version" || key == "created_at" || key == "filesystems" || key == "processes" || key == "containers") { fail snapshot_bad() }
+        if f.key_eq("path") {
+            if (seen & 1) == 0 { path = f.value.as_str()?; seen |= 1 }
+        } else if f.key_eq("type") {
+            if (seen & 2) == 0 { kind = f.value.as_str()?; seen |= 2 }
+        } else if f.key_eq("first") {
+            if (seen & 4) == 0 { first = f.value.as_bool()?; seen |= 4 }
+        } else if f.key_eq("read_only") {
+            if (seen & 8) == 0 { read_only = f.value.as_bool()?; seen |= 8 }
+        } else if f.key_eq("total") {
+            if (seen & 16) == 0 { total = f.value.as_u64()?; seen |= 16 }
+        } else if f.key_eq("used") {
+            if (seen & 32) == 0 { used = f.value.as_u64()?; seen |= 32 }
+        } else if f.key_eq("available") {
+            if (seen & 64) == 0 { available = f.value.as_u64()?; seen |= 64 }
+        } else { fail snapshot_bad() }
+    }
+    if seen != 127 { fail snapshot_bad() }
+    if !snapshot_text_ok(path, 1024, false) || !path.starts_with("/") { fail snapshot_bad() }
+    if !snapshot_text_ok(kind, 64, true) { fail snapshot_bad() }
+    Filesystem {
+        path: path
+        kind: kind
+        first: first
+        read_only: read_only
+        total: total
+        used: used
+        available: available
     }
 }
 
-priv fn snapshot_filesystem_keys(obj: std.json.Cursor) fails { std.json.Bad } {
-    let scan = obj
-    while scan.next_field()? is .Some(f) {
-        let key = f.key_str()?
-        if !(key == "path" || key == "type" || key == "first" || key == "read_only" || key == "total" || key == "used" || key == "available") { fail snapshot_bad() }
-    }
-}
-
-priv fn snapshot_process_keys(obj: std.json.Cursor) fails { std.json.Bad } {
-    let scan = obj
-    while scan.next_field()? is .Some(f) {
-        let key = f.key_str()?
-        if !(key == "pid" || key == "name" || key == "state" || key == "ticks" || key == "threads" || key == "started" || key == "rss_pages" || key == "resident" || key == "user" || key == "nice" || key == "core" || key == "virtual_memory" || key == "read_bytes" || key == "write_bytes" || key == "kernel_thread") { fail snapshot_bad() }
-    }
-}
-
-priv fn snapshot_container_keys(obj: std.json.Cursor) fails { std.json.Bad } {
-    let scan = obj
-    while scan.next_field()? is .Some(f) {
-        let key = f.key_str()?
-        if !(key == "id" || key == "name" || key == "image" || key == "status" || key == "engine" || key == "ports" || key == "host_network" || key == "cpu_usec" || key == "memory" || key == "started" || key == "memory_limit" || key == "cpu_limit" || key == "disk_in" || key == "disk_out" || key == "net_in" || key == "net_out") { fail snapshot_bad() }
-    }
-}
-
-priv fn snapshot_nullable_u64(obj: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
-    if obj.field(key)?.kind()? is .Null { return .None }
-    .Some(obj.field(key)?.as_u64()?)
-}
-
-priv fn snapshot_filesystems(root: std.json.Cursor) -> Vec<Filesystem> fails { std.json.Bad } {
+priv fn snapshot_filesystems_list(list: std.json.Cursor) -> Vec<Filesystem> fails { std.json.Bad } {
     let rows: Vec<Filesystem> = []
-    let list = root.field("filesystems")?
     if list.kind()? != .Array { fail snapshot_bad() }
     let cursor = list
     while cursor.next_elem()? is .Some(x) {
         if rows.len() >= SNAPSHOT_MAX_FILESYSTEMS { fail snapshot_bad() }
         if x.kind()? != .Object { fail snapshot_bad() }
-        snapshot_filesystem_keys(x)?
-        let path = x.field("path")?.as_str()?
-        let kind = x.field("type")?.as_str()?
-        if !snapshot_text_ok(path, 1024, false) || !path.starts_with("/") { fail snapshot_bad() }
-        if !snapshot_text_ok(kind, 64, true) { fail snapshot_bad() }
-        rows.push(Filesystem {
-            path: path
-            kind: kind
-            first: x.field("first")?.as_bool()?
-            read_only: x.field("read_only")?.as_bool()?
-            total: x.field("total")?.as_u64()?
-            used: x.field("used")?.as_u64()?
-            available: x.field("available")?.as_u64()?
-        })
+        rows.push(snapshot_filesystem_row(x)?)
     }
     rows
 }
 
-priv fn snapshot_processes(root: std.json.Cursor) -> Vec<ProcStat> fails { std.json.Bad } {
+priv fn snapshot_process_row(x: std.json.Cursor) -> ProcStat fails { std.json.Bad } {
+    let pid: u64 = 0
+    let name = ""
+    let state = ""
+    let ticks: u64 = 0
+    let threads: u64 = 0
+    let started: u64 = 0
+    let rss_pages: u64 = 0
+    let resident: Option<u64> = .None
+    let user = ""
+    let nice: i64 = 0
+    let core: u64 = 0
+    let virtual_memory: u64 = 0
+    let read_bytes: Option<u64> = .None
+    let write_bytes: Option<u64> = .None
+    let kernel_thread = false
+    let seen: u64 = 0
+    let scan = x
+    while scan.next_field()? is .Some(f) {
+        if f.key_eq("pid") {
+            if (seen & 1) == 0 { pid = f.value.as_u64()?; seen |= 1 }
+        } else if f.key_eq("name") {
+            if (seen & 2) == 0 { name = f.value.as_str()?; seen |= 2 }
+        } else if f.key_eq("state") {
+            if (seen & 4) == 0 { state = f.value.as_str()?; seen |= 4 }
+        } else if f.key_eq("ticks") {
+            if (seen & 8) == 0 { ticks = f.value.as_u64()?; seen |= 8 }
+        } else if f.key_eq("threads") {
+            if (seen & 16) == 0 { threads = f.value.as_u64()?; seen |= 16 }
+        } else if f.key_eq("started") {
+            if (seen & 32) == 0 { started = f.value.as_u64()?; seen |= 32 }
+        } else if f.key_eq("rss_pages") {
+            if (seen & 64) == 0 { rss_pages = f.value.as_u64()?; seen |= 64 }
+        } else if f.key_eq("resident") {
+            if (seen & 128) == 0 { resident = snapshot_nullable_value(f.value)?; seen |= 128 }
+        } else if f.key_eq("user") {
+            if (seen & 256) == 0 { user = f.value.as_str()?; seen |= 256 }
+        } else if f.key_eq("nice") {
+            if (seen & 512) == 0 { nice = f.value.as_i64()?; seen |= 512 }
+        } else if f.key_eq("core") {
+            if (seen & 1024) == 0 { core = f.value.as_u64()?; seen |= 1024 }
+        } else if f.key_eq("virtual_memory") {
+            if (seen & 2048) == 0 { virtual_memory = f.value.as_u64()?; seen |= 2048 }
+        } else if f.key_eq("read_bytes") {
+            if (seen & 4096) == 0 { read_bytes = snapshot_nullable_value(f.value)?; seen |= 4096 }
+        } else if f.key_eq("write_bytes") {
+            if (seen & 8192) == 0 { write_bytes = snapshot_nullable_value(f.value)?; seen |= 8192 }
+        } else if f.key_eq("kernel_thread") {
+            if (seen & 16384) == 0 { kernel_thread = f.value.as_bool()?; seen |= 16384 }
+        } else { fail snapshot_bad() }
+    }
+    if seen != 32767 { fail snapshot_bad() }
+    if pid == 0 { fail snapshot_bad() }
+    if !snapshot_text_ok(name, 255, false) { fail snapshot_bad() }
+    if !snapshot_text_ok(state, 16, false) { fail snapshot_bad() }
+    if !snapshot_text_ok(user, 128, true) { fail snapshot_bad() }
+    ProcStat {
+        pid: pid
+        name: name
+        state: state
+        ticks: ticks
+        threads: threads
+        started: started
+        rss_pages: rss_pages
+        user: user
+        // Commands are deliberately absent from the snapshot wire format.
+        command: ""
+        nice: nice
+        core: core
+        virtual_memory: virtual_memory
+        io: ProcIo {
+            read: read_bytes
+            write: write_bytes
+        }
+        resident: resident
+        kernel_thread: kernel_thread
+    }
+}
+
+priv fn snapshot_processes_list(list: std.json.Cursor) -> Vec<ProcStat> fails { std.json.Bad } {
     let rows: Vec<ProcStat> = []
-    let list = root.field("processes")?
     if list.kind()? != .Array { fail snapshot_bad() }
     let cursor = list
     while cursor.next_elem()? is .Some(x) {
         if rows.len() >= SNAPSHOT_MAX_PROCESSES { fail snapshot_bad() }
         if x.kind()? != .Object { fail snapshot_bad() }
-        snapshot_process_keys(x)?
-        let pid = x.field("pid")?.as_u64()?
-        if pid == 0 { fail snapshot_bad() }
-        let name = x.field("name")?.as_str()?
-        let state = x.field("state")?.as_str()?
-        let user = x.field("user")?.as_str()?
-        if !snapshot_text_ok(name, 255, false) { fail snapshot_bad() }
-        if !snapshot_text_ok(state, 16, false) { fail snapshot_bad() }
-        if !snapshot_text_ok(user, 128, true) { fail snapshot_bad() }
-        rows.push(ProcStat {
-            pid: pid
-            name: name
-            state: state
-            ticks: x.field("ticks")?.as_u64()?
-            threads: x.field("threads")?.as_u64()?
-            started: x.field("started")?.as_u64()?
-            rss_pages: x.field("rss_pages")?.as_u64()?
-            user: user
-            // Commands are deliberately absent from the snapshot wire format.
-            command: ""
-            nice: x.field("nice")?.as_i64()?
-            core: x.field("core")?.as_u64()?
-            virtual_memory: x.field("virtual_memory")?.as_u64()?
-            io: ProcIo {
-                read: snapshot_nullable_u64(x, "read_bytes")?
-                write: snapshot_nullable_u64(x, "write_bytes")?
-            }
-            resident: snapshot_nullable_u64(x, "resident")?
-            kernel_thread: x.field("kernel_thread")?.as_bool()?
-        })
+        rows.push(snapshot_process_row(x)?)
     }
     rows
 }
 
-priv fn snapshot_containers(root: std.json.Cursor) -> Option<Vec<Container>> fails { std.json.Bad } {
-    let list = root.field("containers")?
+priv fn snapshot_container_row(x: std.json.Cursor) -> Container fails { std.json.Bad } {
+    let id = ""
+    let name = ""
+    let image = ""
+    let status = ""
+    let engine = ""
+    let ports = ""
+    let host_network = false
+    let cpu_usec: u64 = 0
+    let memory: u64 = 0
+    let started: u64 = 0
+    let memory_limit: u64 = 0
+    let cpu_limit: u64 = 0
+    let disk_in: u64 = 0
+    let disk_out: u64 = 0
+    let net_in: u64 = 0
+    let net_out: u64 = 0
+    let seen: u64 = 0
+    let scan = x
+    while scan.next_field()? is .Some(f) {
+        if f.key_eq("id") {
+            if (seen & 1) == 0 { id = f.value.as_str()?; seen |= 1 }
+        } else if f.key_eq("name") {
+            if (seen & 2) == 0 { name = f.value.as_str()?; seen |= 2 }
+        } else if f.key_eq("image") {
+            if (seen & 4) == 0 { image = f.value.as_str()?; seen |= 4 }
+        } else if f.key_eq("status") {
+            if (seen & 8) == 0 { status = f.value.as_str()?; seen |= 8 }
+        } else if f.key_eq("engine") {
+            if (seen & 16) == 0 { engine = f.value.as_str()?; seen |= 16 }
+        } else if f.key_eq("ports") {
+            if (seen & 32) == 0 { ports = f.value.as_str()?; seen |= 32 }
+        } else if f.key_eq("host_network") {
+            if (seen & 64) == 0 { host_network = f.value.as_bool()?; seen |= 64 }
+        } else if f.key_eq("cpu_usec") {
+            if (seen & 128) == 0 { cpu_usec = f.value.as_u64()?; seen |= 128 }
+        } else if f.key_eq("memory") {
+            if (seen & 256) == 0 { memory = f.value.as_u64()?; seen |= 256 }
+        } else if f.key_eq("started") {
+            if (seen & 512) == 0 { started = f.value.as_u64()?; seen |= 512 }
+        } else if f.key_eq("memory_limit") {
+            if (seen & 1024) == 0 { memory_limit = f.value.as_u64()?; seen |= 1024 }
+        } else if f.key_eq("cpu_limit") {
+            if (seen & 2048) == 0 { cpu_limit = f.value.as_u64()?; seen |= 2048 }
+        } else if f.key_eq("disk_in") {
+            if (seen & 4096) == 0 { disk_in = f.value.as_u64()?; seen |= 4096 }
+        } else if f.key_eq("disk_out") {
+            if (seen & 8192) == 0 { disk_out = f.value.as_u64()?; seen |= 8192 }
+        } else if f.key_eq("net_in") {
+            if (seen & 16384) == 0 { net_in = f.value.as_u64()?; seen |= 16384 }
+        } else if f.key_eq("net_out") {
+            if (seen & 32768) == 0 { net_out = f.value.as_u64()?; seen |= 32768 }
+        } else { fail snapshot_bad() }
+    }
+    if seen != 65535 { fail snapshot_bad() }
+    if !is_container_id(id) { fail snapshot_bad() }
+    if !snapshot_text_ok(name, 255, false) { fail snapshot_bad() }
+    if !snapshot_text_ok(image, 512, true) { fail snapshot_bad() }
+    if !snapshot_text_ok(status, 64, true) { fail snapshot_bad() }
+    if engine != "docker" && engine != "podman" { fail snapshot_bad() }
+    if !snapshot_text_ok(ports, 1024, true) { fail snapshot_bad() }
+    Container {
+        id: id
+        name: name
+        image: image
+        status: status
+        engine: engine
+        // Engine command lines are deliberately absent from the snapshot.
+        command: ""
+        ports: ports
+        host_network: host_network
+        cpu_usec: cpu_usec
+        memory: memory
+        started: started
+        memory_limit: memory_limit
+        cpu_limit: cpu_limit
+        disk: ContainerBytes {
+            input: disk_in
+            output: disk_out
+        }
+        network: ContainerBytes {
+            input: net_in
+            output: net_out
+        }
+    }
+}
+
+priv fn snapshot_containers_list(list: std.json.Cursor) -> Option<Vec<Container>> fails { std.json.Bad } {
     if list.kind()? is .Null { return .None }
     if list.kind()? != .Array { fail snapshot_bad() }
     let rows: Vec<Container> = []
@@ -177,63 +310,46 @@ priv fn snapshot_containers(root: std.json.Cursor) -> Option<Vec<Container>> fai
     while cursor.next_elem()? is .Some(x) {
         if rows.len() >= SNAPSHOT_MAX_CONTAINERS { fail snapshot_bad() }
         if x.kind()? != .Object { fail snapshot_bad() }
-        snapshot_container_keys(x)?
-        let id = x.field("id")?.as_str()?
-        if !is_container_id(id) { fail snapshot_bad() }
-        let name = x.field("name")?.as_str()?
-        let image = x.field("image")?.as_str()?
-        let status = x.field("status")?.as_str()?
-        let engine = x.field("engine")?.as_str()?
-        let ports = x.field("ports")?.as_str()?
-        if !snapshot_text_ok(name, 255, false) { fail snapshot_bad() }
-        if !snapshot_text_ok(image, 512, true) { fail snapshot_bad() }
-        if !snapshot_text_ok(status, 64, true) { fail snapshot_bad() }
-        if engine != "docker" && engine != "podman" { fail snapshot_bad() }
-        if !snapshot_text_ok(ports, 1024, true) { fail snapshot_bad() }
-        rows.push(Container {
-            id: id
-            name: name
-            image: image
-            status: status
-            engine: engine
-            // Engine command lines are deliberately absent from the snapshot.
-            command: ""
-            ports: ports
-            host_network: x.field("host_network")?.as_bool()?
-            cpu_usec: x.field("cpu_usec")?.as_u64()?
-            memory: x.field("memory")?.as_u64()?
-            started: x.field("started")?.as_u64()?
-            memory_limit: x.field("memory_limit")?.as_u64()?
-            cpu_limit: x.field("cpu_limit")?.as_u64()?
-            disk: ContainerBytes {
-                input: x.field("disk_in")?.as_u64()?
-                output: x.field("disk_out")?.as_u64()?
-            }
-            network: ContainerBytes {
-                input: x.field("net_in")?.as_u64()?
-                output: x.field("net_out")?.as_u64()?
-            }
-        })
+        rows.push(snapshot_container_row(x)?)
     }
     .Some(rows)
 }
 
 priv fn parse_host_snapshot(text: str, now: u64) -> HostSnapshot fails { std.json.Bad } {
     if text.len() > SNAPSHOT_MAX { fail snapshot_bad() }
-    let stream = std.json.Cursor.new(text)
-    stream.skip_value()?
-    if !stream.at_end() { fail snapshot_bad() }
     let root = std.json.Cursor.new(text)
     if root.kind()? != .Object { fail snapshot_bad() }
-    snapshot_root_keys(root)?
-    if root.field("kind")?.as_str()? != SNAPSHOT_KIND { fail snapshot_bad() }
-    if root.field("version")?.as_u64()? != SNAPSHOT_VERSION { fail snapshot_bad() }
-    let created = root.field("created_at")?.as_u64()?
+    let kind = ""
+    let version: u64 = 0
+    let created: u64 = 0
+    let filesystems: Vec<Filesystem> = []
+    let processes: Vec<ProcStat> = []
+    let containers: Option<Vec<Container>> = .None
+    let seen: u64 = 0
+    let scan = root
+    while scan.next_field()? is .Some(f) {
+        if f.key_eq("kind") {
+            if (seen & 1) == 0 { kind = f.value.as_str()?; seen |= 1 }
+        } else if f.key_eq("version") {
+            if (seen & 2) == 0 { version = f.value.as_u64()?; seen |= 2 }
+        } else if f.key_eq("created_at") {
+            if (seen & 4) == 0 { created = f.value.as_u64()?; seen |= 4 }
+        } else if f.key_eq("filesystems") {
+            if (seen & 8) == 0 { filesystems = snapshot_filesystems_list(f.value)?; seen |= 8 }
+        } else if f.key_eq("processes") {
+            if (seen & 16) == 0 { processes = snapshot_processes_list(f.value)?; seen |= 16 }
+        } else if f.key_eq("containers") {
+            if (seen & 32) == 0 { containers = snapshot_containers_list(f.value)?; seen |= 32 }
+        } else { fail snapshot_bad() }
+    }
+    if seen != 63 || !scan.at_end() { fail snapshot_bad() }
+    if kind != SNAPSHOT_KIND { fail snapshot_bad() }
+    if version != SNAPSHOT_VERSION { fail snapshot_bad() }
     if created > now || growth(created, now) > SNAPSHOT_TTL_SECONDS { fail snapshot_bad() }
     HostSnapshot {
-        filesystems: snapshot_filesystems(root)?
-        processes: snapshot_processes(root)?
-        containers: snapshot_containers(root)?
+        filesystems: filesystems
+        processes: processes
+        containers: containers
     }
 }
 

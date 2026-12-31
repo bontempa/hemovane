@@ -1,7 +1,7 @@
 /// Command line and single-reading output.
 namespace hemovane
 
-const VERSION: str = "0.4.1"
+const VERSION: str = "0.4.2"
 
 /// An argument hemovane does not understand.
 pub struct Usage { pub message: str }

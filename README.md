@@ -3,7 +3,7 @@
 # hemovane
 
 [![CI](https://github.com/bontempa/hemovane/actions/workflows/build.yml/badge.svg)](https://github.com/bontempa/hemovane/actions/workflows/build.yml)
-[![Version](https://img.shields.io/badge/version-0.4.1-blue)](package.blood)
+[![Version](https://img.shields.io/badge/version-0.4.2-blue)](package.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 Monitor processors, memory, temperatures, network, disks, storage, containers and processes on Linux and macOS. View readings in a browser, live in the terminal, or as plain text and JSON. hemovane keeps a day of history, raises alerts and can send readings to 22 other systems. One [Blood](https://github.com/anomalyco/blood) executable, with no separate database or metrics service.
@@ -52,7 +52,7 @@ Tagged releases publish `ghcr.io/bontempa/hemovane:VERSION` for Linux `amd64` an
 Set `version` to a published release number without the leading `v`. Start the container and check its health from the host:
 
 ```sh
-version=0.4.1
+version=0.4.2
 docker run -d --name hemovane --read-only --cap-drop ALL \
   --security-opt no-new-privileges \
   -p 127.0.0.1:61209:61209 "ghcr.io/bontempa/hemovane:$version"
