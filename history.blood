@@ -9,6 +9,9 @@ pub struct HistoryPoint {
     pub values: [f64; 11]
     // Only the raw hour serves these v5 fields. They are not part of the export row.
     pub detail: [f64; 9] = [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0]
+    // Bounded per-point JSON fragment, filled for server rings only. Day rollups
+    // refresh it; restored points are re-rendered and export graph rings stay empty.
+    pub rendered: str = ""
 }
 
 pub struct HistoryRing {
@@ -85,6 +88,20 @@ priv fn ring_add(mut ring: HistoryRing, p: HistoryPoint, cap: u64) {
     ring.start = (ring.start + 1) % cap
 }
 
+priv fn summary_keys() -> [str; 11] {
+    ["cpu_percent", "memory_percent", "swap_percent", "load", "network_in", "network_out", "disk_read", "disk_write", "celsius", "storage_percent", "gpu_percent"]
+}
+
+priv fn render_point(p: HistoryPoint) -> str {
+    let keys = summary_keys()
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_u64("at", p.at)
+    for i in 0..11 { j.key(keys[i]); summary_value(mut j, p.values[i]) }
+    j.end_object()
+    j.finish()
+}
+
 priv fn remember(mut h: History, p: HistoryPoint) {
     let count = h.hour.rows.len()
     if count > 0 && h.hour.rows[(h.hour.start + count - 1) % count].at > p.at { h = History { skip: h.skip.clone() } }
@@ -93,11 +110,19 @@ priv fn remember(mut h: History, p: HistoryPoint) {
     let n = h.day.rows.len()
     let last = if n == 0 { 0 } else { (h.day.start + n - 1) % n }
     ring_add(mut h.hour, p, 3600)
+    let hn = h.hour.rows.len()
+    let hi = (h.hour.start + hn - 1) % hn
+    let hour_text = render_point(h.hour.rows[hi])
+    h.hour.rows[hi].rendered = move hour_text
     if n == 0 || h.day.rows[last].at != minute {
         let first = summary_only(p)
         first.at = minute
         for i in 0..11 { h.counts[i] = if p.values[i] >= 0.0 { 1 } else { 0 } }
         ring_add(mut h.day, first, 1440)
+        let dn = h.day.rows.len()
+        let di = (h.day.start + dn - 1) % dn
+        let day_text = render_point(h.day.rows[di])
+        h.day.rows[di].rendered = move day_text
         return
     }
     for i in 0..11 {
@@ -106,6 +131,8 @@ priv fn remember(mut h: History, p: HistoryPoint) {
         let mean = h.day.rows[last].values[i]
         h.day.rows[last].values[i] = mean + (p.values[i] - mean) / h.counts[i].to_f64()
     }
+    let day_text = render_point(h.day.rows[last])
+    h.day.rows[last].rendered = move day_text
 }
 
 priv fn summary_value(mut j: std.json.Writer, value: f64) {
@@ -120,21 +147,29 @@ priv fn write_point(mut j: std.json.Writer, p: HistoryPoint, keys: Vec<str>) {
 }
 
 priv fn history_json(ring: HistoryRing, h: History, now: u64, span: u64, step: u64) -> str {
-    let keys = words(SUMMARY_KEYS)
     let j = std.json.Writer.new()
     j.begin_object()
     j.field_u64("step_seconds", step)
     write_activity(mut j, h, now, span)
-    j.key("points")
-    j.begin_array()
+    j.end_object()
+    let head = j.finish()
     let n = ring.rows.len()
+    let out = std.bytes.Bytes.with_capacity(head.len() + 200 * n + 16)
+    // Splice pre-rendered point fragments into the writer's exact envelope.
+    // Writing through Bytes avoids re-validating cached JSON on every request.
+    out.push_str(head[0..head.len() - 1])
+    out.push_str(",\"points\":[")
+    let first = true
     for i in 0..n {
         let p = ring.rows[(ring.start + i) % n]
-        if growth(p.at, now) < span { write_point(mut j, p, keys) }
+        if growth(p.at, now) < span {
+            if !first { out.push_byte(',') }
+            first = false
+            if p.rendered.is_empty() { out.push_str(render_point(p)) } else { out.push_str(p.rendered) }
+        }
     }
-    j.end_array()
-    j.end_object()
-    j.finish()
+    out.push_str("]}")
+    out.to_str() ?? ""
 }
 
 priv fn summary_only(p: HistoryPoint) -> HistoryPoint {

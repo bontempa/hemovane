@@ -1,7 +1,7 @@
 /// Command line and single-reading output.
 namespace hemovane
 
-const VERSION: str = "0.4.0"
+const VERSION: str = "0.4.1"
 
 /// An argument hemovane does not understand.
 pub struct Usage { pub message: str }
@@ -25,7 +25,8 @@ priv fn run_once(s: Settings, login: str, core: bool) needs { std.sys.Process, s
     defer stop_watcher(move w)
     let engines = open_engines()
     defer close_engines(move engines)
-    let before = take_snapshot(mut engines, s.skip, s.snapshot_in)
+    let want_commands = once_needs_commands(s, w.rules)
+    let before = take_snapshot_commands(mut engines, s.skip, s.snapshot_in, want_commands)
     let phase = if s.stop_after == 0 { 60u64 } else { s.stop_after }
     let warm = std.sys.Clock.now() + phase * 1000000000
     let baseline: Option<u64> = .None
@@ -38,7 +39,7 @@ priv fn run_once(s: Settings, login: str, core: bool) needs { std.sys.Process, s
             std.sys.Clock.sleep(std.time.nanos(delay))
             continue
         }
-        let after = take_snapshot(mut engines, s.skip, s.snapshot_in)
+        let after = take_snapshot_commands(mut engines, s.skip, s.snapshot_in, want_commands)
         let r = compare(before, after, Native.page_size(), Native.clock_ticks(), s.order)
         observe(mut w, mut r, wall_seconds())
         if s.hide_kernel {

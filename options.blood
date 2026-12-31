@@ -162,6 +162,26 @@ priv fn streaming(s: Settings) -> bool {
     !s.lines.is_empty() || !s.lines_json.is_empty() || !s.lines_csv.is_empty()
 }
 
+/// Configured watches can match command lines even when output hides them.
+priv fn watch_needs_commands(rules: Rules) -> bool {
+    for spec in rules.specs {
+        if spec.kind == "watch" && spec.command { return true }
+    }
+    false
+}
+
+/// One-shot output exposes commands only for revealed JSON, the screen flag,
+/// a filter, or a watch that matches command lines.
+priv fn once_needs_commands(s: Settings, rules: Rules) -> bool {
+    s.json || s.commands || !s.filter.is_empty() || watch_needs_commands(rules)
+}
+
+/// Server reports reveal commands when configured or password-protected;
+/// checks may still need them while reports stay hidden.
+priv fn server_needs_commands(reveal: bool, rules: Rules) -> bool {
+    reveal || watch_needs_commands(rules)
+}
+
 priv fn check_options(mut s: Settings) fails { Usage } {
     let modes: u64 = 0
     for mode in [s.quiet, s.memory_test, s.once || s.json, s.fetch, !s.lines.is_empty(), !s.lines_csv.is_empty(), !s.lines_json.is_empty(), s.browse, s.serve, s.self_test, s.hash_password, s.list, !s.completion.is_empty(), !s.snapshot_out.is_empty()] {

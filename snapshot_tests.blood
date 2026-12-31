@@ -62,6 +62,22 @@ test "host snapshot round trip keeps summaries and omits commands" {
     assert rows[0].disk.output == 66 && rows[0].network.input == 77
 }
 
+test "host snapshot sanitation keeps clean labels and bounds escaped ones" {
+    assert snapshot_text("plain worker", 255) == "plain worker"
+    assert snapshot_text("", 0) == ""
+    assert snapshot_text("a\nb\tc", 16) == "a b c"
+    assert snapshot_text("abc", 2) == "ab"
+    assert snapshot_text("ééé", 5) == "éé"
+    assert snapshot_text("a\nb", 2) == "a "
+    let ok = std.json.Cursor.new("{\"pid\":1,\"name\":\"worker\",\"state\":\"S\"}")
+    snapshot_process_keys(ok)?
+    let bad = std.json.Cursor.new("{\"command\":\"secret\"}")
+    assert (try snapshot_process_keys(bad)).is_err()
+    let root = std.json.Cursor.new("{\"kind\":\"hemovane-host-snapshot\",\"version\":1,\"created_at\":100,\"filesystems\":[],\"processes\":[],\"containers\":null}")
+    snapshot_root_keys(root)?
+    assert (try snapshot_root_keys(std.json.Cursor.new("{\"command\":\"secret\"}"))).is_err()
+}
+
 test "host snapshot input expires and rejects forbidden keys or oversize" {
     let text = snapshot_json([], [], .None, 100)
     let ok = parse_host_snapshot(text, 100)?

@@ -146,6 +146,11 @@ priv fn read_filesystems() -> Vec<Filesystem> needs { std.sys.Fs, Native } {
 /// All platform readers return the same cumulative counters. Skip at the source,
 /// before opening files, contacting an engine or enumerating processes.
 priv fn take_snapshot(mut engines: Engines, skip: Vec<str>, snapshot_in: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Env, Native } {
+    take_snapshot_commands(mut engines, skip, snapshot_in, true)
+}
+
+/// `with_commands` skips `/proc/PID/cmdline` when no output can expose it.
+priv fn take_snapshot_commands(mut engines: Engines, skip: Vec<str>, snapshot_in: str, with_commands: bool) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Env, Native } {
     // Opt-in snapshot input suppresses local engine/mount/process collection
     // so a missing file can never silently fall back to container-only rows.
     let containers: Option<Vec<Container>> = if !snapshot_in.is_empty() || skip.contains("containers") { .None } else { read_containers(mut engines, Native.clock_ticks()) }
@@ -158,7 +163,7 @@ priv fn take_snapshot(mut engines: Engines, skip: Vec<str>, snapshot_in: str) ->
         if !skip.contains("processlist") && !local_skip.contains("processlist") { local_skip.push("processlist") }
     }
     match std.os.target() {
-        .Linux => linux_sample(mut snapshot, local_skip)
+        .Linux => linux_sample(mut snapshot, local_skip, with_commands)
         .MacOs => mac_sample(mut snapshot, local_skip)
         .Windows => windows_sample(mut snapshot, local_skip)
         .Wasm => {}
@@ -174,7 +179,7 @@ priv fn empty_sample(now: u64) -> Snapshot {
     }
 }
 
-priv fn linux_sample(mut s: Snapshot, skip: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Clock, Native } {
+priv fn linux_sample(mut s: Snapshot, skip: Vec<str>, with_commands: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Clock, Native } {
     if !skip.contains("load") {
         let load = words(slurp("/proc/loadavg"))
         for i in 0..std.num.min(3, load.len()) {
@@ -198,6 +203,6 @@ priv fn linux_sample(mut s: Snapshot, skip: Vec<str>) needs { std.sys.Fs, std.sy
     if !skip.contains("network") { s.network = read_network() }
     if !skip.contains("diskio") { s.disks = read_disks() }
     if !skip.contains("fs") { s.filesystems = read_filesystems() }
-    if !skip.contains("processlist") { s.processes = read_processes() }
+    if !skip.contains("processlist") { s.processes = read_processes_for(with_commands) }
     s.kernel = read_kernel(stat, Native.page_size(), skip)
 }

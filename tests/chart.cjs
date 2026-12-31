@@ -20,10 +20,10 @@ assert.deepEqual([...exportsByName.keys()].filter(n=>appExport.test(n)).sort(),
 const reportExports=['available','config','copy','rule','schema','sort','status','value','view','vital_percent','vitals'];
 assert.deepEqual([...exportsByName.keys()].filter(n=>/^report_/.test(n)).sort(),reportExports.map(n=>'report_'+n).sort());
 for(const [name,kind] of exportsByName)if(appExport.test(name))assert.equal(kind,'function',name);
-let rows=[], commands=[], changes=[];
+let rows=[], commands=[], changes=[], atCalls=0, valueCalls=0;
 const e=new WebAssembly.Instance(binary,{env:{
 ...Object.fromEntries(reports.map(n=>[n,()=>{throw new Error(`chart called report import ${n}`)}])),
-chart_at:i=>rows[i][0], chart_value:(i,s)=>rows[i][s+1]??NaN,
+chart_at:i=>{atCalls++;return rows[i][0]}, chart_value:(i,s)=>{valueCalls++;return rows[i][s+1]??NaN},
 chart_command:(...args)=>commands.push(args), chart_change:(...args)=>changes.push(args),
 history_read:()=>{throw Error('unexpected history read')}, history_emit:()=>{throw Error('unexpected history emit')},
 history_cache:()=>{throw Error('unexpected history cache access')}
@@ -108,6 +108,18 @@ const tests={
   assert.equal(e.chart_alert_state(60,86459,1,0,1,1),6);
   assert.equal(e.chart_alert_state(60,NaN,1,1,1,1),2);
   assert.equal(e.chart_alert_state(60,100,0,0,1,1),0);
+ },
+ 'bounded scratch reuses plot geometry for an hour of series and falls back beyond its cap'(){
+  rows=[]; for(let i=0;i<3600;i++) rows.push([1800000000+i, i%100, (i*7)%130]);
+  commands=[]; atCalls=0; valueCalls=0;
+  e.chart_plot(rows.length,rows[0][0],rows[3599][0],1,1,110,2,100);
+  assert.ok(valueCalls<=rows.length*2, `value imports ${valueCalls}`);
+  assert.ok(atCalls<=rows.length*3, `time imports ${atCalls}`);
+  assert.ok(commands.length>0 && commands.filter(x=>x[0]===0&&x[1]===2).length===1);
+  rows=[]; for(let i=0;i<5000;i++) rows.push([1800000000+i, i%100]);
+  commands=[]; valueCalls=0;
+  e.chart_plot(rows.length,rows[0][0],rows[4999][0],1,1,110,1,100);
+  assert.ok(valueCalls>rows.length*2 && commands.length>0);
  }
 };
 for(const [description,test] of Object.entries(tests)){test();console.log('PASS: '+description)}

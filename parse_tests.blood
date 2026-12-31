@@ -32,6 +32,23 @@ test "disk counters keep whole devices only" {
     assert d[0].output == 10240
 }
 
+test "diskstats skips partition lines without changing whole-device parsing" {
+    let text = "  8\t0\tsda   1 0 10 20 2 0 20 30 0\n8 1 sda1 9 9 99 9 9 9 99 9 9 9 9\n259 0 nvme0n1 3 0 4 5 6 0 7 8\n8 0 sda 1 2\n8 0\n"
+    let d = parse_disk_io(text, ["nvme0n1", "sda"])
+    assert d.len() == 2
+    assert d[0].name == "sda" && d[0].identity == "8:0" && d[0].reads == 1 && d[0].writes == 2
+    assert d[0].input == 5120 && d[0].output == 10240 && d[0].read_ns == 20000000 && d[0].write_ns == 30000000
+    assert d[1].name == "nvme0n1" && d[1].identity == "259:0" && d[1].input == 2048 && d[1].output == 3584
+    assert d[1].read_ns == 5000000 && d[1].write_ns == 8000000
+    assert parse_disk_io("8 0 sda 1 2", ["sda"]).is_empty()
+    assert parse_disk_io("", ["sda"]).is_empty()
+    let .Some((start, end)) = third_field("  8\t0\tsda 1 2") else {
+        assert false
+        return
+    }
+    assert start == 6 && end == 9
+}
+
 test "repeat mounts are marked and paths unescaped" {
     let m = parse_mounts("proc /proc proc rw 0 0\n/dev/sda1 /my\\040disk ext4 rw 0 0\n/dev/sda1 /again ext4 ro,nosuid 0 0\n")
     assert m.len() == 2

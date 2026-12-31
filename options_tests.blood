@@ -16,6 +16,29 @@ test "output modes and settings are checked together" {
     assert (try parse_args(["--browse", "--connect", "example.com"])).is_err()
 }
 
+test "command-line reads follow only modes that can reveal or match them" {
+    let hidden = parse_args(["--lines", "processlist"])?
+    let revealed = parse_args(["--json"])?
+    let screen = parse_args(["--once", "--commands"])?
+    let filtered = parse_args(["--once", "--filter", "worker"])?
+    let exported = parse_args(["--quiet", "--export", "out.csv"])?
+    let fetched = parse_args(["--fetch"])?
+    let watch = Rules { specs: [CheckSpec { kind: "watch", name: "worker", line: 1, target: "*worker*", command: true }] }
+    let by_name = Rules { specs: [CheckSpec { kind: "watch", name: "worker", line: 1, target: "*worker*" }] }
+    assert !once_needs_commands(hidden, Rules {})
+    assert once_needs_commands(revealed, Rules {})
+    assert once_needs_commands(screen, Rules {})
+    assert once_needs_commands(filtered, Rules {})
+    assert !once_needs_commands(exported, Rules {})
+    assert !once_needs_commands(fetched, Rules {})
+    assert !once_needs_commands(exported, by_name)
+    assert once_needs_commands(exported, watch)
+    assert !server_needs_commands(false, Rules {})
+    assert server_needs_commands(true, Rules {})
+    assert !server_needs_commands(false, by_name)
+    assert server_needs_commands(false, watch)
+}
+
 test "the first frame respects all starting switches" {
     let s = parse_args(["--programs", "--bits", "--light", "--fahrenheit", "--cores", "--filter", "xyz", "--disable", "memory,network,vms"])?
     let ui = initial_screen(s)

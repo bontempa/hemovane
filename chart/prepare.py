@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 
@@ -57,7 +58,7 @@ def lz4_block(source):
         length, offset = longest(pos)
         if length >= 4 and pos + 2 + 12 <= size:
             skip = False
-            for ahead in range(1, 4):
+            for ahead in range(1, 3):
                 next_len, _ = longest(pos + ahead)
                 if next_len > length:
                     skip = True
@@ -167,6 +168,34 @@ def compact_shared_dashboard_script(esbuild):
     script, end, _ = source.split(marker, 1)[1].partition('</script>\n"##')
     if not end or '</script' in script.lower():
         raise SystemExit('unexpected shared script boundaries')
+    embedded = re.compile(r"const bytes = Uint8Array\.from\(atob\('([A-Za-z0-9+/=]+)'\), char => char\.charCodeAt\(0\)\);")
+    matches = embedded.findall(script)
+    if len(matches) != 1:
+        raise SystemExit('expected one embedded shared WASM literal')
+    wasm = base64.b64decode(matches[0], validate=True)
+    if wasm[:8] != MAGIC:
+        raise SystemExit('expected an embedded shared WebAssembly module')
+    packed = len(wasm).to_bytes(4, 'little') + lz4_block(wasm)
+    encoded = base64.b64encode(packed).decode('ascii')
+    decoder = ("function sharedBytes(text){"
+               "const p=Uint8Array.from(atob(text),c=>c.charCodeAt(0));"
+               "if(p.length<5)throw Error('Invalid shared script block');"
+               "const n=new DataView(p.buffer,p.byteOffset,p.byteLength).getUint32(0,true);"
+               "if(n<8||n>65536)throw Error('Invalid shared script size');"
+               "const o=new Uint8Array(n);"
+               "let i=4,a=0;const bad=()=>{throw Error('Invalid shared script block')};"
+               "const ext=f=>{if(f===15){let x;do{if(i>=p.length)bad();x=p[i++];f+=x}while(x===255)}return f};"
+               "while(i<p.length){const t=p[i++],l=ext(t>>4);"
+               "(i+l>p.length||a+l>n)&&bad();o.set(p.subarray(i,i+l),a);i+=l;a+=l;"
+               "if(i===p.length)break;i+2>p.length&&bad();"
+               "const d=p[i]|p[i+1]<<8;i+=2;const m=ext(t&15)+4;"
+               "(!d||d>a||a+m>n)&&bad();for(let e=a+m;a<e;a++)o[a]=o[a-d]}"
+               "a!==n&&bad();return o}")
+    script = embedded.sub(lambda _: f"const bytes = sharedBytes('{encoded}');", script)
+    anchor = 'function bootBrowserPolicy() {'
+    if script.count(anchor) != 1:
+        raise SystemExit('expected one shared browser policy boot')
+    script = script.replace(anchor, decoder + '\n' + anchor, 1)
     return '<script>\n' + minify(esbuild, script) + '</script>\n'
 
 

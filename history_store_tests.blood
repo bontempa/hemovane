@@ -20,9 +20,14 @@ test "graph store restores summary and detail, continues a partial minute and ex
         assert h.hour.rows.len() == 1 && h.day.rows.len() == 1
         assert h.hour.rows[0].detail[5] == 48.0
         assert h.counts[0] == 1
+        assert !h.hour.rows[0].rendered.is_empty() && h.hour.rows[0].rendered == render_point(h.hour.rows[0])
+        assert !h.day.rows[0].rendered.is_empty() && h.day.rows[0].rendered == render_point(h.day.rows[0])
+        assert history_json(h.hour, h, s.now + 5, 3600, 60) == uncached_history_json(h.hour, h, s.now + 5, 3600, 60)
         s.report.cpu = 16
         remember(mut h, point_at(s.report, s.now + 5))
         assert h.day.rows[0].values[0] == 1.0
+        assert h.day.rows[0].rendered == render_point(h.day.rows[0])
+        assert history_json(h.day, h, s.now + 5, 86400, 60) == uncached_history_json(h.day, h, s.now + 5, 86400, 60)
         graph_write(mut again, h)?
         let hidden = History { skip: ["cpu"] }
         assert (try graph_read(mut again, mut hidden, s.now + 10)).is_err()
@@ -30,6 +35,9 @@ test "graph store restores summary and detail, continues a partial minute and ex
         graph_read(mut again, mut later, s.now + 3600)?
         assert later.hour.rows.len() == 1 && later.hour.rows[0].at == s.now + 5
         assert later.day.rows.len() == 1 && later.counts[0] == 2
+        assert later.hour.rows[0].rendered == render_point(later.hour.rows[0])
+        assert later.day.rows[0].rendered == render_point(later.day.rows[0])
+        assert history_json(later.hour, later, s.now + 10, 3600, 60) == uncached_history_json(later.hour, later, s.now + 10, 3600, 60)
         let expired = History {}
         graph_read(mut again, mut expired, s.now + 86400)?
         assert expired.hour.rows.is_empty() && expired.day.rows.is_empty()

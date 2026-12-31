@@ -178,13 +178,15 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
     let secure = !policy.cert.is_empty()
     let engines = open_engines()
     defer close_engines(move engines)
-    let before = take_snapshot(mut engines, s.skip, s.snapshot_in)
+    let reveal = s.show_commands || !secret.is_empty()
+    let want_commands = server_needs_commands(reveal, watcher_state.rules)
+    let before = take_snapshot_commands(mut engines, s.skip, s.snapshot_in, want_commands)
     std.sys.Clock.sleep(std.time.millis(500))
-    let after_first = take_snapshot(mut engines, s.skip, s.snapshot_in)
+    let after_first = take_snapshot_commands(mut engines, s.skip, s.snapshot_in, want_commands)
     let state = Served {
         policy: move policy
         token: padded_token(secret)
-        reveal: s.show_commands || !secret.is_empty()
+        reveal: reveal
         report: compare(before, after_first, page, hz, .Cpu)
         host: std.sys.Env.hostname() ?? ""
         cpu_name: after_first.kernel.machine.cpu_name.clone()
@@ -221,7 +223,7 @@ priv fn run_server(s: Settings) needs { std.sys.Process, std.sys.Dns, std.sys.Ra
     while s.stop_after == 0 || readings < s.stop_after {
         let now = std.sys.Clock.now()
         if now >= due {
-            let after = take_snapshot(mut engines, s.skip, s.snapshot_in)
+            let after = take_snapshot_commands(mut engines, s.skip, s.snapshot_in, want_commands)
             state.report = compare(before, after, page, hz, .Cpu)
             state.now = wall_seconds()
             observe(mut watcher_state, mut state.report, state.now)

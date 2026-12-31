@@ -1,5 +1,23 @@
 # Release notes
 
+## v0.4.1
+
+### Performance
+
+- Server history rings cache each point's rendered JSON fragment and splice it into
+  responses, while day rollups refresh the fragment and restored points re-render.
+  Export graph rings keep rendering lazily.
+- The dashboard chart caches up to two imported series over 3600 rows and reuses
+  sampled timestamps during plotting; larger inputs fall back to host imports.
+- The embedded shared browser policy packs and unpacks its verified WASM block with
+  a bounded LZ4 block decoder, and batches process-text searches through
+  `hc_search_batch` with a per-value fallback.
+- Process command lines are read on demand only when output reveals or matches
+  them; snapshot streaming, exports, fetches and hidden reports skip `/proc/PID/cmdline`.
+- Disk I/O parsing skips partition lines before tokenizing, and the snapshot
+  sanitizer returns already-clean labels without rebuilding them character by
+  character.
+
 ## v0.4.0
 
 ### Host snapshots for containers

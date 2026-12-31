@@ -141,10 +141,23 @@ struct Pen {
     last: i32 = -1
 }
 
-priv fn paint(mut pen: Pen, i: i32, s: i32, from: f64, to: f64, lo: f64, hi: f64) needs { ChartHost } {
+// Bounded cache of imported plot values, at most two series over 3600 rows.
+const SCRATCH_ROWS: i32 = 3600
+
+struct Scratch {
+    values: [f64; 7200] = [0.0; 7200]
+    cached: bool = false
+}
+
+@inline
+priv fn scratch_value(cache: Scratch, i: i32, s: i32) -> f64 needs { ChartHost } {
+    if cache.cached { cache.values[(i * 2 + s).to_u64()] } else { ChartHost.value(i, s) }
+}
+
+priv fn paint(mut pen: Pen, i: i32, at: f64, s: i32, from: f64, to: f64, lo: f64, hi: f64, cache: Scratch) needs { ChartHost } {
     if pen.last == i { return }
-    let x = round(10000.0 * position(ChartHost.at(i), from, to)) / 10.0
-    let y = (20.0 + round(960.0 * (hi - ChartHost.value(i, s)) / (hi - lo))) / 10.0
+    let x = round(10000.0 * position(at, from, to)) / 10.0
+    let y = (20.0 + round(960.0 * (hi - scratch_value(cache, i, s)) / (hi - lo))) / 10.0
     ChartHost.command(s, if pen.live { 1 } else { 0 }, x, y)
     if !pen.live { pen.start = x }
     pen.end = x
@@ -160,12 +173,14 @@ priv fn finish(mut pen: Pen, s: i32) needs { ChartHost } {
 
 @export("chart_plot")
 pub fn chart_plot(n: i32, from: f64, to: f64, span: i32, step: f64, buckets: i32, count: i32, ceiling: f64) -> f64 needs { ChartHost } {
+    let cache = Scratch { cached: n > 0 && n <= SCRATCH_ROWS && count > 0 && count <= 2 }
     let lo = 0.0
     let hi = ceiling
     let any = false
     for i in 0i32..n {
         for s in 0i32..count {
             let v = ChartHost.value(i, s)
+            if cache.cached { cache.values[(i * 2 + s).to_u64()] = v }
             if known(v) { lo = min(lo, v); hi = max(hi, v); any = true }
         }
     }
@@ -176,34 +191,42 @@ pub fn chart_plot(n: i32, from: f64, to: f64, span: i32, step: f64, buckets: i32
         let pen = Pen {}
         let i = 0i32
         while i < n {
-            let v = ChartHost.value(i, s)
+            let v = scratch_value(cache, i, s)
             if !known(v) { finish(mut pen, s); i += 1; continue }
             if stride < 3 {
-                if pen.live && ChartHost.at(i) - ChartHost.at(pen.last) > limit { finish(mut pen, s) }
-                paint(mut pen, i, s, from, to, lo, hi)
+                let at_i = ChartHost.at(i)
+                if pen.live && at_i - ChartHost.at(pen.last) > limit { finish(mut pen, s) }
+                paint(mut pen, i, at_i, s, from, to, lo, hi, cache)
             } else {
                 let start = i
                 let low = i
                 let high = i
                 let low_value = v
                 let high_value = v
+                let at_i = ChartHost.at(i)
+                let start_at = at_i
+                let low_at = at_i
+                let high_at = at_i
                 while i + 1 < n && i - start + 1 < stride {
-                    let next = ChartHost.value(i + 1, s)
-                    if !known(next) || ChartHost.at(i + 1) - ChartHost.at(i) > limit { break }
+                    let next = scratch_value(cache, i + 1, s)
+                    if !known(next) { break }
+                    let at_next = ChartHost.at(i + 1)
+                    if at_next - at_i > limit { break }
                     i += 1
-                    if next < low_value { low = i; low_value = next }
-                    if next > high_value { high = i; high_value = next }
+                    at_i = at_next
+                    if next < low_value { low = i; low_value = next; low_at = at_next }
+                    if next > high_value { high = i; high_value = next; high_at = at_next }
                 }
-                if !pen.live { paint(mut pen, start, s, from, to, lo, hi) }
+                if !pen.live { paint(mut pen, start, start_at, s, from, to, lo, hi, cache) }
                 if low <= high {
-                    paint(mut pen, low, s, from, to, lo, hi)
-                    paint(mut pen, high, s, from, to, lo, hi)
+                    paint(mut pen, low, low_at, s, from, to, lo, hi, cache)
+                    paint(mut pen, high, high_at, s, from, to, lo, hi, cache)
                 } else {
-                    paint(mut pen, high, s, from, to, lo, hi)
-                    paint(mut pen, low, s, from, to, lo, hi)
+                    paint(mut pen, high, high_at, s, from, to, lo, hi, cache)
+                    paint(mut pen, low, low_at, s, from, to, lo, hi, cache)
                 }
-                if i + 1 == n || ChartHost.at(i + 1) - ChartHost.at(i) > limit || !known(ChartHost.value(i + 1, s)) {
-                    paint(mut pen, i, s, from, to, lo, hi)
+                if i + 1 == n || ChartHost.at(i + 1) - at_i > limit || !known(scratch_value(cache, i + 1, s)) {
+                    paint(mut pen, i, at_i, s, from, to, lo, hi, cache)
                     finish(mut pen, s)
                 }
             }

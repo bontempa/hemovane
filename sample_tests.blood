@@ -1,5 +1,32 @@
 namespace hemovane
 
+test "demand-driven process collection keeps sanitized fields and skips commands" {
+    provide { Native, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Net.Live, std.os.Libc } {
+        for path in ["/proc", "/proc/321", "/etc"] { std.sys.Fs.create_dir(path)? }
+        std.sys.write_text("/etc/passwd", "root:x:0:0::/:/bin/sh\nalex:x:42:7::/:/bin/sh\n")?
+        std.sys.write_text("/proc/321/stat", "321 (worker) R 1 1 1 0 -1 0 0 0 0 0 230 12 0 0 20 -7 7 0 999 4096 25 0 0 0 0 0 0 0 0 0 0 0 0 0 0 3\n")?
+        std.sys.write_text("/proc/321/status", "Name:\tworker\nUid:\t0\t42\t0\t0\nVmRSS:\t  17 kB\n")?
+        std.sys.write_text("/proc/321/io", "read_bytes: 10\nwrite_bytes: 20\n")?
+        std.sys.write_text("/proc/321/cmdline", "worker\0--secret\0")?
+        let engines = open_engines()
+        defer close_engines(move engines)
+        let skip: Vec<str> = ["containers", "network", "diskio", "fs", "sensors", "gpu", "raid", "smart", "wifi", "irq", "connections", "processcount", "mem", "memswap", "cpu", "load", "uptime", "system", "ip"]
+        let quiet = take_snapshot_commands(mut engines, skip.clone(), "", false)
+        assert quiet.processes.len() == 1
+        let p = quiet.processes[0]
+        assert p.pid == 321 && p.name == "worker" && p.user == "alex" && p.command.is_empty()
+        assert p.ticks == 242 && p.threads == 7 && p.started == 999 && p.rss_pages == 25
+        assert p.nice == -7 && p.core == 3 && p.virtual_memory == 4096
+        assert (p.resident ?? 0) == 17408 && (p.io.read ?? 0) == 10 && (p.io.write ?? 0) == 20
+        let text = snapshot_json([], quiet.processes, .None, 100)
+        assert !text.contains("--secret") && !text.contains("\"command\"")
+        let parsed = parse_host_snapshot(text, 100)?
+        assert parsed.processes.len() == 1 && parsed.processes[0].command.is_empty() && (parsed.processes[0].resident ?? 0) == 17408
+        let revealed = take_snapshot_commands(mut engines, skip, "", true)
+        assert revealed.processes[0].command == "worker --secret"
+    }
+}
+
 test "a disabled source is not sampled and container discovery is lazy" {
     provide { Native, std.sys.SystemFs, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Net.Live, std.os.Libc } {
         let engines = open_engines()

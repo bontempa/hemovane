@@ -1,0 +1,60 @@
+namespace hemovane
+
+priv fn uncached_history_json(ring: HistoryRing, h: History, now: u64, span: u64, step: u64) -> str {
+    let keys = words(SUMMARY_KEYS)
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_u64("step_seconds", step)
+    write_activity(mut j, h, now, span)
+    j.key("points")
+    j.begin_array()
+    let n = ring.rows.len()
+    for i in 0..n {
+        let p = ring.rows[(ring.start + i) % n]
+        if growth(p.at, now) < span { write_point(mut j, p, keys) }
+    }
+    j.end_array()
+    j.end_object()
+    j.finish()
+}
+
+test "rendered history cache matches uncached JSON after day rollup" {
+    let keys = words(SUMMARY_KEYS)
+    let summary = summary_keys()
+    for i in 0..11 { assert summary[i] == keys[i] }
+    let s = api_sample()
+    let h = History {}
+    let p = point_at(s.report, s.now)
+    p.values[0] = 25.0
+    p.values[8] = -1.0
+    remember(mut h, p)
+    assert h.hour.rows.len() == 1 && h.day.rows.len() == 1
+    assert h.day.rows[0].at == s.now - s.now % 60
+    assert h.hour.rows[0].rendered == render_point(h.hour.rows[0])
+    assert h.day.rows[0].rendered == render_point(h.day.rows[0])
+    assert history_json(h.hour, h, s.now, 3600, 60) == uncached_history_json(h.hour, h, s.now, 3600, 60)
+    assert history_json(h.day, h, s.now, 86400, 60) == uncached_history_json(h.day, h, s.now, 86400, 60)
+    let day_before = h.day.rows[0].rendered.clone()
+    p.at = s.now + 5
+    p.values[0] = 50.0
+    p.values[8] = 39.5
+    remember(mut h, p)
+    assert h.day.rows.len() == 1 && h.day.rows[0].values[0] == 37.5
+    assert h.day.rows[0].rendered != day_before
+    assert h.day.rows[0].rendered == render_point(h.day.rows[0])
+    assert history_json(h.hour, h, s.now + 5, 3600, 60) == uncached_history_json(h.hour, h, s.now + 5, 3600, 60)
+    assert history_json(h.day, h, s.now + 5, 86400, 60) == uncached_history_json(h.day, h, s.now + 5, 86400, 60)
+}
+
+test "summary-only graph rings render lazily without retaining per-point text" {
+    let s = api_sample()
+    let ring = HistoryRing { rows: [] }
+    let p = point_at(s.report, s.now)
+    p.values[0] = 12.5
+    ring_add(mut ring, p, 3600)
+    assert ring.rows.len() == 1 && ring.rows[0].rendered.is_empty()
+    let h = History {}
+    let text = history_json(ring, h, s.now, 3600, 60)
+    assert text == uncached_history_json(ring, h, s.now, 3600, 60)
+    assert ring.rows[0].rendered.is_empty()
+}

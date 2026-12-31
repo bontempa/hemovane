@@ -68,12 +68,16 @@ priv fn graph_read(mut db: kv.KvDb, mut h: History, now: u64) needs { std.sys.Fs
                         if h.counts[i] == std.u64.MAX { fail kv.Error.Corrupt }
                     }
                 }
+                let text = render_point(p)
+                p.rendered = move text
                 h.day.rows.push(move p)
             } else {
                 for i in 0..9 {
                     p.detail[i] = std.f64.from_bits(wire_be(b, 96 + 8 * i, 8))
                     if !p.detail[i].is_finite() { fail kv.Error.Corrupt }
                 }
+                let text = render_point(p)
+                p.rendered = move text
                 h.hour.rows.push(move p)
             }
         }

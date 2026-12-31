@@ -133,8 +133,12 @@ priv fn collect_processes(with_commands: bool) -> Vec<ProcStat> needs { std.sys.
     out
 }
 
+priv fn read_processes_for(with_commands: bool) -> Vec<ProcStat> needs { std.sys.Fs } {
+    collect_processes(with_commands)
+}
+
 priv fn read_processes() -> Vec<ProcStat> needs { std.sys.Fs } {
-    collect_processes(true)
+    read_processes_for(true)
 }
 
 /// Host snapshot export never reads `/proc/PID/cmdline`; commands can contain secrets.

@@ -35,6 +35,8 @@ priv fn snapshot_now() -> u64 needs { std.sys.Clock } {
 /// Replace control bytes with spaces and cap by UTF-8 boundary, so a snapshot
 /// row can never smuggle a newline or unbounded free text into the wire file.
 priv fn snapshot_text(value: str, max: u64) -> str {
+    // Almost every label is already clean and within bounds: avoid rebuilding it scalar by scalar.
+    if snapshot_text_ok(value, max, true) { return value.clone() }
     let out = ""
     if max == 0 { return out }
     for c in value.chars() {
@@ -61,12 +63,35 @@ priv fn snapshot_text_ok(value: str, max: u64, allow_empty: bool) -> bool {
     true
 }
 
-priv fn snapshot_keys(obj: std.json.Cursor, allowed: str) fails { std.json.Bad } {
-    let names = words(allowed)
+priv fn snapshot_root_keys(obj: std.json.Cursor) fails { std.json.Bad } {
     let scan = obj
     while scan.next_field()? is .Some(f) {
         let key = f.key_str()?
-        if !names.contains(key) { fail snapshot_bad() }
+        if !(key == "kind" || key == "version" || key == "created_at" || key == "filesystems" || key == "processes" || key == "containers") { fail snapshot_bad() }
+    }
+}
+
+priv fn snapshot_filesystem_keys(obj: std.json.Cursor) fails { std.json.Bad } {
+    let scan = obj
+    while scan.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !(key == "path" || key == "type" || key == "first" || key == "read_only" || key == "total" || key == "used" || key == "available") { fail snapshot_bad() }
+    }
+}
+
+priv fn snapshot_process_keys(obj: std.json.Cursor) fails { std.json.Bad } {
+    let scan = obj
+    while scan.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !(key == "pid" || key == "name" || key == "state" || key == "ticks" || key == "threads" || key == "started" || key == "rss_pages" || key == "resident" || key == "user" || key == "nice" || key == "core" || key == "virtual_memory" || key == "read_bytes" || key == "write_bytes" || key == "kernel_thread") { fail snapshot_bad() }
+    }
+}
+
+priv fn snapshot_container_keys(obj: std.json.Cursor) fails { std.json.Bad } {
+    let scan = obj
+    while scan.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !(key == "id" || key == "name" || key == "image" || key == "status" || key == "engine" || key == "ports" || key == "host_network" || key == "cpu_usec" || key == "memory" || key == "started" || key == "memory_limit" || key == "cpu_limit" || key == "disk_in" || key == "disk_out" || key == "net_in" || key == "net_out") { fail snapshot_bad() }
     }
 }
 
@@ -83,7 +108,7 @@ priv fn snapshot_filesystems(root: std.json.Cursor) -> Vec<Filesystem> fails { s
     while cursor.next_elem()? is .Some(x) {
         if rows.len() >= SNAPSHOT_MAX_FILESYSTEMS { fail snapshot_bad() }
         if x.kind()? != .Object { fail snapshot_bad() }
-        snapshot_keys(x, "path type first read_only total used available")?
+        snapshot_filesystem_keys(x)?
         let path = x.field("path")?.as_str()?
         let kind = x.field("type")?.as_str()?
         if !snapshot_text_ok(path, 1024, false) || !path.starts_with("/") { fail snapshot_bad() }
@@ -109,7 +134,7 @@ priv fn snapshot_processes(root: std.json.Cursor) -> Vec<ProcStat> fails { std.j
     while cursor.next_elem()? is .Some(x) {
         if rows.len() >= SNAPSHOT_MAX_PROCESSES { fail snapshot_bad() }
         if x.kind()? != .Object { fail snapshot_bad() }
-        snapshot_keys(x, "pid name state ticks threads started rss_pages resident user nice core virtual_memory read_bytes write_bytes kernel_thread")?
+        snapshot_process_keys(x)?
         let pid = x.field("pid")?.as_u64()?
         if pid == 0 { fail snapshot_bad() }
         let name = x.field("name")?.as_str()?
@@ -152,7 +177,7 @@ priv fn snapshot_containers(root: std.json.Cursor) -> Option<Vec<Container>> fai
     while cursor.next_elem()? is .Some(x) {
         if rows.len() >= SNAPSHOT_MAX_CONTAINERS { fail snapshot_bad() }
         if x.kind()? != .Object { fail snapshot_bad() }
-        snapshot_keys(x, "id name image status engine ports host_network cpu_usec memory started memory_limit cpu_limit disk_in disk_out net_in net_out")?
+        snapshot_container_keys(x)?
         let id = x.field("id")?.as_str()?
         if !is_container_id(id) { fail snapshot_bad() }
         let name = x.field("name")?.as_str()?
@@ -200,7 +225,7 @@ priv fn parse_host_snapshot(text: str, now: u64) -> HostSnapshot fails { std.jso
     if !stream.at_end() { fail snapshot_bad() }
     let root = std.json.Cursor.new(text)
     if root.kind()? != .Object { fail snapshot_bad() }
-    snapshot_keys(root, "kind version created_at filesystems processes containers")?
+    snapshot_root_keys(root)?
     if root.field("kind")?.as_str()? != SNAPSHOT_KIND { fail snapshot_bad() }
     if root.field("version")?.as_u64()? != SNAPSHOT_VERSION { fail snapshot_bad() }
     let created = root.field("created_at")?.as_u64()?
