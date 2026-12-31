@@ -8,10 +8,9 @@ test "demand-driven process collection keeps sanitized fields and skips commands
         std.sys.write_text("/proc/321/status", "Name:\tworker\nUid:\t0\t42\t0\t0\nVmRSS:\t  17 kB\n")?
         std.sys.write_text("/proc/321/io", "read_bytes: 10\nwrite_bytes: 20\n")?
         std.sys.write_text("/proc/321/cmdline", "worker\0--secret\0")?
-        let engines = open_engines()
-        defer close_engines(move engines)
         let skip: Vec<str> = ["containers", "network", "diskio", "fs", "sensors", "gpu", "raid", "smart", "wifi", "irq", "connections", "processcount", "mem", "memswap", "cpu", "load", "uptime", "system", "ip"]
-        let quiet = take_snapshot_commands(mut engines, skip.clone(), "", false)
+        let quiet = empty_sample(std.sys.Clock.now())
+        linux_sample(mut quiet, skip.clone(), false)
         assert quiet.processes.len() == 1
         let p = quiet.processes[0]
         assert p.pid == 321 && p.name == "worker" && p.user == "alex" && p.command.is_empty()
@@ -22,7 +21,8 @@ test "demand-driven process collection keeps sanitized fields and skips commands
         assert !text.contains("--secret") && !text.contains("\"command\"")
         let parsed = parse_host_snapshot(text, 100)?
         assert parsed.processes.len() == 1 && parsed.processes[0].command.is_empty() && (parsed.processes[0].resident ?? 0) == 17408
-        let revealed = take_snapshot_commands(mut engines, skip, "", true)
+        let revealed = empty_sample(std.sys.Clock.now())
+        linux_sample(mut revealed, skip, true)
         assert revealed.processes[0].command == "worker --secret"
     }
 }
