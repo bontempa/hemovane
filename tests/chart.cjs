@@ -17,18 +17,36 @@ assert.equal(exportsByName.get('memory'),'memory'); // chart_rp_string reads C s
 const appExport=/^(chart_|history_|vs_)/;
 assert.deepEqual([...exportsByName.keys()].filter(n=>appExport.test(n)).sort(),
  Object.entries(expectedExports).flatMap(([prefix,items])=>items.split(' ').map(n=>`${prefix}_${n}`)).sort());
+const reportExports=['available','config','copy','rule','schema','sort','status','value','view','vital_percent','vitals'];
+assert.deepEqual([...exportsByName.keys()].filter(n=>/^report_/.test(n)).sort(),reportExports.map(n=>'report_'+n).sort());
 for(const [name,kind] of exportsByName)if(appExport.test(name))assert.equal(kind,'function',name);
 let rows=[], commands=[], changes=[];
 const e=new WebAssembly.Instance(binary,{env:{
- ...Object.fromEntries(reports.map(n=>[n,()=>{throw new Error(`chart called report import ${n}`)}])),
- chart_at:i=>rows[i][0], chart_value:(i,s)=>rows[i][s+1]??NaN,
- chart_command:(...args)=>commands.push(args), chart_change:(...args)=>changes.push(args),
- history_read:()=>{throw Error('unexpected history read')}, history_emit:()=>{throw Error('unexpected history emit')},
- history_cache:()=>{throw Error('unexpected history cache access')}
+...Object.fromEntries(reports.map(n=>[n,()=>{throw new Error(`chart called report import ${n}`)}])),
+chart_at:i=>rows[i][0], chart_value:(i,s)=>rows[i][s+1]??NaN,
+chart_command:(...args)=>commands.push(args), chart_change:(...args)=>changes.push(args),
+history_read:()=>{throw Error('unexpected history read')}, history_emit:()=>{throw Error('unexpected history emit')},
+history_cache:()=>{throw Error('unexpected history cache access')}
 }}).exports;
 e.__wasm_call_ctors?.();
+const cstr=p=>{const bytes=new Uint8Array(e.memory.buffer);let end=p;while(bytes[end])end++;return new TextDecoder().decode(bytes.subarray(p,end))};
 const tests={
- 'report, state and history entry points coexist with chart exports'(){
+'report composition copy and vital percent are Blood-owned'(){
+ const copy=cstr(e.report_copy()).split('|');
+ assert.equal(copy.length,177);
+ assert.equal(copy[6],'PID {0}');assert.equal(copy[171],'fine');assert.equal(copy[176],'{0} → {1}');
+ assert.equal(cstr(e.report_config()).split('~').length,16);
+ assert.equal(e.report_view(3,2,0,0,0),32);assert.equal(e.report_view(3,1,0,0,0),33);
+ assert.equal(e.report_view(4,3,0,0,0),37);assert.equal(e.report_view(10,1,0,0,0),55);
+ assert.equal(e.report_view(10,0,0,0,0),0);assert.equal(e.report_view(13,1,0,0,0),68);
+ assert.equal(e.report_view(17,0,0,0,0),0);assert.equal(e.report_view(17,1,0,0,0),1);
+ assert.equal(e.report_view(45,1,0,0,0),112);assert.equal(e.report_view(45,2,0,0,0),113);
+ assert.equal(e.report_view(54,2,0,0,1),1);assert.equal(e.report_view(54,1,1,0,0),2);
+ assert.ok(Math.abs(e.report_vital_percent(3,80,110)-72.72727272727273)<1e-6);
+ assert.equal(e.report_vital_percent(0,12.5,110),12.5);
+ assert.ok(Math.abs(e.report_vital_percent(3,80,0)-80)<1e-9);
+},
+'report, state and history entry points coexist with chart exports'(){
   assert.equal(e.chart_rp_fullness(3,1),75);
   assert.equal(e.chart_rp_page(8,26,25),1);
   assert.equal(e.vs_poll(0,0),1);

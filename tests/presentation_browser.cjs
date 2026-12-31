@@ -61,8 +61,9 @@ async function inspect(browser,http,width,locale){
   if(width<980)await page.getByRole('button',{name:'Show link details'}).click();
   const network=await text();assert.match(network,/Gb\/s/);
   await view('hardware');const hardware=await text();assert.match(hardware,/nominal/);assert.match(hardware,/KiB/);
+  await view('alerts');const alerts=await text();
   assert.deepEqual(errors,[]);
-  return {view:{empty,tabs,overview,processes,grouped,storage,network,hardware},calls:await page.evaluate(()=>window.reportCalls)};
+  return {view:{empty,tabs,overview,processes,grouped,storage,network,hardware,alerts},calls:await page.evaluate(()=>window.reportCalls)};
  }finally{await page.close()}
 }
 (async()=>{
@@ -74,7 +75,7 @@ async function inspect(browser,http,width,locale){
    const before=await inspect(browser,baseline,width,locale),after=await inspect(browser,candidate,width,locale);
    assert.deepEqual(after.view,before.view);
    assert.deepEqual(before.calls,{});
-   assert.deepEqual(Object.keys(after.calls).sort(),['report_available','report_config','report_rule','report_schema','report_sort','report_status','report_value','report_vitals']);
+   assert.deepEqual(Object.keys(after.calls).sort(),['report_available','report_config','report_copy','report_rule','report_schema','report_sort','report_status','report_value','report_view','report_vital_percent','report_vitals']);
    assert.ok(Object.values(after.calls).every(n=>n>0));
    console.log(`PASS ${width}px ${locale}: empty nav, report schemas, grouped/sorted processes, scaled readings, literal names and Darwin-shaped hardware`);
   }

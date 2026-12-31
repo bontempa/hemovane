@@ -1,0 +1,80 @@
+namespace hemovane_chart
+
+// Static dashboard copy, separated by pipes. Templates use {0} / {1} for
+// locale-formatted host values; punctuation and placeholders carry no logic.
+@export("report_copy")
+pub fn report_copy() -> std.ffi.CStr {
+    c"|—|Could not read|Not yet|°C|ms|PID {0}|Close|Pause|Resume|Retry|Inspecting · {0}|Waiting for history…|Paused at last history update|Following latest|Waiting for data…|No readings in this window|{0} history, use arrow keys for readings|{0} history: {1}|Scale {0}|Alert minute: {0} · {1}|History is off on this server.|Loading alert minute…|Resume to load this minute.|Alert minute expired.|No chart reading was retained for this minute.|No process peaks were retained for this minute.|Chart and available peaks for this minute.|Peak scheduled checks: {0} · Active watch groups: {1} · Overlap does not imply cause.|No thermal observations.|Range high with checks or watched jobs: {0} · Without: {1} · Move the slider to compare minutes.|{0} / {1}|Highest level: {0}|System status|No readings|All calm|Outside baseline|{0} open alerts|1 critical alert|1 warning|1 caution|1 open alert|Up {0}|Uptime unknown|View alerts  ›|Hardware  ›|Load {0} · 1 min|All cores|{0} of {1}|{0} free|{0} · {1} free|Hottest sensor|{0} used|{0} total|{0} cores|No reliable trend|Full|Under a day left|~{0} days left|Read only|Read/write|Repeat mount|Past alerts|Open alerts|{0} – {1}|Since {0}|Busiest at start: {0}|Inspect alert minute|No alert readings.|No past alerts.|No open alerts.|Checks|{0} processes|CPU {0}|{0} · {1}|Core {0}|Busiest {0} of {1} cores|Load · 1 / 5 / 15 min|  /  |CPU cores|Storage|Network|Disk activity|Fullest disk|Machine|Cloud|Name|System|Kernel|Architecture|Processor|Addresses|Uptime|Monitor started|CPU history|Load|Memory|Memory pressure|Thermal state|Swap in|Swap out|Swap|Time waiting · 10 seconds|Temperature|Graphics history|Graphics|Off|Connections|Public address|Links|Show link details|Hide link details|Show {0} quiet link · {1} in · {2} out|Show {0} quiet links · {1} in · {2} out|Insight|{0} ago|No report yet.|Report failed: {0}|no reason given|Done|Writing…|Try again at {0}|Request report|Too soon.|This server does not allow requests.|Could not request a report. Try again later.|Current server: {0}|Switch server · {0}|hemovane · {0}|{0} · hemovane|Switch server|Total|{0} program|{0} programs|Sort by|Sort by {0}|Ascending ↑|Descending ↓|No matches. Clear the filter to see all {0}.|No details to show.|Previous|Next|{0}–{1} of {2}|×{0}|CPU capacity|Memory capacity|Of {0} limit|Of {0} on this machine|Details: {0}|Details|Processes|Command|Folder|Loading details…|The process ended or this server has no further details.|Could not load details. Reopen to retry.|This process is no longer in the list. Showing its last readings.|Keyboard shortcuts|Top containers|Top programs||Rate limited. Wait a minute, then retry.|Sign in needed. Retry to enter your password.|Request timed out.|Could not read the report.|{0} Last update: {1}.|Could not update history. Retrying…|Resume to load history.|Loading…|Name, user, PID…|Name, image, state…|fine|Memory {0}|hemovane|CPU|{0}|{0} → {1}"
+}
+
+// Composition rules. Arguments are non-text facts supplied by the host; a
+// result is a boolean branch decision, a copy index, or -1 for a data label.
+@export("report_view")
+pub fn report_view(op: i32, a: i32, b: i32, c: i32, d: i32) -> i32 {
+    match op {
+        0 => if b > 0 { c } else if a == 1 || a == 2 { 1 } else { 0 },
+        1 => if a == 0 { 0 } else if b != 0 { 2 } else { 1 },
+        2 => if a > 0 { -1 } else if b == 1 || b == 2 { 171 } else { 0 },
+        3 => if a > 1 { 32 } else { 33 },
+        4 => 34 + a,
+        5 => if a != 0 { 42 } else { 43 },
+        6 => if a == 1 { 44 } else { 45 },
+        7 => if a != 0 { 46 } else { 47 },
+        8 => if a == 0 { 0 } else if b != 0 { 50 } else { 49 },
+        9 => if a != 0 { -1 } else { 51 },
+        10 => if a == 0 { 0 } else { 54 + a },
+        11 => if a != 0 { 62 } else { 63 },
+        12 => if a != 0 { 64 } else { 65 },
+        13 => if a != 0 { 68 } else if b != 0 { 69 } else { 70 },
+        14 => if a != 0 { 1 } else { 0 },
+        15 => if a == 0 { 1 } else if b != 0 { 59 } else { 60 },
+        16 => if a != 0 { 61 } else { 0 },
+        17 => if a != 0 || b != 0 || c != 0 { 1 } else { 0 },
+        18 => if a > 0 { 1 } else { 0 },
+        19 => if a > 0 { 1 } else { 0 },
+        20 => if a != 0 { 1 } else { 0 },
+        21 => if a != 0 { 1 } else { 0 },
+        22 => if a != 0 && b != 0 { 1 } else { 0 },
+        23 => if a == 0 || (b == 0 && c == 0) { 1 } else { 0 },
+        24 => if a != 0 { 1 } else { 0 },
+        25 => if a != 0 { 1 } else { 0 },
+        26 => if a > 0 { 1 } else { 0 },
+        27 => if a > 0 { 1 } else { 0 },
+        28 => if a != 0 || b != 0 || c != 0 { 1 } else { 0 },
+        29 => if a != 0 { 1 } else { 0 },
+        30 => if a != 0 || b != 0 || c != 0 || d != 0 { 1 } else { 0 },
+        31 => if a != 0 || b != 0 || c != 0 { 1 } else { 0 },
+        32 => if a != 0 && b != 0 { 1 } else { 0 },
+        33 => if a != 0 && b != 0 { 1 } else { 0 },
+        34 => if a != 0 || b != 0 { 1 } else { 0 },
+        35 => if a != 0 && b != 0 { 1 } else { 0 },
+        36 => if a != 0 && b != 0 { 1 } else { 0 },
+        37 => if a != 0 { 1 } else { 0 },
+        38 => if a != 0 && b != 0 { 1 } else { 0 },
+        39 => if a != 0 && b != 0 { 1 } else { 0 },
+        40 => if a > 0 { 1 } else { 0 },
+        41 => if a != 0 { 0 } else if b != 0 { 16 } else { 15 },
+        42 => if a != 0 { 17 } else { 18 },
+        43 => if a != 0 { 28 } else { 29 },
+        44 => if a == 0 { 0 } else { 10 + a },
+        45 => if a == 1 { 112 } else { 113 },
+        46 => if b == 0 { 175 } else if a == 1 { 132 } else { 133 },
+        47 => if a == 1 { 136 } else { 137 },
+        48 => if a != 0 { 138 } else { 139 },
+        49 => if a == 0 { 0 } else if b != 0 { 146 } else { 147 },
+        50 => if a == 2 { 161 } else { 162 },
+        51 => if a != 0 { 163 } else { 164 },
+        52 => if a != 0 { 165 } else { 175 },
+        53 => if a != 0 { 124 } else { 125 },
+        54 => if a == 2 { 1 } else if b != 0 { 2 } else if d != 0 { 3 } else { 0 },
+        55 => if a != 0 { 167 } else { 168 },
+        _ => 0,
+    }
+}
+
+@export("report_vital_percent")
+pub fn report_vital_percent(kind: i32, value: f64, critical: f64) -> f64 {
+    if kind == 3 {
+        chart_rp_ratio(value, if critical > 0.0 || critical < 0.0 { critical } else { 100.0 })
+    } else { value }
+}

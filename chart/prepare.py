@@ -14,7 +14,7 @@ MAGIC = b'\x00asm\x01\x00\x00\x00'
 
 
 def lz4_block(source):
-    """Emit a deterministic LZ4 block using the latest four-byte match."""
+    """Emit a deterministic LZ4 block using bounded lookahead over prior matches."""
     block, last = bytearray(), {}
     anchor = pos = 0
     size = len(source)
@@ -25,28 +25,59 @@ def lz4_block(source):
             block.extend(b'\xff' * extra)
             block.append(rest)
 
+    def remember(start, end):
+        for i in range(start, min(end, size - 3)):
+            key = source[i:i + 4]
+            chain = last.setdefault(key, [])
+            chain.append(i)
+            if len(chain) > 1024:
+                del chain[:len(chain) - 1024]
+
+    def longest(at):
+        best_len, best_offset = 0, 0
+        for previous in reversed(last.get(source[at:at + 4], [])):
+            offset = at - previous
+            if offset > 65535:
+                break
+            if best_len and source[at + best_len:at + best_len + 1] != source[previous + best_len:previous + best_len + 1]:
+                continue
+            end = at + 4
+            while end < size - 5 and source[end] == source[end - offset]:
+                end += 1
+            length = end - at
+            if length > best_len:
+                best_len, best_offset = length, offset
+                if at + length >= size - 5:
+                    break
+        return best_len, best_offset
+
     # LZ4 keeps the last five bytes literal and starts the last match at
     # least twelve bytes from the end, even if more bytes could match.
     while pos + 12 <= size:
-        key = source[pos:pos + 4]
-        previous = last.get(key, -65536)
-        last[key] = pos
-        offset = pos - previous
-        if offset > 65535:
+        length, offset = longest(pos)
+        if length >= 4 and pos + 2 + 12 <= size:
+            skip = False
+            for ahead in range(1, 4):
+                next_len, _ = longest(pos + ahead)
+                if next_len > length:
+                    skip = True
+                    break
+            if skip:
+                remember(pos, pos + 1)
+                pos += 1
+                continue
+        if length >= 4:
+            literal, match = pos - anchor, length - 4
+            block.append((min(literal, 15) << 4) | min(match, 15))
+            lengths(literal)
+            block.extend(source[anchor:pos])
+            block.extend(offset.to_bytes(2, 'little'))
+            lengths(match)
+            remember(pos, pos + length)
+            anchor = pos = pos + length
+        else:
+            remember(pos, pos + 1)
             pos += 1
-            continue
-        end = pos + 4
-        while end < size - 5 and source[end] == source[end - offset]:
-            end += 1
-        literal, match = pos - anchor, end - pos - 4
-        block.append((min(literal, 15) << 4) | min(match, 15))
-        lengths(literal)
-        block.extend(source[anchor:pos])
-        block.extend(offset.to_bytes(2, 'little'))
-        lengths(match)
-        for i in range(pos + 1, end):
-            last[source[i:i + 4]] = i
-        anchor = pos = end
 
     literal = size - anchor
     block.append(min(15, literal) << 4)

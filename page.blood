@@ -389,10 +389,10 @@ td:has(.pick){padding-block:0}
 <script id="chartModule" type="application/octet-stream">@chart-wasm@</script>
 <script>
 'use strict';
-const $=id=>document.getElementById(id), known=v=>v!=null && v!=='', dash='—';
+const $=id=>document.getElementById(id), known=v=>v!=null && v!=='';
+let dash='';
 const {el:node,put:text,icon}=Hemo;
 Hemo.theme($('theme'));
-Hemo.tool($('close'),'close','Close');
 Hemo.searchKey($('filter'));
 $('filter').before(icon('search'));
 const fmt=new Intl.NumberFormat(undefined,{maximumFractionDigits:2}), decimal=new Intl.NumberFormat(undefined,{minimumFractionDigits:1,maximumFractionDigits:1});
@@ -401,9 +401,9 @@ const clock=new Intl.DateTimeFormat(undefined,{hour:'2-digit',minute:'2-digit',h
  stamp=new Intl.DateTimeFormat(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
 const when=t=>known(t)?stamp.format(t*1000):dash;
 const num=n=>known(n)?fmt.format(n):dash;
-const unit=u=>n=>known(n)?num(n)+' '+u:dash;
+const unit=u=>n=>known(n)?num(n)+'\u00a0'+u:dash;
 const pct=n=>known(n)?decimal.format(n)+'%':dash;
-const temp=unit('°C');
+const temp=n=>unit(C[4])(n);
 function size(n){
  if(!known(n))return dash;
  const i=M.vs_bytes_unit(n),v=M.report_value(0,n,i);
@@ -416,13 +416,12 @@ function age(s){
  return [()=>s+'s',()=>part(2)+'m '+part(3)+'s',()=>part(1)+'h '+part(2)+'m',()=>part(0)+'d '+part(1)+'h'][M.vs_age_unit(s)]();
 }
 const capital=v=>v?v[0].toUpperCase()+v.slice(1):dash;
-const yes=(a,b)=>v=>known(v)?v?a:b:dash;
 const stateName=s=>{const i=M.vs_state_name(typeof s==='string'&&s.length===1?s.charCodeAt(0):0);return i?stateNames[i-1]:raw(s)};
 const wait=n=>{const i=M.vs_wait_unit(n);return unit(U4[i])(known(n)?M.report_value(1,n,i):null)};
 const speed=n=>{const i=M.vs_speed_unit(n);return i?unit(U5[i])(M.report_value(2,n,i)):dash};
 const raw=v=>known(v)?v:dash;
 const formats=[raw,num,pct,size,age,rate,when,stateName,wait,speed,capital,
- v=>known(v)?size(v):'Could not read',v=>v?when(v):'Not yet',v=>v?pct(v):dash,v=>v?size(v):dash];
+ v=>known(v)?size(v):C[2],v=>v?when(v):C[3],v=>v?pct(v):dash,v=>v?size(v):dash];
 const formatter=(code,arg)=>code===15?unit(arg):code===16?v=>arg.split('/')[M.report_value(4,!!v,known(v))]:formats[code];
 let tab='',span,report,openAlerts=[],page=0,alertMinute=null;
 const filters={processes:typeof config.filter==='string'?config.filter:'',containers:typeof config.container==='string'?config.container:''};
@@ -434,7 +433,8 @@ function save(){
 }
 const arr=v=>Array.isArray(v)?v.filter(x=>x!=null):[],has=v=>!!v&&observed(Object.values(v)),join=(...a)=>a.filter(x=>known(x)&&x!==dash).join(' · ');
 const color=(n,key)=>{const v='var(--'+key+')';if(n.style.getPropertyValue('--tone')!==v)n.style.setProperty('--tone',v);return n};
-const tones=s=>S(13)[model([s],[],()=>chartWasm.chart_rp_tone(0))];
+const toneIndex=s=>model([s],[],()=>chartWasm.chart_rp_tone(0));
+const tones=s=>S(13)[toneIndex(s)];
 const alertFor=subject=>openAlerts[model(openAlerts,['subject'],()=>chartWasm.chart_rp_alert(openAlerts.length),subject,null,false,true)]?.level;
 // Each section owns stable slots. Reuse the same inputs, rows and plots on every tick.
 function slot(parent,key,tag='div',cls='',value){
@@ -575,7 +575,11 @@ const chartWasm=new WebAssembly.Instance(new WebAssembly.Module(unpackChart($('c
 }}).exports;
 chartWasm.__wasm_call_ctors?.();
 const M=chartWasm;
-const T=chartString(M.report_config()).split('~'),S=(i,d='|')=>T[i].split(d),[tabs,spans,palette,U3,U4,U5]=[0,1,2,3,4,5].map(i=>S(i)),stateNames=S(10),pointKeys=S(11),R=M.report_rule;
+const T=chartString(M.report_config()).split('~'),S=(i,d='|')=>T[i].split(d),[tabs,spans,palette,U3,U4,U5]=[0,1,2,3,4,5].map(i=>S(i)),stateNames=S(10),pointKeys=S(11),R=M.report_rule,C=chartString(M.report_copy()).split('|'),V=M.report_view,help=S(15).map(r=>r.split(':'));
+dash=C[1];
+const cp=(i,...v)=>{let s=C[i];if(!v.length)return s;for(let j=0;j<v.length;j++)s=s.split('{'+j+'}').join(v[j]);return s};
+const reportFullDisk=S(8)[2].split(':')[0];
+Hemo.tool($('close'),'close',C[7]);
 const series=Object.fromEntries(S(6).map(record=>{
  const [name,tone,code,arg,...rest]=record.split(':');
  return [name,[tone,formatter(+code,arg),...rest]];
@@ -601,9 +605,9 @@ function chartToolbar(){
  $('chartWindow').hidden=mode===0;
  if(!mode)return;
  const [from,to]=chartBounds();
- const dates=historyNow==null?'':when(from)+' → '+when(to);
- text($('chartWindowReadout'),['','Inspecting · '+dates,'Waiting for history…','Paused at last history update','Following latest'][mode]);
- text($('chartWindowBounds'),mode===1?'':dates);
+ const dates=historyNow==null?'':cp(176,when(from),when(to));
+ text($('chartWindowReadout'),cp(V(44,mode),dates));
+ text($('chartWindowBounds'),mode===1?C[0]:dates);
  const flags=chartWasm.chart_controls(spanCode(),step,historyNow,from,to,Number(chartRange!==null),Number([...plots.values()].some(p=>p.graph.tabIndex===0)));
  chartButtons.forEach((id,i)=>$(id).setAttribute('aria-disabled',Boolean(flags&(1<<i))));
 }
@@ -683,9 +687,9 @@ function draw(){
   const [,fmt,a,b]=series[name];
   plotKeys=b?[a,b]:[a];plotLines=['',''];plotFill='';
   const max=chartWasm.chart_plot(rows.length,from,to,code,step,ticks?260:110,plotKeys.length,fmt===pct?100:1),any=max>=0;
-  const msg=any?'':historyNow==null?'Waiting for data…':'No readings in this window';text(empty,msg);empty.hidden=any;
+  const msg=cp(V(41,Number(any),Number(historyNow!=null)));text(empty,msg);empty.hidden=any;
   graph.tabIndex=any?0:-1;graph.setAttribute('role',any?'slider':'img');
-  graph.setAttribute('aria-label',name+' history'+(any?', use arrow keys for readings':': '+msg));
+  graph.setAttribute('aria-label',cp(V(42,Number(any)),name,msg));
   if(any){graph.setAttribute('aria-valuemin',0);graph.setAttribute('aria-valuemax',rows.length-1)}
   else{
    for(const attr of ['aria-valuemin','aria-valuemax','aria-valuenow','aria-valuetext'])graph.removeAttribute(attr);
@@ -694,7 +698,7 @@ function draw(){
   }
   if(ticks){
    const format=[when,t=>stampSeconds.format(t*1000),t=>clock.format(t*1000)][chartWasm.history_tick_format(code,to-from)];
-   label(ticks,'from',historyNow==null?dash:format(from));label(ticks,'max',any?'Scale '+fmt(max):dash);label(ticks,'to',historyNow==null?dash:format(to));
+   label(ticks,'from',historyNow==null?dash:format(from));label(ticks,'max',any?cp(19,fmt(max)):dash);label(ticks,'to',historyNow==null?dash:format(to));
   }
   for(let j=0;j<plotKeys.length;j++){
    const line=plotLines[j];
@@ -709,13 +713,13 @@ function draw(){
 }
 function minuteAt(i){
  const x=minutes[i];if(!x)return;
- const name=p=>join(p.name,'PID '+p.pid,stampSeconds.format(p.at*1000));
+ const name=p=>join(p.name,cp(6,p.pid),stampSeconds.format(p.at*1000));
  const time=when(x.at);
  $('minute').value=i;$('minute').setAttribute('aria-valuetext',time);text($('minuteAt'),time);
  text($('cpuPeak'),x.cpu?join(pct(x.cpu.percent),name(x.cpu)):dash);
  text($('writePeak'),x.write?join(rate(x.write.bytes_per_second),name(x.write)):dash);
- text($('heatPeak'),temp(x.with_jobs_c)+' / '+temp(x.without_jobs_c));
- text($('jobCounts'),known(x.checks)?'Peak scheduled checks: '+x.checks+' · Active watch groups: '+x.watches+' · Overlap does not imply cause.':'No thermal observations.');
+ text($('heatPeak'),cp(31,temp(x.with_jobs_c),temp(x.without_jobs_c)));
+ text($('jobCounts'),cp(V(43,Number(known(x.checks))),x.checks,x.watches));
 }
 function activityView(){
  const panel=$('activity'),wasHidden=panel.hidden;
@@ -728,7 +732,7 @@ function activityView(){
  else{
   $('minute').max=minutes.length-1;
   const peak=n=>Number.isNaN(n)?dash:temp(n);
-  text($('comparison'),'Range high with checks or watched jobs: '+peak(thermalHighs[0])+' · Without: '+peak(thermalHighs[1])+' · Move the slider to compare minutes.');
+  text($('comparison'),cp(30,peak(thermalHighs[0]),peak(thermalHighs[1])));
  }
  minuteAt(i);
 }
@@ -738,9 +742,7 @@ function alertDetail(){
  $('alertMinute').hidden=alertMinute==null;
  if(alertMinute==null)return;
  const code=chartWasm.history_alert(alertMinute,historyNow??NaN,Number(canChart()),Number(paused),historyRows.length,minutes.length);
- const detail=['History is off on this server.','Loading alert minute…','Resume to load this minute.','Alert minute expired.',
-  'No chart reading was retained for this minute.','No process peaks were retained for this minute.','Chart and available peaks for this minute.'][code];
- text($('alertMinuteStatus'),'Alert minute: '+when(alertMinute)+' · '+detail);
+ text($('alertMinuteStatus'),cp(20,when(alertMinute),cp(21+code)));
 }
 function historyData(h,now){
  const rows=v=>Array.isArray(v)?v:[];
@@ -768,79 +770,80 @@ function activity(p,name,list,x,y,id){
 
 function cores(p,short){
  const r=report,c=r.cpu_parts||{},cores=r.core_percent||[],load=String(r.load??'').trim().split(/\s+/);
- const s=card(p,'CPU cores',short?'hardware':'','cpu','blue','',cores.length);
+ const s=card(p,C[79],short?'hardware':'','cpu','blue','',cores.length);
  const g=box(s,'cores','corelist');let count=0;
  const list=cores.map((v,i)=>({i,v})).filter(({v})=>known(v));
  for(const {i,v} of (R(1,0,cores.length,Number(short))?ordered(list,['v'],-1):list).slice(0,cap(list.length,short,0))){
-  const n=box(g,count++,'core'),h=box(n,'h','between');label(h,'i','Core '+i,'mut');label(h,'v',pct(v));bar(n,v,'blue','Core '+i);
+  const n=box(g,count++,'core'),h=box(n,'h','between');label(h,'i',cp(75,i),'mut');label(h,'v',pct(v));bar(n,v,'blue',cp(75,i));
  }
- trim(g,count);label(s,'more',R(1,0,cores.length,Number(short))?'Busiest '+R(0,0)+' of '+cores.length+' cores':'','sub','div').hidden=!R(1,0,cores.length,Number(short));
+ trim(g,count);label(s,'more',R(1,0,cores.length,Number(short))?cp(76,R(0,0),cores.length):'','sub','div').hidden=!R(1,0,cores.length,Number(short));
  const parts=columns(29).map(([k,label],i)=>[label,c[k],palette[i]]);
  const split=box(s,'split','split');split.hidden=!parts.some(x=>known(x[1]));split.setAttribute('role','img');split.setAttribute('aria-label',parts.filter(([,v])=>known(v)).map(([k,v])=>k+' '+pct(v)).join(', '));
  parts.forEach(([,v,t],i)=>color(slot(split,i,'i'),t).style.width=Math.max(0,v||0)+'%');
  stats(s,parts.slice(0,short?3:undefined).map(([k,v])=>[k,pct(v)]));
  if(!short)pairs(s,fields(c,columns(30)));
- if(load[0]){const l=box(s,'load','line between sub');label(l,'k','Load · 1 / 5 / 15 min');label(l,'v',load.join('  /  '))}
+ if(load[0]){const l=box(s,'load','line between sub');label(l,'k',C[77]);label(l,'v',load.join(C[78]))}
 }
 function mounts(p,short){
  const list=rankedMounts(arr(report.filesystems),short);
- const s=card(p,'Storage',short?'storage':'','storage','cyan','',list.length);s.hidden=!list.length;
+ const s=card(p,C[80],short?'storage':'','storage','cyan','',list.length);s.hidden=!list.length;
  const g=box(s,'mounts',short?'':'duo mounts');let i=0;
  for(const {f,v} of list.slice(0,cap(list.length,short,1))){
   const n=box(g,i++,short?'mount':''),h=box(n,'h','between');
   label(h,'path',f.path,short?'ellipsis':'','b').title=f.path||'';const level=alertFor('fs.'+f.path),tone=level?tones(level):'cyan',status=slot(h,'v','span');
   status.style.color=level?'var(--'+tone+')':'';
   label(status,'level',level?capital(level):'','mount-level').hidden=!level;
-  label(status,'percent',pct(v));bar(n,v,tone,f.path||'Storage');
-  const desc=join(known(f.available)?size(f.available)+' free':'',known(f.total)?size(f.total)+' total':'',short?'':f.type);
+  label(status,'percent',pct(v));bar(n,v,tone,f.path||C[80]);
+  const desc=join(known(f.available)?cp(49,size(f.available)):'',known(f.total)?cp(53,size(f.total)):'',short?'':f.type);
   const days=report.forecast_days?.[f.path];
-  const estimate=['','No reliable trend','Full','Under a day left','~'+num(days)+' days left'][chartWasm.chart_rp_forecast(Number.isFinite(days)?days:NaN,!short&&canChart()&&!f.read_only&&!!report.forecast_days)];
+  const estimate=cp(V(10,chartWasm.chart_rp_forecast(Number.isFinite(days)?days:NaN,!short&&canChart()&&!f.read_only&&!!report.forecast_days)),num(days));
   label(n,'desc',join(desc,estimate),'sub','div');
-  if(!short)label(n,'detail',join(known(f.used)?size(f.used)+' used':'',yes('Read only','Read/write')(f.read_only),f.repeat?'Repeat mount':''),'sub','div');
+  if(!short)label(n,'detail',join(known(f.used)?cp(52,size(f.used)):'',cp(V(15,Number(known(f.read_only)),Number(!!f.read_only))),cp(V(16,Number(!!f.repeat)))),'sub','div');
  }
  trim(g,i);
 }
 function notices(p,items,short=false,past=false){
- const s=card(p,past?'Past alerts':'Open alerts',short?'alerts':'','alerts',items.length&&!past?tones(items[0].level):'green','',items.length);
+ const s=card(p,cp(V(11,Number(past))),short?'alerts':'','alerts',items.length&&!past?tones(items[0].level):'green','',items.length);
  const g=box(s,'list',short?'summary-alerts':'');let i=0;
  for(const a of items.slice(0,cap(items.length,short,2))){
   const n=color(box(g,i++,'hc-note'),tones(a.level)),h=box(n,'titleRow','between');
   label(h,'label',join(capital(a.level),a.subject,a.value),short?'ellipsis':'','strong').title=join(a.subject,a.value);
-  label(n,'time',past?when(a.began)+' – '+when(a.ended):'Since '+when(a.began),'sub','div');
-  const who=arr(a.culprits).join(', ');label(n,'who','Busiest at start: '+who,'sub '+(short?'brief':''),'div').hidden=!who;
-  const jump=label(n,'jump','Inspect alert minute','alert-jump','a');
+  label(n,'time',cp(V(12,Number(past)),when(a.began),when(a.ended)),'sub','div');
+  const who=arr(a.culprits).join(', ');label(n,'who',cp(66,who),'sub '+(short?'brief':''),'div').hidden=!who;
+  const jump=label(n,'jump',C[67],'alert-jump','a');
   const minute=chartWasm.chart_alert_bucket(typeof a.began==='number'?a.began:NaN,0);
   jump.hidden=!canChart()||minute<0;
   if(!jump.hidden)jump.href='#overview?minute='+minute;
  }
- trim(g,i);label(s,'calm',report.alerts==null?'No alert readings.':past?'No past alerts.':'No open alerts.','hc-empty','p').hidden=!!items.length;
+ trim(g,i);label(s,'calm',cp(V(13,Number(report.alerts==null),Number(past))),'hc-empty','p').hidden=!!items.length;
 }
 function checks(p,short=false){
- const list=[...arr(report.probes),...arr(report.watches)],s=card(p,'Checks',short?'network':'','checks','green','',list.length),g=box(s,'checks');s.hidden=!list.length;let i=0;
+ const list=[...arr(report.probes),...arr(report.watches)],s=card(p,C[71],short?'network':'','checks','green','',list.length),g=box(s,'checks');s.hidden=!list.length;let i=0;
  for(const r of list.slice(0,cap(list.length,short,3))){
-  const n=box(g,i++,'row'),h=box(n,'h','flex');dot(h,r.level);label(h,'k',r.name,'grow '+(short?'ellipsis':''));label(h,'v',known(r.millis)?unit('ms')(r.millis):capital(r.level),'sub');
-  if(!short)label(n,'more',join(capital(r.level),r.note,known(r.count)?num(r.count)+' processes':'',known(r.cpu_percent)?'CPU '+pct(r.cpu_percent):'',size(r.memory)),'sub','div');
+  const n=box(g,i++,'row'),h=box(n,'h','flex');dot(h,r.level);
+  const ms=V(14,Number(known(r.millis)));
+  label(h,'k',r.name,'grow '+(short?'ellipsis':''));label(h,'v',ms?unit(C[5])(r.millis):capital(r.level),'sub');
+  if(!short)label(n,'more',join(capital(r.level),r.note,known(r.count)?cp(72,num(r.count)):'',known(r.cpu_percent)?cp(73,pct(r.cpu_percent)):'',size(r.memory)),'sub','div');
  }
  trim(g,i);
 }
 function overview(root){
  const r=report,m=r.machine||{},mem=r.memory||{},n=openAlerts.length,level=openAlerts[0]?.level;
- const status=M.report_status(n,r.alerts!=null,arr(r.anomalies).length,severity(openAlerts[0])),storm=level==='critical',calm=status===1||status===2;
- const grid=box(root,'top','grid'),hero=color(slot(grid,'hero','section','hero'),n?tones(openAlerts[0].level):calm?'green':'muted');
+ const status=M.report_status(n,r.alerts!=null,arr(r.anomalies).length,severity(openAlerts[0]));
+ const grid=box(root,'top','grid'),hero=color(slot(grid,'hero','section','hero'),S(13)[V(0,status,n,toneIndex(level||''))]);
  if(!hero.firstChild)hero.append($('art').content.cloneNode(true));
- hero.style.setProperty('--angle',storm?'-29deg':n?'-12deg':'0deg');
- const h=box(hero,'info','facts'),k=box(h,'k','flex sub');dot(k,n?openAlerts[0].level:calm?'fine':'');label(k,'k',n>1?'Highest level: '+capital(openAlerts[0].level):'System status');
- const verdict=['No readings','All calm','Outside baseline',n+' open alerts','1 critical alert','1 warning','1 caution','1 open alert'][status];
- label(h,'verdict',verdict,'','strong');
- for(const [i,v] of [join(m.cpu_name||r.cpu_name,r.core_percent?.length?r.core_percent.length+' cores':''),join(m.os,m.kernel,m.arch)].entries()){const el=label(h,i,v,'brief mut','div');el.title=v;el.hidden=!v}
- const foot=box(hero,'foot','between');label(foot,'up',known(r.uptime_seconds)?'Up '+age(r.uptime_seconds):'Uptime unknown');
+ hero.style.setProperty('--angle',['0deg','-12deg','-29deg'][V(1,n,Number(level==='critical'))]);
+ const h=box(hero,'info','facts'),k=box(h,'k','flex sub'),hs=V(2,n,status);dot(k,hs<0?level:C[hs]);label(k,'k',cp(V(3,n),capital(level||'')));
+ label(h,'verdict',cp(V(4,status),n),'','strong');
+ for(const [i,v] of [join(m.cpu_name||r.cpu_name,r.core_percent?.length?cp(54,r.core_percent.length):''),join(m.os,m.kernel,m.arch)].entries()){const el=label(h,i,v,'brief mut','div');el.title=v;el.hidden=!v}
+ const foot=box(hero,'foot','between');label(foot,'up',cp(V(5,Number(known(r.uptime_seconds))),age(r.uptime_seconds)));
  const footLink=R(5,r.alerts!=null?1:0,available.hardware?1:0);
- if(footLink)link(foot,footLink===1?'alerts':'hardware',footLink===1?'View alerts  ›':'Hardware  ›','mut');else if(foot.slots.has('link'))foot.slots.get('link').hidden=true;
+ if(footLink)link(foot,footLink===1?'alerts':'hardware',cp(V(6,footLink)),'mut');else if(foot.slots.has('link'))foot.slots.get('link').hidden=true;
  const tiles=box(grid,'tiles','metrics');let shown=0;
  function vital(name,tone,fmt,val,percent,sub,id,symbol,show){
   const s=color(slot(tiles,name,'section','metric'),tone);s.hidden=!show;if(!show)return;shown++;
   const a=slot(s,'title','a','flex');if(a.hash!=='#'+id)a.href='#'+id;if(!a.firstChild)a.append(icon(symbol));label(a,'name',name,'grow');label(a,'arrow','›','arrow');
-  const level=alertFor(name==='Fullest disk'?'fs.'+f?.path:name.toLowerCase()),signal=level?tones(level):tone;
+  const level=alertFor(name===reportFullDisk?'fs.'+f?.path:name.toLowerCase()),signal=level?tones(level):tone;
   const number=box(s,'num','number');number.style.setProperty('--signal',level?'var(--'+signal+')':'inherit');
   label(number,'reading',fmt(val));label(number,'level',level?capital(level):' ','','small');
   bar(s,percent,signal,name);label(s,'sub',sub,'sub brief','div').title=sub;plot(s,name,true);
@@ -850,22 +853,24 @@ function overview(root){
  const used=reading(number(mem.total)-number(mem.available)),ram=ratio(used,mem.total),swap=ratio(number(mem.swap_total)-number(mem.swap_free),mem.swap_total);
  const load=String(r.load||'').trim().split(/\s+/)[0];
  const mask=model([r.cpu_percent,ram,f,hot?.celsius,swap],[],()=>M.report_vitals()),disk=fullness(f||{});
- const vals=[r.cpu_percent,ram,disk,hot?.celsius,swap],subs=[load?'Load '+load+' · 1 min':'All cores',size(used)+' of '+size(mem.total),f?join(f.path,size(f.available)+' free'):'',hot?.name||'Hottest sensor',size(mem.swap_free)+' free'];
+ const avail=size(f?.available),pathKnown=known(f?.path);
+ const subs=[cp(V(7,Number(known(load))),load),cp(48,size(used),size(mem.total)),cp(V(8,Number(!!f),Number(pathKnown)),pathKnown?f.path:avail,avail),(V(9,Number(known(hot?.name)))<0?hot.name:C[51]),cp(49,size(mem.swap_free))];
+ const vals=[r.cpu_percent,ram,disk,hot?.celsius,swap];
  S(8).forEach((rec,vi)=>{
   const [name,tone,code,id,symbol,arg]=rec.split(':'),val=vals[vi];
-  vital(name,tone,formatter(+code,arg),val,vi===3?ratio(val,hot?.critical||100):val,subs[vi],id,symbol,mask&(1<<vi));
+  vital(name,tone,formatter(+code,arg),val,M.report_vital_percent(vi,val,number(hot?.critical)),subs[vi],id,symbol,mask&(1<<vi));
  });
  tiles.hidden=!shown;tiles.style.setProperty('--shown',shown);hero.classList.toggle('wide',!shown);
  const body=box(root,'body','grid summary-body'),left=box(body,'left','stack'),middle=box(body,'middle','stack'),right=box(body,'right','stack');
- if(has(r.cpu_parts)||has(r.core_percent)||r.load)cores(left,true);
+ if(V(17,Number(has(r.cpu_parts)),Number(has(r.core_percent)),Number(!!r.load)))cores(left,true);
  mounts(left,true);
- if(r.network?.length)activity(middle,'Network',arr(r.network),'in','out','network');
- if(r.disks?.length)activity(right,'Disk activity',arr(r.disks),'read','write','storage');
+ if(V(18,r.network?.length||0))activity(middle,C[81],arr(r.network),'in','out','network');
+ if(V(19,r.disks?.length||0))activity(right,C[82],arr(r.disks),'read','write','storage');
  topList(middle,'processes');topList(right,'containers');
  const bottom=box(root,'bottom','duo footgrid');
- if(r.alerts!=null)notices(bottom,openAlerts,true);
+ if(V(20,Number(r.alerts!=null)))notices(bottom,openAlerts,true);
  checks(bottom,true);
- if(r.features?.insight)insight(root);
+ if(V(21,Number(!!r.features?.insight)))insight(root);
 }
 
 // Load the compiled text-only schemas once. DOM and locale services stay here.
@@ -915,20 +920,20 @@ function table(p,rows,cols,mode='',short=false){
    if(mode&&k==='name'){
     if(short&&!containers){
      const a=slot(td,'program','a','pick program');a.href='#processes';a.title=value;
-     label(a,'name',value,'ellipsis');label(a,'count','×'+num(row.count),'','small').hidden=row.count<2;
+     label(a,'name',value,'ellipsis');label(a,'count',cp(143,num(row.count)),'','small').hidden=row.count<2;
      a.onclick=e=>{if(!e.metaKey&&!e.ctrlKey&&!e.shiftKey&&!e.altKey){filters.processes=tr.item.name||'';$('group').checked=false}};
      return;
     }
     const b=slot(td,'pick','button','pick');
     if(containers&&b.status!==row.status){dot(b,row.status);b.status=row.status}
-    label(b,'name',value);b.title=join(value,row.pid,containers?row.status:'');b.setAttribute('aria-label','Details: '+b.title);
+    label(b,'name',value);b.title=join(value,row.pid,containers?row.status:'');b.setAttribute('aria-label',cp(148,b.title));
     b.onclick=()=>details(tr.item,containers);return;
    }
    if(mode&&(k==='cpu_percent'||k==='memory')){
     const n=box(td,'value','barcell'),cpu=k==='cpu_percent',limit=cpu?row.cpu_limit_percent:row.memory_limit;
     const max=reading(chartWasm.chart_rp_capacity(number(limit),report.core_percent?.length||0,number(report.memory?.total),cpu));
-    label(n,'v',value);bar(n,ratio(row[k],max),cpu?'blue':'purple',cpu?'CPU capacity':'Memory capacity');
-    n.title=known(max)?'Of '+format(max)+(limit>0?' limit':' on this machine'):'';return;
+    label(n,'v',value);bar(n,ratio(row[k],max),cpu?'blue':'purple',cpu?C[144]:C[145]);
+    n.title=cp(V(49,Number(known(max)),Number(limit>0)),format(max));return;
    }
    if(!mode&&td.dataset.title!==cols[j][1])td.dataset.title=cols[j][1];
    text(td,value);
@@ -942,7 +947,7 @@ function visibleColumns(cols,rows,mode){
  return cols.filter(([key])=>chartWasm.chart_rp_column(key==='name'||key==='count',absent.has(prefix+'.'+key),observed(rows,key)));
 }
 function topList(p,mode){
- const c=mode==='containers',items=arr(report[mode]),rows=c?items:grouped(items),s=card(p,c?'Top containers':'Top programs',mode,mode,c?'purple':'blue','',rows.length);
+ const c=mode==='containers',items=arr(report[mode]),rows=c?items:grouped(items),s=card(p,c?C[158]:C[159],mode,mode,c?'purple':'blue','',rows.length);
  s.hidden=!rows.length;if(!rows.length)return;
  table(s,ordered(rows,S(14),-1,true).slice(0,cap(rows.length,1,4)),visibleColumns((c?containerCols:processCols).slice(0,3),items,mode),mode,true);
 }
@@ -953,21 +958,21 @@ function listing(root){
  if(!cols.some(col=>col[0]===sorts[tab][0])){const key=cols.some(col=>col[0]==='cpu_percent')?'cpu_percent':'name';sorts[tab]=[key,model([key],[],()=>M.report_sort(0,false))]}
  const [k,d]=sorts[tab],rows=ordered(group?grouped(source):source,[k],d===1?1:-1);
  const counts=report.process_counts||{},summary=slot(root,'summary','section');
- stats(summary,c?columns(31).map(([k,label,fmt])=>[label,fmt(k==='status'?reading(model(all,[k],()=>M.chart_rp_running(all.length))):sum(all,k))]):[['Total',num(report.process_count??all.length)],...fields(counts,columns(22))]);
+ stats(summary,c?columns(31).map(([k,label,fmt])=>[label,fmt(k==='status'?reading(model(all,[k],()=>M.chart_rp_running(all.length))):sum(all,k))]):[[C[131],num(report.process_count??all.length)],...fields(counts,columns(22))]);
  summary.hidden=summary.firstChild.hidden;
- text($('total'),num(rows.length)+(group?rows.length===1?' program':' programs':''));
+ text($('total'),cp(V(46,rows.length,Number(!!group)),num(rows.length)));
  const s=slot(root,'list','section');page=chartWasm.chart_rp_page(page,rows.length,pageSize);const start=page*pageSize;
- const sorter=box(s,'sorter','sorter'),sort=slot(sorter,'by','select'),dir=label(sorter,'dir',d===1?'Ascending ↑':'Descending ↓','','button');
- sort.name='sort';sort.setAttribute('aria-label','Sort by');
- const names=cols.map(([k])=>k).join('|');if(sort.names!==names){sort.names=names;sort.replaceChildren(...cols.map(([k,v])=>new Option('Sort by '+v,k)))}
+ const sorter=box(s,'sorter','sorter'),sort=slot(sorter,'by','select'),dir=label(sorter,'dir',cp(V(47,d)),'','button');
+ sort.name='sort';sort.setAttribute('aria-label',C[134]);
+ const names=cols.map(([k])=>k).join('|');if(sort.names!==names){sort.names=names;sort.replaceChildren(...cols.map(([k,v])=>new Option(cp(135,v),k)))}
  sort.value=k;sort.onchange=()=>{sorts[tab]=[sort.value,d];page=0;save();render()};dir.onclick=()=>{sorts[tab]=[k,-d];page=0;save();render()};
  table(s,rows.slice(start,start+pageSize),cols,tab);
- label(s,'empty',q?'No matches. Clear the filter to see all '+tab+'.':'No details to show.','hc-empty','p').hidden=!!rows.length;
+ label(s,'empty',cp(V(48,Number(!!q)),tab),'hc-empty','p').hidden=!!rows.length;
  const footer=box(s,'footer','between line');
- for(const [key,title,by,disabled] of [['prev','Previous',-1,!page],['next','Next',1,start+pageSize>=rows.length]]){
+ for(const [key,title,by,disabled] of [['prev',C[140],-1,!page],['next',C[141],1,start+pageSize>=rows.length]]){
   const b=label(footer,key,title,'','button');b.disabled=disabled;
   b.onclick=()=>{page+=by;render();s.querySelector('.scroll').scrollTop=0};
-  if(by===-1)label(footer,'count',rows.length?num(start+1)+'–'+num(Math.min(start+pageSize,rows.length))+' of '+num(rows.length):'','sub');
+  if(by===-1)label(footer,'count',rows.length?cp(142,num(start+1),num(Math.min(start+pageSize,rows.length)),num(rows.length)):'','sub');
  }
  footer.hidden=rows.length<=pageSize;
 }
@@ -977,7 +982,7 @@ function checkDrawer(r){
  const same=listed&&inspected&&r.processes.some(x=>x?.pid===inspected.pid&&x.name===inspected.name);
  if(!M.vs_drawer_exited(!!inspected,$('panel').open,listed,!!same))return;
  detailRequest?.abort();detailRequest=null;inspected=null;
- text($('message'),'This process is no longer in the list. Showing its last readings.');
+ text($('message'),C[156]);
 }
 function panel(name){
  const dialog=$('panel');
@@ -990,24 +995,24 @@ function panel(name){
 $('close').onclick=()=>$('panel').close();$('panel').onclose=()=>{
  if(!$('panel').open){detailRequest?.abort();detailRequest=null;inspected=null}
 };
-$('help').onclick=()=>{panel('Keyboard shortcuts');pairs($('detail'),[['/ or Ctrl+K','Search processes or containers'],['?','Show shortcuts'],['Left / right','Move the chart cursor'],['Home / End','First / last reading'],['Enter','Open selected item'],['Escape','Close panel or menu']])};
+$('help').onclick=()=>{panel(C[157]);pairs($('detail'),help)};
 async function details(row,c){
- panel(row.name||'Details');
+ panel(row.name||C[149]);
  const info=fields(row,c?[...containerCols.slice(1),...columns(3)]:processCols.slice(1));
- if(row.members){info.push(['Processes',row.count]);pairs($('detail'),info);for(const x of row.members){const b=node('button','PID '+x.pid);b.onclick=()=>details(x,false);$('extra').append(b)}return}
- if(!report.commands_hidden)info.push(['Command',row.command]);pairs($('detail'),info);
+ if(row.members){info.push([C[150],row.count]);pairs($('detail'),info);for(const x of row.members){const b=node('button',cp(6,x.pid));b.onclick=()=>details(x,false);$('extra').append(b)}return}
+ if(!report.commands_hidden)info.push([C[151],row.command]);pairs($('detail'),info);
  if(!M.vs_drawer_fetch(c,Number.isInteger(row.pid),report.features?.process_details!==false))return;
  inspected=row;
  const ctrl=detailRequest=new AbortController(),timer=setTimeout(()=>ctrl.abort(),4500);
- text($('message'),'Loading details…');
+ text($('message'),C[153]);
  const result=(status,pid=true,name=true)=>M.vs_drawer_reply(ctrl===detailRequest,$('panel').open,status,pid,name);
  try{
   const d=await request('api/process/'+row.pid,ctrl.signal);
   const status=result(200,d.pid===row.pid,!d.name||d.name===row.name);if(!status)return;
   if(status!==200)throw status;
   text($('message'),'');
-  pairs($('extra'),[...fields(d,columns(32)),...fields(d.memory,columns(23)),...fields(d.io,columns(24)),...fields(d.sockets,columns(33)),...fields(d.switches,columns(34)),...report.commands_hidden?[]:[['Folder',d.folder],['Command',!row.command?d.command:null]]]);
- }catch(e){const status=result(typeof e==='number'?e:1);if(status){const lock=M.vs_lock(status);if(lock)locked(lock);text($('message'),status===404?'The process ended or this server has no further details.':'Could not load details. Reopen to retry.')}}finally{clearTimeout(timer)}
+  pairs($('extra'),[...fields(d,columns(32)),...fields(d.memory,columns(23)),...fields(d.io,columns(24)),...fields(d.sockets,columns(33)),...fields(d.switches,columns(34)),...report.commands_hidden?[]:[[C[152],d.folder],[C[151],!row.command?d.command:null]]]);
+ }catch(e){const status=result(typeof e==='number'?e:1);if(status){const lock=M.vs_lock(status);if(lock)locked(lock);text($('message'),status===404?C[154]:C[155])}}finally{clearTimeout(timer)}
 }
 
 function section(p,title,list,schema,tone='blue'){
@@ -1022,8 +1027,8 @@ function sections(p,group){
 }
 function storage(p){
  const r=report,d=arr(r.disks),top=box(p,'top','duo');
- if(d.length)activity(top,'Disk activity',d,'read','write','');
- if(canChart()&&arr(r.filesystems).some(f=>known(fullness(f))))plot(card(top,'Fullest disk','','storage','cyan'),'Fullest disk');
+ if(V(19,d.length))activity(top,C[82],d,'read','write','');
+ if(V(22,Number(canChart()),Number(arr(r.filesystems).some(f=>known(fullness(f))))))plot(card(top,C[83],'','storage','cyan'),C[83]);
  mounts(p,false);
  sections(p,0);
 }
@@ -1041,52 +1046,52 @@ function trackLinks(links,now){
 }
 function network(p){
  const r=report,links=arr(r.network),top=box(p,'top','duo'),c=r.connections||{},ip=r.public_ip||{};
- if(links.length)activity(top,'Network',links,'in','out','');
+ if(V(18,links.length))activity(top,C[81],links,'in','out','');
  const right=box(top,'right','stack connections');
- top.classList.toggle('single',!links.length||!has(c)&&!has(ip));
- if(has(c))stats(card(right,'Connections','','network','green'),fields(c,columns(9)));
- if(has(ip))label(card(right,'Public address'),'ip',join(ip.address,ip.place));
+ top.classList.toggle('single',!!V(23,links.length,Number(has(c)),Number(has(ip))));
+ if(V(24,Number(has(c))))stats(card(right,C[107],'','network','green'),fields(c,columns(9)));
+ if(V(25,Number(has(ip))))label(card(right,C[108]),'ip',join(ip.address,ip.place));
  const idle=[],active=[];
  for(const n of links)(linkState.get(n.name)?.quiet?idle:active).push(n);
- const s=card(p,'Links','','network','green','',links.length);s.hidden=!links.length;
+ const s=card(p,C[109],'','network','green','',links.length);s.hidden=!V(26,links.length);
  const cols=visibleColumns(columns(8),links,'network');
- const toggle=slot(s,'columns','button','link-details');if(!toggle.textContent)text(toggle,'Show link details');
- toggle.onclick=()=>{const expanded=toggle.getAttribute('aria-pressed')!=='true';toggle.setAttribute('aria-pressed',expanded);text(toggle,expanded?'Hide link details':'Show link details');s.querySelectorAll('table').forEach(t=>t.classList.toggle('expanded',expanded))};
+ const toggle=slot(s,'columns','button','link-details');if(!toggle.textContent)text(toggle,C[110]);
+ toggle.onclick=()=>{const expanded=toggle.getAttribute('aria-pressed')!=='true';toggle.setAttribute('aria-pressed',expanded);text(toggle,expanded?C[111]:C[110]);s.querySelectorAll('table').forEach(t=>t.classList.toggle('expanded',expanded))};
  table(s,active,cols);s.querySelector('.scroll').hidden=!active.length;
- const fold=slot(s,'idle','details','line');fold.hidden=!idle.length;
- label(fold,'summary','Show '+num(idle.length)+' quiet '+(idle.length===1?'link':'links')+' · '+rate(sum(idle,'in'))+' in · '+rate(sum(idle,'out'))+' out','','summary');table(fold,idle,cols);
+ const fold=slot(s,'idle','details','line');fold.hidden=!V(27,idle.length);
+ label(fold,'summary',cp(V(45,idle.length),num(idle.length),rate(sum(idle,'in')),rate(sum(idle,'out'))),'','summary');table(fold,idle,cols);
  const lower=box(p,'lower','duo');checks(lower);sections(lower,1);
 }
 function hardware(p){
  const r=report,m=r.memory||{},h=r.machine||{},press=r.pressure||{};
  const top=box(p,'top','grid'),left=box(top,'left','stack'),mid=box(top,'mid','stack'),right=box(top,'right','stack');
- if(has(h)||r.host||r.cpu_name){
-  const s=card(left,'Machine','','cpu');pairs(s,[['Name',h.host||r.host],['System',h.os],['Kernel',h.kernel],['Architecture',h.arch],['Processor',h.cpu_name||r.cpu_name],['Addresses',arr(h.addresses).join('\n')],['Uptime',age(r.uptime_seconds)],['Monitor started',when(r.started)]]);
+ if(V(28,Number(has(h)),Number(!!r.host),Number(!!r.cpu_name))){
+  const s=card(left,C[84],'','cpu');pairs(s,[[C[86],h.host||r.host],[C[87],h.os],[C[88],h.kernel],[C[89],h.arch],[C[90],h.cpu_name||r.cpu_name],[C[91],arr(h.addresses).join('\n')],[C[92],age(r.uptime_seconds)],[C[93],when(r.started)]]);
  }
- if(has(r.cloud))pairs(card(left,'Cloud'),fields(r.cloud,columns(11)));
- if(has(r.cpu_parts)||has(r.core_percent)||r.load||known(r.cpu_percent)){
+ if(V(29,Number(has(r.cloud))))pairs(card(left,C[85]),fields(r.cloud,columns(11)));
+ if(V(30,Number(has(r.cpu_parts)),Number(has(r.core_percent)),Number(!!r.load),Number(known(r.cpu_percent)))){
   const many=!!R(1,1,r.core_percent?.length||0,1);
   const bank=many?box(p,'bank','stack many'):mid;
-  if(has(r.cpu_parts)||has(r.core_percent)||r.load)cores(bank,false);
-  if(canChart()&&known(r.cpu_percent))plot(card(many?mid:left,'CPU history','','cpu'),'CPU');
-  if(canChart()&&r.load)plot(card(left,'Load','','processes'),'Load');
+  if(V(31,Number(has(r.cpu_parts)),Number(has(r.core_percent)),Number(!!r.load)))cores(bank,false);
+  if(V(32,Number(canChart()),Number(known(r.cpu_percent))))plot(card(many?mid:left,C[94],'','cpu'),C[174]);
+  if(V(33,Number(canChart()),Number(!!r.load)))plot(card(left,C[95],'','processes'),C[95]);
  }
- if(has(m)||platformFacts(r)){
-  const s=card(right,'Memory','','memory','purple');if(m.total&&known(m.available))plot(s,'Memory');
-  pairs(s,[['Memory pressure',r.memory_pressure],['Thermal state',r.thermal_state],...fields(r,columns(25)),...fields(m,columns(26)),['Swap in',rate(m.swap_in)],['Swap out',rate(m.swap_out)]]);
-  if(canChart()&&m.swap_total)plot(card(right,'Swap','','memory','purple'),'Swap');
+ if(V(34,Number(has(m)),Number(platformFacts(r)))){
+  const s=card(right,C[96],'','memory','purple');if(V(35,Number(!!m.total),Number(known(m.available))))plot(s,C[96]);
+  pairs(s,[[C[97],r.memory_pressure],[C[98],r.thermal_state],...fields(r,columns(25)),...fields(m,columns(26)),[C[99],rate(m.swap_in)],[C[100],rate(m.swap_out)]]);
+  if(V(36,Number(canChart()),Number(!!m.swap_total)))plot(card(right,C[101],'','memory','purple'),C[101]);
  }
- if(has(press))stats(card(mid,'Time waiting · 10 seconds'),fields(press,columns(12)));
- if(canChart()&&observed(arr(r.sensors),'celsius'))plot(card(mid,'Temperature','','temperature','orange'),'Temperature');
+ if(V(37,Number(has(press))))stats(card(mid,C[102]),fields(press,columns(12)));
+ if(V(38,Number(canChart()),Number(observed(arr(r.sensors),'celsius'))))plot(card(mid,C[103],'','temperature','orange'),C[103]);
  const other=box(p,'other','duo');
  sections(other,2);
- if(canChart()&&observed(arr(r.gpus),'busy_percent'))plot(card(other,'Graphics history','','cpu'),'Graphics');
+ if(V(39,Number(canChart()),Number(observed(arr(r.gpus),'busy_percent'))))plot(card(other,C[104],'','cpu'),C[105]);
  sections(p,3);
 }
 function limits([name,v]){
  const value=i=>{
   const code=model([name],[],()=>chartWasm.chart_rp_limit(known(v?.[i])));
-  return code?[null,temp,unit('ms'),size,num,pct][code](v[i]):'Off';
+  return code?[null,temp,unit(C[5]),size,num,pct][code](v[i]):C[106];
  };
  return {name,careful:value(0),warning:value(1),critical:value(2)};
 }
@@ -1102,19 +1107,20 @@ function alerts(p){
 }
 let writing=false,notice='',cooldown;
 function insight(p){
- const info=report.insight||{},s=card(p,'Insight','','processes','purple'),now=Math.floor(Date.now()/1000);
- const flags=M.vs_insight(writing,['','writing','failed'].indexOf(info.state),info.next_at,now,!!info.text),busy=!!(flags&1),wait=!!(flags&2);
- label(s,'meta',join(info.model,info.at?age(Math.max(0,now-info.at))+' ago':''),'sub','p');
- const prose=label(s,'prose',info.text||(flags&4?'No report yet.':''),'prose more','p');
+ const info=report.insight||{},s=card(p,C[114],'','processes','purple'),now=Math.floor(Date.now()/1000);
+ const state=['','writing','failed'].indexOf(info.state),flags=M.vs_insight(writing,state,info.next_at,now,!!info.text),busy=!!(flags&1),wait=!!(flags&2);
+ label(s,'meta',join(info.model,info.at?cp(115,age(Math.max(0,now-info.at))):''),'sub','p');
+ const prose=label(s,'prose',info.text||(flags&4?C[116]:''),'prose more','p');
  prose.hidden=!info.text&&!(flags&4);prose.tabIndex=info.text?0:-1;
  const foot=box(s,'foot','between line insight-status');
- const reading=info.state==='failed'?'Report failed: '+(info.error||'no reason given'):info.status?capital(info.status):info.text?'Done':'';
- const status=slot(foot,'status','span','mut');text(status,busy?'Writing…':join(notice||reading,wait?'Try again at '+when(info.next_at):''));
+ const mode=V(54,state,Number(!!info.status),0,Number(!!info.text));
+ const reading=mode===1?cp(117,info.error||C[118]):mode===2?capital(info.status):mode===3?C[119]:'';
+ const status=slot(foot,'status','span','mut');text(status,busy?C[120]:join(notice||reading,wait?cp(121,when(info.next_at)):''));
  status.setAttribute('role','status');status.hidden=!status.textContent.trim();
  clearTimeout(cooldown);
  if(!report.features.ask_insight){const b=foot.slots?.get('ask');if(b)b.hidden=true;foot.hidden=status.hidden;return}
  if(flags&8)cooldown=setTimeout(()=>{if(p.isConnected&&tab==='overview'&&report.features?.insight){notice='';insight(p)}},Math.min(86400000,info.next_at*1000-Date.now()+50));
- const b=label(foot,'ask','Request report','','button');b.disabled=busy||wait;
+ const b=label(foot,'ask',C[122],'','button');b.disabled=busy||wait;
  b.onclick=async()=>{
   if(writing)return;
   writing=true;notice='';insight(p);const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),4500);
@@ -1123,11 +1129,11 @@ function insight(p){
    const outcome=M.vs_insight_reply(res.status);
    if(!outcome){const lock=M.vs_lock(res.status);if(lock)locked(lock);throw res.status}
    const next=await res.json();report.insight=next;
-   if(outcome===2)notice='Too soon.';
+   if(outcome===2)notice=C[123];
    if(next.state==='writing'&&polling()){
     scheduleWriting();
    }
-  }catch(e){notice=e===403?'This server does not allow requests.':'Could not request a report. Try again later.'}
+  }catch(e){notice=cp(V(53,Number(e===403)))}
   finally{clearTimeout(timer);writing=false;if(tab==='overview'&&report.features?.insight)insight($('view'))}
  };
 }
@@ -1137,11 +1143,11 @@ const views={overview,processes:listing,containers:listing,storage,network,hardw
 function machines(r){
  const peers=arr(r.peers),menu=$('peers');$('switch').disabled=!peers.length;
  if(!peers.length)closeMenu();
- else label(menu,'current','Current server: '+($('host').textContent||'hemovane'),'sub','p');
+ else label(menu,'current',cp(126,$('host').textContent||C[173]),'sub','p');
  peers.forEach((x,i)=>{
   const a=slot(menu,i,'a','peer');a.removeAttribute('href');a.referrerPolicy='no-referrer';
   try{const url=new URL(x.address);if(M.vs_peer(url.protocol==='http:'||url.protocol==='https:',!!(url.username||url.password)))a.href=url.href}catch{}
-  dot(a,x.state);label(a,'name',x.name,'','strong');label(a,'state',x.state,'sub');label(a,'cpu','CPU '+pct(x.cpu_percent),'sub').hidden=!known(x.cpu_percent);label(a,'mem','Memory '+pct(x.memory_percent),'sub').hidden=!known(x.memory_percent);
+  dot(a,x.state);label(a,'name',x.name,'','strong');label(a,'state',x.state,'sub');label(a,'cpu',cp(73,pct(x.cpu_percent)),'sub').hidden=!known(x.cpu_percent);label(a,'mem',cp(172,pct(x.memory_percent)),'sub').hidden=!known(x.memory_percent);
  });trim(menu,peers.length);
 }
 function closeMenu(){$('peers').hidden=true;$('switch').setAttribute('aria-expanded','false')}
@@ -1185,7 +1191,7 @@ function navigate(){
 
  const flags=R(4,tabs.indexOf(tab));
  $('actions').hidden=!(flags&1);$('groupLabel').hidden=!(flags&2);
- $('filter').value=filters[tab]||'';$('filter').placeholder=flags&4?'Name, user, PID…':'Name, image, state…';
+ $('filter').value=filters[tab]||'';$('filter').placeholder=flags&4?C[169]:C[170];
  render();draw();save();
 }
 let absent=new Set();
@@ -1211,12 +1217,12 @@ function show(r){
  report=r;trackLinks(r.network,performance.now());
  const open=alertRows(r,false);openAlerts=ordered(open.map(a=>({a,level:severity(a)})),['level'],1).map(({a})=>a);
  available=availableViews(r);
- const host=r.machine?.host||r.host||'hemovane';text($('host'),host==='hemovane'?'':host);const title=host==='hemovane'?host:host+' · hemovane';if(document.title!==title)document.title=title;
+ const host=r.machine?.host||r.host||C[173];text($('host'),host===C[173]?C[0]:host);const title=host===C[173]?host:cp(129,host);if(document.title!==title)document.title=title;
  machines(r);
- Hemo.label($('switch'),($('switch').disabled?'hemovane':'Switch server')+' · '+host);
+ Hemo.label($('switch'),$('switch').disabled?cp(128,host):cp(127,host));
  for(const id of tabs)nav.show(id,!!available[id]);
  nav.count('alerts',openAlerts.length||'',openAlerts[0]?.level==='critical'?'bad':'warn');
- text($('version'),'hemovane'+(r.version?' '+r.version:''));$('docs').hidden=!r.features?.docs;
+ text($('version'),C[173]+(r.version?' '+r.version:''));$('docs').hidden=!r.features?.docs;
  navigate();
 }
 
@@ -1262,8 +1268,8 @@ function scheduleWriting(){
  if(polling())timer=setTimeout(tick,M.vs_delay(0,1));
 }
 function locked(code){
- clearTimeout(timer);controller?.abort();controller=null;stopHistory();mode=2;Hemo.tool($('pause'),'refresh','Retry');Hemo.status($('state'),'offline');
- text($('error'),code===2?'Rate limited. Wait a minute, then retry.':'Sign in needed. Retry to enter your password.');
+ clearTimeout(timer);controller?.abort();controller=null;stopHistory();mode=2;Hemo.tool($('pause'),'refresh',C[10]);Hemo.status($('state'),'offline');
+ text($('error'),cp(V(50,code)));
 }
 async function tick(){
  const current=controller=new AbortController(),start=Date.now();let delay=M.vs_delay(0,0),timeout;
@@ -1287,7 +1293,8 @@ async function tick(){
   if(stale())return;
   const lock=M.vs_lock(typeof e==='number'?e:0);if(lock){locked(lock);return}
   Hemo.status($('state'),'offline');
-  text($('error'),(current.signal.aborted?'Request timed out.':'Could not read the report.')+(lastGood?' Last update: '+lastGood+'.':''));
+  const base=cp(V(51,Number(current.signal.aborted)));
+  text($('error'),cp(V(52,Number(!!lastGood)),base,lastGood));
  }finally{clearTimeout(timeout)}
  if(!stale())timer=setTimeout(tick,M.vs_retry_in(delay,Date.now()-start));
 }
@@ -1313,7 +1320,7 @@ async function tickHistory(){
  }catch(e){
   if(stale())return;
   const lock=M.vs_lock(typeof e==='number'?e:0);if(lock){locked(lock);return}
-  if(!historyFrozen())text($('historyError'),'Could not update history. Retrying…');
+  if(!historyFrozen())text($('historyError'),C[166]);
  }finally{
   clearTimeout(timeout);
   if(!stale()){
@@ -1324,7 +1331,7 @@ async function tickHistory(){
 }
 $('pause').onclick=()=>{
  mode=M.vs_pause(mode);paused=mode===1;alertDetail();
- Hemo.tool($('pause'),paused?'start':'pause',paused?'Resume':'Pause');Hemo.status($('state'),paused?'paused':'connecting');chartToolbar();restart();
+ Hemo.tool($('pause'),paused?'start':'pause',paused?C[9]:C[8]);Hemo.status($('state'),paused?'paused':'connecting');chartToolbar();restart();
 };
 
 function frozen(){
@@ -1332,13 +1339,13 @@ function frozen(){
 }
 // Skip history work while inspecting a snapshot, but keep checking reports for process exits.
 function historyFrozen(){return M.vs_history_frozen(frozen(),chartRange!=null,activeBrush!=null,alertMinute!=null,document.activeElement.matches('.graph[role=slider], #minute'))}
-Hemo.tool($('pause'),'pause','Pause');Hemo.status($('state'),'connecting');
+Hemo.tool($('pause'),'pause',C[8]);Hemo.status($('state'),'connecting');
 for(const id of spans){
  $(id).setAttribute('aria-pressed',span===id);
  $(id).onclick=()=>{
   if(span===id)return;
   $(span).setAttribute('aria-pressed','false');span=id;$(id).setAttribute('aria-pressed','true');pin=chartRange=null;save();historyData({});
-  text($('historyError'),paused?'Resume to load history.':'Loading…');restart();
+  text($('historyError'),cp(V(55,Number(paused))));restart();
  };
 }
 window.addEventListener('pageshow',e=>{if(e.persisted)restart()});
